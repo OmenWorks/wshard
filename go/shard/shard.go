@@ -113,6 +113,7 @@ const (
 	ShardRoleWShard    ShardRole = 0x05 // W-SHARD: World-model episode data
 	ShardRoleUMSH      ShardRole = 0x06 // UMSH: Universal Model Shard - variant of MoSH
 	ShardRoleColumn    ShardRole = 0x08 // ColumnShard: columnar tabular data
+	ShardRoleWPack     ShardRole = 0x09 // WPack: packed bundle of W-SHARD episodes
 )
 
 // String returns a human-readable role name.
@@ -132,6 +133,8 @@ func (r ShardRole) String() string {
 		return "UMSH"
 	case ShardRoleColumn:
 		return "ColumnShard"
+	case ShardRoleWPack:
+		return "WPack"
 	default:
 		return fmt.Sprintf("Unknown(0x%02x)", uint8(r))
 	}
