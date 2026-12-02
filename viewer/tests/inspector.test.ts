@@ -666,7 +666,7 @@ describe('Block-name matching, Robotics v0.2 video GOPs, multi-rate timelines, e
     expect(escapeHtml(xss)).not.toContain('<img');
 
     // P2-6: resolveCausalSample MUST return valid=false, index=null before first timestamp S[0]
-    const timestamps = [100_000_000, 200_000_000, 300_000_000];
+    const timestamps = new Float64Array([100_000_000, 200_000_000, 300_000_000]);
     const preStart = resolveCausalSample(timestamps, 3, 50_000_000, 0, 3);
     expect(preStart.valid).toBe(false);
     expect(preStart.index).toBeNull();
