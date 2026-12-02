@@ -24,13 +24,12 @@ See [WHY_NOT_HDF5.md](WHY_NOT_HDF5.md) for the detailed comparison with HDF5.
 
 No. WShard is **beta**. The on-disk format and core API are stable enough to use, but we are still looking for external users to surface real-world breakage before declaring 1.0. The Show HN launch is intentional — it is a bug-finding pass.
 
-Known limitations, verbatim from the README:
+Known limitations:
 
-- **No native video block type.** Camera data is stored as raw tensors. H.264 / H.265 / AV1 block types are future work.
 - **No Arrow / Polars / DuckDB integration** yet.
 - **No formal schema registry** — block-name conventions are advisory.
-- **Cloud / object-store behavior** has not been stress-tested.
-- **Few external users** so far. The launch is the bug-finding pass.
+- **Remote cloud object-store stress tests** (multi-client S3/GCS) are not yet benchmarked beyond local HTTP 206 Range-GET (`HttpRangeReader`).
+- **Few external users** so far.
 
 ---
 
@@ -44,24 +43,15 @@ The format imposes the following hard limits, taken directly from `go/shard/shar
 | Max index section | 1 GB | `MaxIndexSize` |
 | Max string table | 100 MB | `MaxStringTableSize` |
 
-In practice you will never reach those limits in a single episode. A file is a single seek-addressable region, so random reads are fast but the whole file must live on one storage unit. For episodes larger than about 10 GB, use the chunked-episode API (`ChunkedEpisodeWriter`) to split across multiple files with a manifest shard tracking continuity. Cloud and object-store behavior at large scale has not been stress-tested.
+In practice you will never reach those limits in a single episode. A file is a single seek-addressable region, so random reads are fast. For hours-long continuous recordings, use the chunked-episode API (`ChunkedEpisodeWriter`) to split across multiple files with a manifest shard tracking continuity. For bundling thousands of finished `.wshard` episodes into one HTTP 206 / S3 Range-GET archive, use `.wpack` (`pack_wshards` / `WPackReader`).
 
 ---
 
 ## Does WShard support video natively?
 
-No. Camera data is stored as raw tensor blocks (`signal/rgb`, shape `[T, H, W, 3]`). H.264, H.265, and AV1 block types are listed as future work; the per-block architecture supports adding them (as new content type values), but no codec is implemented today.
+**Yes (Robotics v0.2).** Camera streams can be stored directly inside a single `.wshard` episode as opaque short-GOP bitstreams (`signal/<cam>`, `ContentTypeVideo = 0x0008`, uncompressed H.264, AV1, or MJPEG) paired with a fixed-stride `16 + 32×N` byte binary frame index (`index/<cam>`, `WVID` v1). Both blocks are committed into `meta/identity`, and `read_video_frames()` seeks and decodes only the minimal enclosing GOP for requested frame indices (see [ROBOTICS_V02_SPEC.md §1](ROBOTICS_V02_SPEC.md)).
 
-For now, the recommended pattern for camera-heavy pipelines is an external MP4
-sidecar: write the video separately and store only the decoded frames (or a
-downsampled version) inside the `.wshard` file if you need in-file access.
-
-**Keep the sidecar under the seal.** A path alone breaks the format's main
-claim — the file is no longer self-contained and its identity says nothing about
-the video. Put the video's own sha256 in `provenance.source`, which is a
-free-form string map written to `meta/provenance`, which `meta/identity` commits
-to. The seal then reaches the video transitively: file identity → `meta/provenance`
-→ video sha256 → video bytes. Change one frame and the episode identity moves.
+If your pipeline instead keeps an external MP4 sidecar alongside a `.wshard` file, **keep the sidecar under the seal**: put the video's sha256 in `provenance.source`, which is written to `meta/provenance` before `meta/identity` commits to it:
 
 ```python
 import hashlib, pathlib
@@ -77,11 +67,7 @@ ep.provenance = Provenance(
 save_wshard(ep, "episode.wshard")
 ```
 
-Two files still have to travel together, which is a real cost against the
-one-file pitch — but "self-contained" as a *property* survives even when
-self-contained as a *file layout* does not. Note that `Episode.metadata` is
-**not** the place for this: it is not written to the file and does not affect
-the identity.
+Note that `Episode.metadata` is **not** written to the file and does not affect the identity; use `Provenance.source` (or native `ContentTypeVideo` blocks) instead.
 
 ---
 
@@ -102,8 +88,9 @@ Nothing is durable before `end_episode()`. The constraint is the index: each
 block is one `(offset, size)` extent, so a block can be written exactly once —
 flushing twice would interleave the channels on disk while each extent grew over
 its neighbours' bytes, and the result would pass CRC32C while holding another
-channel's values. All three writers flush only at the end, and all three reject
-a flush-interval argument rather than accepting one that does nothing.
+channel's values. Both the Python and Go streaming writers flush only at the end,
+and both reject a flush-interval argument rather than accepting one that does
+nothing.
 
 For collection runs that must survive a crash, write chunk files: each chunk is a
 complete sealed episode, and `prev_identity` links chunk N to the exact bytes of
@@ -132,17 +119,19 @@ To validate a whole file without reading all block data into memory:
 
 ```bash
 wshard verify path/to/episode.wshard
+wshard verify path/to/episode.wshard --identity --expected "$KNOWN_64_HEX"
 ```
 
-`wshard verify` checks CRC32C only. CRC32C detects accidental corruption (bit
-rot, truncation, partial writes) and nothing else: whoever rewrites a block can
-recompute its checksum in the same pass, so it does not detect editing.
+Without `--identity`, `wshard verify` checks CRC32C only. CRC32C detects
+accidental corruption (bit rot, truncation, partial writes) and nothing else:
+whoever rewrites a block can recompute its checksum in the same pass, so it does
+not detect editing.
 
-For that, use the identity. `meta/identity` holds a sha256 of every other block's
-uncompressed bytes, and `verify_identity(path)` (Python) / `VerifyIdentity(path)`
-(Go) re-hash the file against it and name the first block that differs. The
-identity itself is `sha256` of that block — 64 hex characters, unchanged by
-recompression, different for any content change.
+For that, use `meta/identity` (`--identity` on the CLI, `verify_identity(path)`
+in Python, `VerifyIdentity(path)` in Go, or `await reader.verifyIdentity()` in
+TypeScript). `meta/identity` holds a sha256 of every other block's uncompressed
+bytes, and the episode identity is `sha256` of that canonical JSON block — 64 hex
+characters, unchanged by recompression, different for any content change.
 
 Which question you asked depends on whether you pass the expected value:
 
@@ -164,15 +153,13 @@ identity.
 
 ## Cross-language byte-identical?
 
-Yes, verified. Go is the reference implementation. Python and TypeScript read the same binary files and assert byte-level correctness via golden-file tests:
+Yes, verified. Go and Python writers emit identical `episode_identity` digests, and Go, Python, and the read-only TypeScript `@wshard/core` reader verify the same binary files and assert byte-level correctness via golden-file tests:
 
 - Reference files are in `golden/` (`simple_episode.wshard`, `dtype_zoo.wshard`, `per_block_compressed.wshard`, `omen_uncert.wshard`, `multimodal.wshard`, `latent_action.wshard`)
 - Reference hash values are committed in `golden/golden_hashes.json`
 - CI verifies these on every push
 
-Identity is Go + Python. Every golden file's `meta/identity` is re-derived by
-both and matched against `identity_<file>` in the same JSON. The TypeScript
-reader parses these files but does not compute identity yet.
+Every golden file's `meta/identity` is re-derived and verified by Go (`VerifyIdentity`), Python (`verify_identity`), and TypeScript (`WShardReader.verifyIdentity`) against `identity_<file>` in `golden/golden_hashes.json`.
 
 Reference values:
 ```
@@ -198,7 +185,7 @@ You can use `my_team/sensor_x` or `experiment/ablation_1/ctrl` freely. Reader ro
 
 ## What's the relationship to DeepData / Mosh / ColumnShard?
 
-They all use the same underlying **Shard** binary container (magic `SHRD`, v2 header). The `role` byte in the header distinguishes them. WShard is role `0x05`. Other roles (Mosh, ColumnShard, etc.) are separate formats for separate purposes, not published in this repository. WShard is the only format released here.
+They all use the same underlying **Shard** binary container (magic `SHRD`, v2 header). The `role` byte in the header distinguishes them: WShard episodes and derived overlays use role `0x05`, and multi-episode `.wpack` dataset bundles use role `0x09`. Other roles in the Shard family are separate formats not published in this repository.
 
 ---
 
@@ -206,9 +193,7 @@ They all use the same underlying **Shard** binary container (magic `SHRD`, v2 he
 
 Parquet has no native multi-dimensional array type. Tensor data must be either serialized to bytes (opaque blob per row) or exploded into flat scalar columns — both are awkward for training loops that want `np.frombuffer` directly into an aligned array.
 
-From the Parquet benchmark (`bench/bench_parquet.py`, same 20 MB workload, pyarrow 22.0.0): **WShard reads 2.3× faster** than Parquet on the same payload (wshard-none: 6.0 ms, parquet-zstd: 13.8 ms). Parquet write is faster (11.8 ms vs 43 ms for wshard-none) because pyarrow's column-write path is optimized C++, while WShard's Python writer is pure struct-packing plus one sha256 pass to seal the file.
-
-Also, Parquet is row-group-oriented. For accessing one block out of a large file, WShard's flat index wins: `BenchmarkPartialReadCtrl` reads a 28 KB block from a 50 MB file in **~12 µs** (Go).
+For accessing a single block out of a multi-channel episode, WShard's flat index seeks directly to `(data_offset, disk_size)` without scanning row groups (see `bench/` for matched low-dimensional Parquet `.to_numpy()` vs WShard lane/channel partial-read comparisons).
 
 ---
 
@@ -228,10 +213,8 @@ Open a GitHub issue. For security issues, follow [SECURITY.md](../SECURITY.md). 
 
 ## Things we're still figuring out
 
-These are open questions, not planned features:
+These are open questions, not scheduled features:
 
-1. **Video block type.** Native H.264/H.265/AV1 blocks would significantly reduce storage for camera-heavy episodes. The architecture supports it (new content type constant, codec implementation), but it is not prioritized until there is concrete user demand.
-2. **Per-channel compression.** The format stores a compression flag per block, but the shipped writers take one codec for the whole file and decide per block only whether to apply it (skipped under 64 bytes, or when the compressed form is not smaller). Choosing zstd for `signal/rgb` and none for `signal/depth` in one file is possible in the container and has no API in front of it. Level is `CompressionLevel.FASTEST` / `DEFAULT` / `BEST`, per file, not per channel.
-3. **Batch-shard format.** A multi-episode container (many `.wshard` episodes in one file) would help with dataset distribution. The ColumnShard role exists in the Shard family but is not part of this repo.
-4. **Arrow / Polars / DuckDB bridge.** An Arrow reader that exposes wshard channels as Arrow arrays would enable zero-copy interop with the columnar analytics ecosystem. Architecturally straightforward, not yet implemented.
-5. **Schema registry.** Block-name conventions are advisory. A formal schema definition (think: episode "type" declarations, required fields, expected dtypes) would enable validation and code generation, at the cost of flexibility.
+1. **Per-channel tensor compression API.** The container stores compression flags per block (and writers already leave `ContentTypeVideo`, `index/*`, and `<64 B` blocks raw automatically), but no high-level API yet selects e.g. `zstd` for `signal/depth` and `lz4` for `signal/joint_pos` in one `save_wshard` call.
+2. **Arrow / Polars / DuckDB bridge.** An Arrow reader that exposes WShard channels as Arrow `FixedSizeList` arrays would enable zero-copy interop with the columnar analytics ecosystem.
+3. **Optional schema profiles.** Block-name conventions are advisory. An optional embodiment schema declaration (expected channels, dtypes, and shapes) could enable producer validation without locking down the base container.

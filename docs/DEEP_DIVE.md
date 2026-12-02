@@ -47,15 +47,16 @@ Each named block is independently addressable. A training loop that only needs `
 
 ### What Ships Today
 
-| Component | Language | Lines | Status |
+| Component | Language | Scope | Status |
 |-----------|----------|-------|--------|
-| `wshard` Python package | Python | ~5,900 | Beta |
-| `@wshard/core` npm package | TypeScript | ~3,300 | Beta |
-| `shard` Go package | Go | ~6,100 | Beta |
-| Golden test fixtures | Go generator | 831 | Verified |
-| DeepData trajectory bridge | Python | ~500 | Experimental |
+| `wshard` Python package | Python | Full v0.1 & Robotics v0.2 reader/writer, video, align, overlays, `.wpack`, `wshard qa`, bridges | Beta |
+| `@wshard/core` npm package | TypeScript | Hardened read-only Node.js & browser reader (`WShardReader`, `verifyIdentity`, `parseVideoIndex`) | Beta |
+| `shard` Go package | Go | Full v0.1 & Robotics v0.2 reader/writer, `WVID`, multi-rate/events, overlays, `.wpack` | Beta |
+| `viewer/` | TypeScript / HTML | Client-side synchronized browser episode inspector | Beta |
+| Golden test fixtures | Go generator | Reference `.wshard` corpus + `golden_hashes.json` | Verified |
+| DeepData trajectory bridge | Python | Similarity search index bridge | Experimental |
 
-Python: 162 tests (7 skipped), Go: 156 tests, TypeScript: 15 tests, all passing locally. The cross-language conformance matrix runs in CI. Beta means the API and on-disk format are stable enough to try; we are looking for external users to surface real-world breakage before declaring 1.0.
+The cross-language conformance matrix runs in CI across Go, Python, `@wshard/core`, and `viewer/`. Beta means the API and on-disk format are stable enough to try; we are looking for external users to surface real-world breakage before declaring 1.0.
 
 ---
 
@@ -135,10 +136,10 @@ episode's identity — 64 lowercase hex. Hashing *uncompressed* bytes is what ma
 the identity survive re-compression: the same episode written none, zstd, and lz4
 has three different files, three different sets of CRC32Cs, and one identity.
 
-| Call | Python | Go |
-|---|---|---|
-| Read the sealed identity | `episode_identity(path)` | `EpisodeIdentity(path)` |
-| Re-hash every block against it | `verify_identity(path)` | `VerifyIdentity(path)` |
+| Call | Python | Go | TypeScript (`@wshard/core`) |
+|---|---|---|---|
+| Read the sealed identity | `episode_identity(path)` | `EpisodeIdentity(path)` | `reader.episodeIdentity` |
+| Re-hash every block against it | `verify_identity(path)` | `VerifyIdentity(path)` | `await reader.verifyIdentity()` |
 
 `meta/provenance`, when present, is written immediately *before* `meta/identity`,
 so the identity commits to it. It holds `run_id`, `epoch`, `first_seq`,
@@ -147,10 +148,12 @@ map — also canonical JSON, every field always written, because an absent key a
 a key holding `""` are different bytes and so a different hash. `prev_identity`
 is the identity of the previous episode of the same run: chunk N names the exact
 bytes of chunk N-1, which is what makes a set of chunks a chain. Read it without
-decoding tensors via `episode_provenance(path)` / `EpisodeProvenance(path)`.
+decoding tensors via `episode_provenance(path)` / `EpisodeProvenance(path)` /
+`reader.provenance`.
 
-Both blocks ship in Python and Go. The TypeScript reader parses the file
-normally but does not compute or check identity yet.
+In Robotics v0.2 ([ROBOTICS_V02_SPEC.md](ROBOTICS_V02_SPEC.md)), derived overlay
+shards add `meta/overlay` (`wshard.overlay.v1`) immediately before `meta/identity`
+to bind derived lanes cryptographically to `parent_identity`.
 
 ### Block Naming Convention
 
@@ -158,15 +161,18 @@ Names are hierarchical paths separated by `/`:
 
 | Prefix | Purpose | Examples |
 |--------|---------|----------|
-| `meta/` | JSON metadata | `meta/wshard`, `meta/episode`, `meta/channels`, `meta/identity`, `meta/provenance` |
-| `signal/` | Ground truth observations | `signal/rgb`, `signal/joint_pos` |
+| `meta/` | JSON metadata | `meta/wshard`, `meta/episode`, `meta/channels`, `meta/provenance`, `meta/overlay`, `meta/identity` |
+| `signal/` | Ground truth observations (tensors or `ContentTypeVideo = 0x0008` bitstreams) | `signal/rgb`, `signal/joint_pos`, `signal/cam_front` |
+| `index/` | `WVID` v1 keyframe/packet frame index (`16 + 32×N` bytes) | `index/cam_front` |
 | `action/` | Agent actions | `action/ctrl`, `action/gripper` |
 | `omen/` | Model predictions | `omen/joint_pos/dreamer` |
 | `uncert/` | Uncertainty estimates | `uncert/joint_pos/dreamer/std` |
 | `residual/` | Compressed residuals | `residual/joint_pos/sign2nddiff` |
-| `time/` | Timestamps | `time/ticks`, `time/timestamps_ns` |
+| `time/` | Episode or per-channel `int64` nanosecond timelines | `time/ticks`, `time/timestamps_ns`, `time/signal/imu` |
+| `event/` | Canonical JSON subtask / language / contact spans (`wshard.event.v1`) | `event/subtasks`, `event/language` |
 | `reward` | Reward signal (no prefix) | `reward` |
 | `done` | Termination flags | `done` |
+| `truncation` | Time-limit truncation flags | `truncation` |
 
 This naming convention is semantic, not syntactic. The reader uses it to route blocks to the correct Episode fields. Action blocks go to `ep.actions`, signal blocks to `ep.observations`, omen blocks to `ep.omens`.
 
@@ -314,11 +320,9 @@ The reason is the index: every block is described by exactly one
 would interleave the channels on disk while each extent grew over its
 neighbours' bytes — the byte count would still come out right, T would infer,
 the reshape would succeed and CRC32C would pass, and the values would be another
-channel's. All three writers therefore flush only at the end, and all three
-reject a flush-interval argument rather than accepting it and doing nothing
-(`flush_interval`, `WithFlushInterval`, `flushInterval`). The TypeScript writer
-did flush on a 64-timestep interval and produced exactly the corruption above
-for any episode longer than that; it now matches Go and Python.
+channel's. Both the Python and Go streaming writers therefore flush only at the
+end, and both reject a flush-interval argument rather than accepting it and
+doing nothing (`flush_interval`, `WithFlushInterval`).
 
 For hours-long collection that must survive a crash, write chunk files: each
 chunk is a complete sealed episode on disk, and `prev_identity` links them
@@ -381,10 +385,10 @@ This means a single `.wshard` file can contain the ground truth episode AND the 
 
 ### What WShard Deliberately Does Not Do
 
-- **No server.** It's a file format. Put the files on S3, NFS, local SSD — doesn't matter.
+- **No server.** It's a file format. Put `.wshard` or `.wpack` files on S3, HTTP Range-GET storage, NFS, or local SSD.
 - **No training loop.** Use PyTorch DataLoader, JAX data pipeline, whatever you want.
-- **No schema enforcement.** Blocks are named byte arrays. The convention layer is advisory.
-- **No video codec.** Camera data is stored as raw tensors. If you want H.264, encode before writing.
+- **No mandatory schema registry.** Blocks are named byte arrays; conventions are semantic, not rigid.
+- **No mandatory video codec in core container parsers.** Go and TypeScript store, index, and seek `ContentTypeVideo = 0x0008` + `WVID` `index/<cam>` blocks with zero CGO/ffmpeg dependencies; Python `wshard.video` (`PyAV` / `Pillow`) and browser `WebCodecs` handle optional encode/decode.
 - **No query language.** For search-by-similarity, use the DeepData bridge (see below).
 
 ---
@@ -549,14 +553,14 @@ Hits return episode references; the caller reads the `.wshard` file directly for
 - `xxhash>=3.0` — xxHash64 name hashing
 - `zstandard>=0.21.0` — Zstd compression
 - `lz4>=4.0.0` — LZ4 compression
-- Optional: `ml-dtypes>=0.3` (bf16), `h5py>=3.0` (HDF5 import), `torch>=2.0` (PyTorch tensors)
+- Optional: `ml-dtypes>=0.3` (bf16), `h5py>=3.0` (ALOHA/robomimic/HDF5 import), `av` & `Pillow` (`wshard.video`), `mcap` (ROS2/MCAP import), `torch>=2.0` (PyTorch / LeRobot)
 
-**TypeScript** (`package.json`):
-- `@bokuweb/zstd-wasm` — Zstd compression via WebAssembly
-- `fflate` — Deflate/LZ4 compression
-- `xxhash-wasm` — xxHash64 via WebAssembly
+**TypeScript** (`js/package.json` — `@wshard/core` read-only reader):
+- `@bokuweb/zstd-wasm` — Zstd decompression via WebAssembly
+- `xxhash-wasm` (optional) — xxHash64 via WebAssembly
 
-**Go** (`go.mod`):
+**Go** (`go/go.mod`):
 - `github.com/cespare/xxhash/v2` — xxHash64
-- `github.com/klauspost/compress` — Zstd and LZ4
+- `github.com/klauspost/compress` — Zstd
+- `github.com/pierrec/lz4/v4` — LZ4 block codec
 - Standard library `hash/crc32` — CRC32C (Castagnoli)

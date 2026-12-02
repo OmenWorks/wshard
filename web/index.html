@@ -218,76 +218,80 @@
 
 One-file episodes for robots, RL, and world models.
 
-A `.wshard` file stores one episode: observations, actions, rewards, done
-flags, metadata, and optional model prediction / uncertainty / residual
-lanes. Each block is independently addressable and independently
-compressed.
+A `.wshard` file stores one sealed episode: observations (raw tensors or
+keyframe-indexed video bitstreams), actions, multi-rate sensor timelines,
+event/subtask spans, rewards, termination/truncation flags, and optional
+world-model prediction, uncertainty, and residual lanes. Derived lanes can live
+inside the episode or in separate cryptographically linked overlay shards, and
+finished episodes can be packed into 64-byte-aligned `.wpack` bundles for
+2-RTT HTTP 206 / S3 Range-GET access.
 
 ```
-episode.wshard
-├── meta/episode      → {"episode_id": "ep_001", "env_id": "Manip-v2", "length_T": 500}
-├── signal/rgb        → [500, 84, 84, 3] uint8     (zstd compressed)
-├── signal/joint_pos  → [500, 7] float32           (uncompressed, 32-byte aligned)
-├── action/ctrl       → [500, 7] float32
-├── reward            → [500] float32
-├── done              → [500] bool
-├── omen/joint_pos/dreamer    → [500, 7] float32   (model predictions)
-├── uncert/joint_pos/std      → [500, 7] float32   (uncertainty)
-└── residual/joint_pos/sign2nddiff → packed bits   (residual encoding)
+episode.wshard (role=0x05)
+├── meta/wshard              → {"endianness": "little", "format": "W-SHARD", "residual_edges": "pad", "version": "0.2"}
+├── meta/episode             → {"episode_id": "ep_001", "env_id": "Manip-v2", "length_T": 500}
+├── signal/cam_front         → H.264 / AV1 / MJPEG short-GOP bitstream (ContentTypeVideo, uncompressed)
+├── index/cam_front          → WVID v1 frame & keyframe table [16 + 32×500 B]
+├── signal/joint_pos         → [500, 7] float32           (32-byte aligned)
+├── time/signal/imu          → [2000] int64               (200 Hz asynchronous sensor timeline, ns)
+├── action/ctrl              → [500, 7] float32
+├── event/subtasks           → wshard.event.v1 JSON       (timestamped subtask / language intervals)
+├── reward / done / truncation → [500] float32 / bool / bool
+├── omen/joint_pos/dreamer   → [500, 7] float32           (model predictions)
+├── uncert/joint_pos/dreamer/std → [500, 7] float32       (uncertainty)
+├── residual/joint_pos/sign2nddiff → packed bits          (residual encoding)
+└── meta/identity            → canonical SHA-256 leaf map over all uncompressed blocks
 ```
 
 ## Try it in 60 seconds
 
 ```bash
 git clone https://github.com/phenomenon0/wshard
-cd wshard/py
-pip install -e ".[dev]"
+cd wshard
+pip install -e "./py[dev,bf16,hdf5]"
 
-python ../examples/write_cartpole.py
-python ../examples/read_cartpole.py examples/cartpole.wshard
-wshard inspect examples/cartpole.wshard      # CLI: also `wshard verify`, `convert`, `export`, `doctor`
+python examples/write_cartpole.py
+python examples/read_cartpole.py
+wshard inspect examples/cartpole.wshard
+wshard verify examples/cartpole.wshard --identity
+wshard qa examples/cartpole.wshard
 ```
 
 ## Why WShard?
 
-Robotics and RL trajectory data has several good ecosystems already, but no
-small neutral file format focused specifically on **self-contained tensor
-episodes plus world-model prediction lanes**. WShard tries to fill that
-narrow gap:
+Robotics and RL trajectory data has good ecosystems for adjacent jobs, but lacked
+a small, neutral binary container focused on **self-contained, cryptographically
+sealed episodes plus derived world-model lanes**:
 
-- **One file = one episode.** Move it, archive it, mmap it, ship it across a network — the file is the unit of work.
-- **Per-block compression.** Zstd the video, leave the reward vector raw.
-- **Fast name lookup.** Index entries carry an xxHash64 of the block name, so finding `signal/joint_pos` is a quick scan over fixed-size index slots, no string-table parse, no full deserialization.
-- **32-byte aligned data.** Read with `mmap()` + pointer cast for low-copy reads.
-- **CRC32C checksums.** Hardware-accelerated integrity per block.
-- **Streaming writer.** Record a live loop timestep by timestep; `end_episode()` writes, seals, and renames `.partial` into place. Nothing partial is ever visible — and nothing is durable before that call.
-- **Cross-language.** Python, TypeScript, and Go readers/writers from one spec.
+- **One file = one sealed episode.** `meta/identity` commits to the SHA-256 of every block's uncompressed bytes in canonical JSON (`glyph SPEC-CANON`), invariant across `none`, `zstd`, and `lz4` layouts and across Python and Go writers.
+- **Per-block compression & zero-copy alignment.** Zstd or LZ4 tensor blocks, leave small vectors raw, keep encoded video uncompressed for direct byte-range seeks, and align blocks to 32 or 64 bytes for `mmap()`.
+- **O(1) xxHash64 block lookup & selective lane reads.** Scan 48-byte index slots and seek straight to `lanes=["action"]` or `channels=["joint_pos"]` without touching camera payloads.
+- **Publish-once streaming writer.** Record a live loop timestep by timestep; `end_episode()` writes, seals `meta/identity`, `fsync`s, and atomically renames off `.partial`.
+- **Cross-language.** Full readers and writers in Python and Go, plus a hardened read-only TypeScript/browser reader (`@wshard/core`) powering `viewer/`.
 
 ## What WShard is not
 
-WShard is not a database. It is not a training framework. It is not a
-replacement for LeRobot, MCAP, Zarr, HDF5, or Parquet.
+WShard is not a database, a pub/sub transport, or a training framework. It does
+not try to replace LeRobot, MCAP, Zarr, HDF5, or Parquet:
 
 | When you want… | Reach for… |
 |---|---|
 | Hugging Face Hub-hosted robotics datasets | LeRobot (Parquet + MP4) |
-| Timestamped pub/sub robot logs | MCAP |
+| Live pub/sub ROS2 recording bags | MCAP |
 | Chunked N-dimensional arrays on cloud storage | Zarr |
-| Mature scientific array storage | HDF5 |
-| Self-contained episode files with named tensor blocks **and** world-model lanes | WShard |
+| General-purpose scientific array storage | HDF5 |
+| Sealed episode files with video GOP seeks, multi-rate alignment, derived overlays, `.wpack` Range-GET bundles, and world-model lanes | WShard |
 
-WShard complements these formats. We provide bridges where it makes sense.
+WShard provides tested importers/adapters for ALOHA/ACT & robomimic HDF5,
+ROS2/MCAP, LeRobot, and DreamerV3 NPZ.
 
 ## Install
-
-These are git-install commands. Registry packages on PyPI / npm will follow
-once the format and API stabilize.
 
 ```bash
 # Python
 pip install "git+https://github.com/phenomenon0/wshard.git#subdirectory=py"
 
-# TypeScript (clone + build is the most reliable path today)
+# TypeScript read-only reader (@wshard/core)
 git clone https://github.com/phenomenon0/wshard
 cd wshard/js && npm ci && npm run build
 
@@ -300,20 +304,11 @@ go get github.com/phenomenon0/wshard/go@latest
 ### Python
 
 ```python
-from wshard import load_wshard, save_wshard
+from wshard import load_wshard, save_wshard, verify_identity
 from wshard.types import Episode, Channel, DType
 import numpy as np
 
-# Read
-ep = load_wshard("episode.wshard")
-print(ep.id, ep.env_id, ep.length)
-obs = ep.observations["joint_pos"].data   # np.ndarray [T, 7]
-act = ep.actions["ctrl"].data             # np.ndarray [T, 7]
-
-# Read only one channel (streams just that block from disk)
-ep_small = load_wshard("episode.wshard", channels=["ctrl"])
-
-# Write
+# Write a sealed episode
 ep = Episode(id="ep_001", length=100)
 ep.env_id = "ManipulationEnv-v2"
 ep.observations["joint_pos"] = Channel(
@@ -324,49 +319,54 @@ ep.actions["ctrl"] = Channel(
     name="ctrl", dtype=DType.FLOAT32,
     shape=[7], data=np.random.randn(100, 7).astype(np.float32),
 )
-ep.rewards = Channel(name="reward", dtype=DType.FLOAT32, data=np.zeros(100, dtype=np.float32))
+ep.rewards = Channel(
+    name="reward", dtype=DType.FLOAT32,
+    shape=[], data=np.zeros(100, dtype=np.float32),
+)
 save_wshard(ep, "episode.wshard", compression="zstd")
+
+# Verify cryptographic seal and selectively read only the action lane
+digest = verify_identity("episode.wshard")
+ep_act = load_wshard("episode.wshard", lanes=["action"], channels=["ctrl"])
 ```
 
 ### Streaming (live recording)
 
 ```python
-from wshard.streaming import WShardStreamWriter
+from wshard.streaming import ChannelDef, WShardStreamWriter
+from wshard.types import DType
 
 channels = [
-    {"id": "joint_pos", "dtype": "f32", "shape": [7]},
-    {"id": "ctrl", "dtype": "f32", "shape": [7]},
+    ChannelDef("joint_pos", DType.FLOAT32, [7]),
+    ChannelDef("ctrl", DType.FLOAT32, [7]),
 ]
 
 with WShardStreamWriter("recording.wshard", "ep_001", channels) as w:
-    w.begin_episode()
+    w.begin_episode(env_id="ManipulationEnv-v2")
     for t in range(1000):
         obs, reward, done = env.step(action)
-        w.write_timestep({"joint_pos": obs, "ctrl": action}, reward=reward, done=done)
-    w.end_episode()  # atomic rename from .partial
+        w.write_timestep(t, {"joint_pos": obs}, {"ctrl": action}, reward, done)
+    w.end_episode()  # write, seal with meta/identity, fsync, rename off .partial
 ```
 
-### TypeScript
+### TypeScript (`@wshard/core` read-only Node.js & browser reader)
 
 ```typescript
-import { WShardWriter, WShardReader } from '@wshard/core';
+import { WShardReader, parseVideoIndex } from '@wshard/core';
 
-// Write
-const writer = new WShardWriter('episode.wshard', { compression: 'lz4' });
-writer
-  .setEpisode({ episode_id: 'ep_001', length_t: 100, env_id: 'MyEnv-v0' })
-  .addChannel({ id: 'state', dtype: 'f32', shape: [4] })
-  .setSignalFloat32_2D('state', observations)
-  .setActionFloat32_2D('ctrl', actions)
-  .setReward(rewards)
-  .setDone(doneFlags);
-await writer.write();
+// Read & verify sealed identity (Node.js path or Browser ArrayBuffer/Uint8Array)
+const reader = await WShardReader.open('episode.wshard');
+const verifiedHex = await reader.verifyIdentity();
 
-// Read
-const reader = new WShardReader('episode.wshard');
-await reader.open();
 const obs = await reader.getSignalFloat32_2D('state', 4);
 const act = await reader.getActionFloat32_2D('ctrl', 2);
+
+// Robotics v0.2 video: slice minimal enclosing GOP packets for WebCodecs
+if (reader.hasBlock('index/cam_front')) {
+  const { gop, packets } = await reader.getVideoGopPackets('cam_front', 42);
+  const wvid = parseVideoIndex(await reader.readBlock('index/cam_front'));
+  console.log(verifiedHex, wvid.frameCount, gop.keyframeIdx, packets.length);
+}
 await reader.close();
 ```
 
@@ -388,120 +388,94 @@ ep := &shard.WShardEpisode{
     },
     Rewards: rewards,
 }
-shard.CreateWShard("episode.wshard", ep)
+err := shard.CreateWShard("episode.wshard", ep)
 
-// Read
-ep, err := shard.OpenWShard("episode.wshard")
+// Verify & selectively read
+id, err := shard.VerifyIdentity("episode.wshard")
+loaded, err := shard.OpenWShardWithOptions("episode.wshard", shard.OpenWShardOptions{
+    Lanes: []string{"signal", "action"},
+})
 ```
 
-## Performance
+## Robotics v0.2 Highlights
 
-Go reads a T=1000 episode (~21 MB raw) in ~5 ms (4.1 GB/s, memory-bandwidth limited).
-Python reads in ~5.6 ms; writes in ~43 ms (no compression) or ~165 ms (zstd, 1.97× smaller).
-Header + index lookup alone takes ~8 µs in Go, and 9.8 µs per file in Python across
-1000 real episode files — 100,000+ index scans per second.
+- **Opaque keyframe-indexed video (`ContentTypeVideo = 0x0008` + `WVID`):** Short-GOP H.264, AV1, or MJPEG bitstreams stored uncompressed in `signal/<cam>` with a fixed-stride `16 + 32×N` byte `index/<cam>`, sealed in `meta/identity`, enabling O(1) enclosing-GOP random frame seeks (`encode_video_channel`, `read_video_frames`).
+- **Multi-rate timelines, events & causal alignment:** Native per-channel `time/<lane>/<ch>` `int64` nanosecond timelines, canonical JSON `event/<name>` (`wshard.event.v1`), and leak-free `ep.align(to="50hz", policy="causal_nearest")` + `ep.active_events()`.
+- **Fail-closed derived overlays:** `save_overlay()` writes `meta/overlay` (`wshard.overlay.v1`) committing to `parent_identity` without duplicating raw observations; `load_wshard(..., overlays=[...], verify_links=True)` verifies parent and overlay seals on disk before merging.
+- **`.wpack` dataset bundles (`role = 0x09`):** 64-byte-aligned multi-episode archives with Entry 0 `meta/pack_index` (`wshard.pack.v1`) for 2-RTT startup and minimal HTTP 206 / S3 Range-GET reads (`pack_wshards`, `WPackReader`, `HttpRangeReader`).
+- **`wshard qa` & ecosystem bridges:** 6 automated hygiene checks (`wshard.qa.v1` + `wshard.quarantine.v1`), plus `aloha_hdf5_to_wshard`, `mcap_to_wshard`, and hardened `wshard.lerobot`.
 
-Single-channel partial fetch from a 50 MB file:
-**WShard 111 µs vs NPZ 175 µs vs HDF5 273 µs.**
-
-See [bench/](https://github.com/phenomenon0/wshard/tree/main/bench) for write/read benchmarks across compression types vs NumPy NPZ, HDF5, and Parquet.
+See [docs/ROBOTICS_V02_SPEC.md](https://github.com/phenomenon0/wshard/blob/main/docs/ROBOTICS_V02_SPEC.md) and [bench/](https://github.com/phenomenon0/wshard/tree/main/bench) for the full wire spec and preregistered benchmark receipts.
 
 ## Format
 
-64-byte header, 48-byte index entries, aligned data blocks. Built on the
-Shard container (role `0x05`).
+64-byte header, 48-byte index entries, aligned data blocks on Shard v2 (`role = 0x05` for `.wshard`, `role = 0x09` for `.wpack`).
 
 ```
-[Header 64B] [Index N×48B] [String Table] [Padding] [Data Blocks...]
+[Header 64B] [Index N×48B] [String Table] [Padding] [Aligned Data Blocks...]
 ```
 
-Block names are hierarchical paths:
-
-| Prefix | Content |
-|--------|---------|
-| `meta/` | JSON metadata (`meta/wshard`, `meta/episode`, `meta/channels`) |
-| `signal/` | Observation tensors |
+| Prefix / Block | Content |
+|---|---|
+| `meta/` | Canonical JSON (`meta/wshard`, `meta/episode`, `meta/channels`, `meta/provenance`, `meta/overlay`, `meta/identity`) |
+| `signal/` | Observation tensors or uncompressed `ContentTypeVideo` (`0x0008`) bitstreams |
+| `index/` | `WVID` v1 binary video frame/keyframe tables (`ContentTypeBlob = 0x000A`) |
 | `action/` | Action tensors |
-| `time/` | Timestamps (`time/ticks`, `time/timestamps_ns`) |
+| `time/` | Episode (`time/ticks`, `time/timestamps_ns`) and per-channel (`time/<lane>/<ch>`) timelines |
+| `event/` | Subtask / language / contact segments (`wshard.event.v1`) |
 | `omen/` | Model prediction tensors |
 | `uncert/` | Uncertainty estimates |
-| `residual/` | Compressed residual encodings |
-| `reward` | Reward signal (float32) |
-| `done` | Termination flags (bool) |
+| `residual/` | Packed residual encodings |
+| `reward` / `done` / `truncation` | Scalar reward (`f32`), terminal (`bool`), and horizon truncation (`bool`) |
 
 13 data types: `f32`, `f64`, `f16`, `bf16`, `i64`, `i32`, `i16`, `i8`, `u64`, `u32`, `u16`, `u8`, `bool`.
 
-Compression: none, zstd, or lz4 — per block. Checksums: CRC32C (Castagnoli).
-
-See [docs/DEEP_DIVE.md](https://github.com/phenomenon0/wshard/blob/main/docs/DEEP_DIVE.md) for the byte-level spec.
-
 ## Cross-language parity
 
-All three implementations produce identical binary output for the same
-input. Verified by golden-file tests:
-
-- Go generates reference `.wshard` files (`golden/generate.go`)
-- Python and TypeScript read them and assert byte-level correctness
-- CRC32C, xxHash64, dtype sizes, and block layout are checked against committed reference values (`golden/golden_hashes.json`)
+- Go and Python writers emit identical 64-hex `episode_identity` digests across v0.1 and Robotics v0.2 episodes and overlays.
+- Go generates reference `.wshard` files (`golden/generate.go`); Go, Python, and TypeScript (`@wshard/core`) verify CRC32C, xxHash64, tensor payloads, and `meta/identity` against `golden/golden_hashes.json`.
 
 ```
 CRC32C("hello")          = 0x9a71bb4c
 xxHash64("signal/obs")   = 0x86f8c8413116a0ae
 ```
 
-## Status
-
-**Beta.** The format is stable enough to try, but we are still looking for
-feedback on schemas, video blocks, and converters. The Show HN launch is
-intentional — the goal is to find sharp edges before declaring 1.0.
-
-## Known limitations
-
-- **No native video block type.** Camera data is stored as raw tensors. H.264 / H.265 / AV1 block types are future work.
-- **No Arrow / Polars / DuckDB integration** yet.
-- **No formal schema registry** — block-name conventions are advisory.
-- **Cloud / object-store behavior** has not been stress-tested.
-- **Few external users** so far. The launch is the bug-finding pass.
-
 ## CLI
 
-After `pip install`, the `wshard` script is on PATH:
-
 ```bash
-wshard inspect episode.wshard          # block list + dtype + shape + size
-wshard verify episode.wshard           # CRC32C check every block
-wshard convert input.npz output.wshard # auto-detect (DreamerV3 NPZ today)
+wshard inspect episode.wshard                      # block inventory (also inspects .wpack bundles)
+wshard verify episode.wshard --identity            # streaming CRC32C + SHA-256 meta/identity check
+wshard qa dataset_dir/ --json qa.json --quarantine quarantine.json
+wshard pack episodes_dir/ -o dataset.wpack         # 64B-aligned .wpack bundle for Range-GET
+wshard unpack dataset.wpack -o extracted_dir/      # bit-exact verified unpack
+wshard convert input.npz output.wshard             # DreamerV3 NPZ <-> WShard
 wshard export episode.wshard --format dreamer
-wshard doctor                          # version + dependency check
+wshard doctor                                      # version + dependency status
 ```
 
-`python -m wshard ...` also works.
+## Synchronized Browser Episode Inspector
 
-## Web viewer
+A zero-upload browser episode inspector powered by `@wshard/core` lives in [viewer/](https://github.com/phenomenon0/wshard/tree/main/viewer). Drop any v0.1 or Robotics v0.2 `.wshard` file in to inspect SHA-256 seal status, WebCodecs/MJPEG/RGB camera frames, synchronized multi-rate telemetry + `omen`/`uncert` bands, and `event/*` swimlanes. Build: `cd viewer && npm ci && npm run build`.
 
-A small browser-only viewer for `.wshard` files lives in [viewer/](https://github.com/phenomenon0/wshard/tree/main/viewer).
-Drag a file in to see episode metadata + the block list (no decoding, no upload —
-parsing happens client-side). Build: `cd viewer && npm install && npm run build`.
+## Status & Known Limitations
+
+**Beta (`robotics-v02`).**
+
+- **No Arrow / Polars / DuckDB zero-copy bridge** yet.
+- **No mandatory schema registry** — block-name conventions remain advisory.
+- **TypeScript (`@wshard/core`) is intentionally read-only** — episodes and `.wpack` bundles are written from Python or Go.
 
 ## Docs
 
-- [Format at a glance](https://github.com/phenomenon0/wshard/blob/main/docs/FORMAT.md) — header, index, namespaces in 2 minutes.
-- [Deep Dive](https://github.com/phenomenon0/wshard/blob/main/docs/DEEP_DIVE.md) — full byte-level spec.
+- [Format at a glance](https://github.com/phenomenon0/wshard/blob/main/docs/FORMAT.md) — header, index, namespaces, and identity rules.
+- [Robotics v0.2 Spec](https://github.com/phenomenon0/wshard/blob/main/docs/ROBOTICS_V02_SPEC.md) — wire & API spec for video, multi-rate/events, overlays, `.wpack`, `wshard qa`, and bridges.
+- [Deep Dive](https://github.com/phenomenon0/wshard/blob/main/docs/DEEP_DIVE.md) — architecture and cross-language interop details.
 - [FAQ](https://github.com/phenomenon0/wshard/blob/main/docs/FAQ.md) — common questions.
-- [Why not HDF5?](https://github.com/phenomenon0/wshard/blob/main/docs/WHY_NOT_HDF5.md) — honest comparison.
-- [Why not LeRobot?](https://github.com/phenomenon0/wshard/blob/main/docs/WHY_NOT_LEROBOT.md) — different layer, different problem.
-- [Security](https://github.com/phenomenon0/wshard/blob/main/SECURITY.md) — threat model and reader hardening.
-- [Benchmarks](https://github.com/phenomenon0/wshard/blob/main/bench/README.md) — write/read across formats and compressions.
-
-## Contributing
-
-Open issues for broken readers, bad benchmarks, malformed files, or
-converter requests. The most useful feedback right now:
-
-1. What format do you use today?
-2. Where would WShard break in your pipeline?
-3. What benchmark would make this credible?
-4. Which converter should exist first: LeRobot, MCAP, RLDS, Minari, D4RL, or Zarr?
+- [Roadmap](https://github.com/phenomenon0/wshard/blob/main/docs/ROADMAP.md) — completed milestones and open items.
+- [Why not HDF5?](https://github.com/phenomenon0/wshard/blob/main/docs/WHY_NOT_HDF5.md) — tradeoffs vs HDF5.
+- [Why not LeRobot?](https://github.com/phenomenon0/wshard/blob/main/docs/WHY_NOT_LEROBOT.md) — dataset publishing vs runtime episode shards.
+- [Security](https://github.com/phenomenon0/wshard/blob/main/SECURITY.md) — threat model and shipped reader hardening.
+- [Benchmarks](https://github.com/phenomenon0/wshard/blob/main/bench/README.md) — preregistered benchmark suites and receipts.
 
 ## License
 

@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, robotics-v02]
   pull_request:
-    branches: [main]
+    branches: [main, robotics-v02]
 
 permissions:
   contents: read
@@ -24,8 +24,8 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[dev,bf16,hdf5]"
-          pip install build twine
-      - name: Test
+          pip install av pillow mcap build twine
+      - name: Test (unit, v0.2, bridges, QA, live doc snippets)
         working-directory: py
         run: pytest -q tests/
       - name: Build distribution
@@ -35,7 +35,7 @@ jobs:
           python -m twine check dist/*
 
   wshard-typescript:
-    name: TypeScript (Node 20)
+    name: TypeScript @wshard/core (Node 20)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -57,6 +57,29 @@ jobs:
         working-directory: js
         run: npm pack --dry-run
 
+  wshard-viewer:
+    name: Browser Viewer (Node 20)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: viewer/package-lock.json
+      - name: Install
+        working-directory: viewer
+        run: npm ci
+      - name: Typecheck
+        working-directory: viewer
+        run: npm run typecheck
+      - name: Build bundle
+        working-directory: viewer
+        run: npm run build
+      - name: Test
+        working-directory: viewer
+        run: npm test
+
   wshard-go:
     name: Go (1.23)
     runs-on: ubuntu-latest
@@ -68,18 +91,18 @@ jobs:
           cache-dependency-path: go/go.sum
       - name: Build
         working-directory: go
-        run: go build ./shard/...
+        run: go build ./...
       - name: Vet
         working-directory: go
-        run: go vet ./shard/...
-      - name: Test
+        run: go vet ./...
+      - name: Test (race detector)
         working-directory: go
-        run: go test ./shard/...
+        run: go test -race -count=1 ./...
 
   wshard-golden:
     name: Cross-language golden parity
     runs-on: ubuntu-latest
-    needs: [wshard-python, wshard-typescript, wshard-go]
+    needs: [wshard-python, wshard-typescript, wshard-viewer, wshard-go]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -105,11 +128,11 @@ jobs:
             git diff --stat -- golden/
             exit 1
           fi
-      - name: Python interop tests
+      - name: Python interop & identity parity tests
         working-directory: py
         run: |
-          pip install -e ".[dev,bf16]"
-          pytest -q tests/test_interop.py
+          pip install -e ".[dev,bf16,hdf5]"
+          pytest -q tests/test_interop.py tests/test_identity_parity.py
       - name: TypeScript interop tests
         working-directory: js
         run: |
