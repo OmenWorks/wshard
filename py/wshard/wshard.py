@@ -17,7 +17,7 @@ import os
 import struct
 import tempfile
 from pathlib import Path
-from typing import Union, BinaryIO, Dict, Any, Optional, List, Set, Tuple
+from typing import Union, BinaryIO, Dict, Any, Optional, List, Sequence, Set, Tuple
 import numpy as np
 
 import crc32c
@@ -29,12 +29,25 @@ from .types import (
     Episode,
     Channel,
     DType,
+    EventSegment,
+    EventTrack,
     Format,
+    OverlayConflictError,
+    OverlayLinkError,
+    OverlayMeta,
     TimebaseSpec,
     TimebaseType,
     Residual,
     Modality,
     Provenance,
+    VIDEO_CODEC_CONTENT_TYPE,
+    VideoIndex,
+    VideoMeta,
+    _EPOCH_NS_STR_RE,
+    _HEX64_RE,
+    _validate_event_track_name,
+    _validate_overlay_meta,
+    _validate_timestamps_array,
 )
 from .compress import (
     CompressionType,
@@ -60,6 +73,13 @@ from .residual import (
 # container revision in the header; this one names the metadata schema and must
 # match what the Go writer emits, since it is inside the seal.
 WSHARD_VERSION = "0.1"
+WSHARD_VERSION_V02 = "0.2"
+SUPPORTED_WSHARD_VERSIONS = frozenset({WSHARD_VERSION, WSHARD_VERSION_V02})
+
+# Robotics v0.2 canonical block names & schemas
+OVERLAY_BLOCK = "meta/overlay"
+OVERLAY_SCHEMA = "wshard.overlay.v1"
+EVENT_SCHEMA = "wshard.event.v1"
 
 # Residual encoding identifiers
 RESIDUAL_ENCODING_RAW = "raw"
@@ -230,75 +250,10 @@ def _channel_filter_keep(name: str, allowed: set) -> bool:
     return _block_filter_keep(name, channel_filter=allowed, lane_filter=None)
 
 
-def load_wshard(
-    path_or_file: Union[str, Path, BinaryIO],
-    channels: Optional[List[str]] = None,
-    lanes: Optional[List[str]] = None,
-) -> Episode:
-    """
-    Load an episode from W-SHARD format.
-
-    Args:
-        path_or_file: File path or file-like object
-        channels: Optional list of channel ids to load (e.g. ``["state", "ctrl"]``).
-        lanes: Optional list of canonical lane names to load (closed set of 9:
-            ``signal``, ``action``, ``reward``, ``done``, ``omen``, ``uncert``,
-            ``residual``, ``event``, ``time``). Unknown lane names raise ValueError.
-            Evaluated before seeking/reading/decompressing payload blocks.
-
-    Returns:
-        Episode with loaded data
-    """
-    lane_filter = _validate_lanes(lanes)
-    channel_filter = set(channels) if channels is not None else None
-
-    # Fast path: with a real file and any lane/channel filter, stream just the
-    # header + index + string table + the requested blocks instead of slurping
-    # the whole file.
-    if isinstance(path_or_file, (str, Path)) and (
-        channel_filter is not None or lane_filter is not None
-    ):
-        return _decode_wshard_streaming(
-            str(path_or_file), channel_filter=channel_filter, lane_filter=lane_filter
-        )
-
-    if isinstance(path_or_file, (str, Path)):
-        with open(path_or_file, "rb") as f:
-            data = f.read()
-    else:
-        data = path_or_file.read()
-
-    return _decode_wshard(data, channels=channels, lanes=lanes)
-
-
-def compute_crc32(data: bytes) -> int:
-    """
-    Compute CRC32C (Castagnoli) checksum, matching Go's crc32.Castagnoli.
-    """
-    return crc32c.crc32c(data)
-
-
-def save_wshard(
-    ep: Episode,
-    path_or_file: Union[str, Path, BinaryIO],
-    compression: CompressionType = CompressionType.NONE,
-    compression_level: CompressionLevel = CompressionLevel.DEFAULT,
+def _write_atomic(
+    data: bytes, path_or_file: Union[str, Path, BinaryIO]
 ) -> None:
-    """
-    Save an episode to W-SHARD format.
-
-    On filesystem paths, writes atomically via a sibling temp file, fsyncs
-    before rename, and replaces the target path via ``os.replace``.
-
-    Args:
-        ep: Episode to save
-        path_or_file: Output file path or file-like object
-        compression: Compression algorithm to use
-        compression_level: Compression level
-    """
-    ep.validate()
-    data = _encode_wshard(ep, compression, compression_level)
-
+    """Write bytes atomically on filesystem paths (temp file + fsync + os.replace)."""
     if isinstance(path_or_file, (str, Path)):
         target = Path(path_or_file)
         tmp_path: Optional[Path] = None
@@ -334,6 +289,355 @@ def save_wshard(
     else:
         # Caller owns the handle, so it owns the durability too.
         path_or_file.write(data)
+
+
+def _merge_overlay_into(
+    base: Episode, ov: Episode, allow_override: bool
+) -> None:
+    """Deterministically merge an overlay Episode into ``base`` with collision guards."""
+    # Uniform length compatibility check (§3.3):
+    # If both base and overlay declare positive uniform lengths and the overlay
+    # carries uniform (non-per-channel-timestamped) channels, lengths must match.
+    if base.length > 0 and ov.length > 0 and ov.length != base.length:
+        ov_channels = ov._iter_all_channels()
+        has_uniform_ch = any(
+            ch is not None and ch.timestamps_ns is None for _, ch in ov_channels
+        )
+        if has_uniform_ch or not ov_channels:
+            raise OverlayLinkError(
+                f"Overlay '{ov.id}' length mismatch: overlay length_T={ov.length}, "
+                f"base length_T={base.length}"
+            )
+
+    for name, ch in ov.observations.items():
+        if name in base.observations and not allow_override:
+            raise OverlayConflictError(
+                f"Overlay conflicts with existing observation channel 'signal/{name}' "
+                "(pass allow_override=True to overwrite)"
+            )
+        base.observations[name] = ch
+
+    for name, ch in ov.actions.items():
+        if name in base.actions and not allow_override:
+            raise OverlayConflictError(
+                f"Overlay conflicts with existing action channel 'action/{name}' "
+                "(pass allow_override=True to overwrite)"
+            )
+        base.actions[name] = ch
+
+    for ch_id, models in ov.omens.items():
+        for model_id, ch in models.items():
+            if model_id in base.omens.get(ch_id, {}) and not allow_override:
+                raise OverlayConflictError(
+                    f"Overlay conflicts with existing omen 'omen/{ch_id}/{model_id}' "
+                    "(pass allow_override=True to overwrite)"
+                )
+            base.omens.setdefault(ch_id, {})[model_id] = ch
+
+    for ch_id, models in ov.uncerts.items():
+        for model_id, utypes in models.items():
+            for utype, ch in utypes.items():
+                if (
+                    utype in base.uncerts.get(ch_id, {}).get(model_id, {})
+                    and not allow_override
+                ):
+                    raise OverlayConflictError(
+                        f"Overlay conflicts with existing uncert "
+                        f"'uncert/{ch_id}/{model_id}/{utype}' "
+                        "(pass allow_override=True to overwrite)"
+                    )
+                base.uncerts.setdefault(ch_id, {}).setdefault(model_id, {})[utype] = ch
+
+    for ch_id, res in ov.residuals.items():
+        if ch_id in base.residuals and not allow_override:
+            raise OverlayConflictError(
+                f"Overlay conflicts with existing residual 'residual/{ch_id}' "
+                "(pass allow_override=True to overwrite)"
+            )
+        base.residuals[ch_id] = res
+
+    for tname, track in ov.events.items():
+        if tname in base.events and not allow_override:
+            raise OverlayConflictError(
+                f"Overlay conflicts with existing event track 'event/{tname}' "
+                "(pass allow_override=True to overwrite)"
+            )
+        base.events[tname] = track
+
+    if ov.rewards is not None:
+        if base.rewards is not None and not allow_override:
+            raise OverlayConflictError(
+                "Overlay conflicts with existing 'reward' block "
+                "(pass allow_override=True to overwrite)"
+            )
+        base.rewards = ov.rewards
+
+    if ov.terminations is not None:
+        if base.terminations is not None and not allow_override:
+            raise OverlayConflictError(
+                "Overlay conflicts with existing 'done' block "
+                "(pass allow_override=True to overwrite)"
+            )
+        base.terminations = ov.terminations
+
+    if ov.truncations is not None:
+        if base.truncations is not None and not allow_override:
+            raise OverlayConflictError(
+                "Overlay conflicts with existing 'truncation' block "
+                "(pass allow_override=True to overwrite)"
+            )
+        base.truncations = ov.truncations
+
+
+def _load_single_wshard(
+    path_or_file: Union[str, Path, BinaryIO],
+    channel_filter: Optional[Set[str]],
+    lane_filter: Optional[Set[str]],
+    channels: Optional[List[str]],
+    lanes: Optional[List[str]],
+) -> Episode:
+    if isinstance(path_or_file, (str, Path)) and (
+        channel_filter is not None or lane_filter is not None
+    ):
+        return _decode_wshard_streaming(
+            str(path_or_file), channel_filter=channel_filter, lane_filter=lane_filter
+        )
+
+    if isinstance(path_or_file, (str, Path)):
+        with open(path_or_file, "rb") as f:
+            data = f.read()
+    else:
+        data = path_or_file.read()
+
+    return _decode_wshard(data, channels=channels, lanes=lanes)
+
+
+def load_wshard(
+    path_or_file: Union[str, Path, BinaryIO],
+    channels: Optional[List[str]] = None,
+    lanes: Optional[List[str]] = None,
+    overlays: Optional[Sequence[Union[str, Path]]] = None,
+    verify_links: bool = True,
+    allow_override: bool = False,
+) -> Episode:
+    """
+    Load an episode from W-SHARD format, optionally verifying and merging derived overlays.
+
+    Args:
+        path_or_file: File path or file-like object
+        channels: Optional list of channel ids to load (e.g. ``["state", "ctrl"]``).
+        lanes: Optional list of canonical lane names to load (closed set of 9:
+            ``signal``, ``action``, ``reward``, ``done``, ``omen``, ``uncert``,
+            ``residual``, ``event``, ``time``). Unknown lane names raise ValueError.
+            Evaluated before seeking/reading/decompressing payload blocks.
+        overlays: Optional sequence of overlay ``.wshard`` paths to merge in order.
+        verify_links: When True (default, fail-closed), runs full on-disk
+            ``verify_identity`` on source AND every overlay and asserts every
+            overlay's ``meta/overlay.parent_identity == src_identity``.
+        allow_override: When False (default, fail-closed), raises
+            ``OverlayConflictError`` on any channel/lane collision.
+
+    Returns:
+        Episode with loaded (and merged) data.
+    """
+    lane_filter = _validate_lanes(lanes)
+    channel_filter = set(channels) if channels is not None else None
+
+    if not overlays:
+        return _load_single_wshard(
+            path_or_file, channel_filter, lane_filter, channels, lanes
+        )
+
+    overlay_paths = list(overlays)
+    applied_identities: List[str] = []
+
+    # Handle BinaryIO seekability under verify_links=True (§3.3)
+    is_path = isinstance(path_or_file, (str, Path))
+    start_pos = 0
+    if not is_path:
+        is_seekable = hasattr(path_or_file, "seekable") and bool(
+            path_or_file.seekable()
+        )
+        if verify_links and not is_seekable:
+            raise OverlayLinkError(
+                "verify_links=True requires a file path or seekable BinaryIO stream"
+            )
+        if is_seekable:
+            start_pos = path_or_file.tell()
+
+    if verify_links:
+        try:
+            src_identity = verify_identity(path_or_file)
+        except Exception as exc:
+            raise OverlayLinkError(
+                f"Source episode identity verification failed: {exc}"
+            ) from exc
+        if not is_path:
+            path_or_file.seek(start_pos)
+
+        for ov_path in overlay_paths:
+            try:
+                ov_identity = verify_identity(ov_path)
+            except Exception as exc:
+                raise OverlayLinkError(
+                    f"Overlay {ov_path} identity verification failed: {exc}"
+                ) from exc
+            raw_ov = _read_single_block(ov_path, OVERLAY_BLOCK)
+            if raw_ov is None:
+                raise OverlayLinkError(
+                    f"Overlay {ov_path} missing required '{OVERLAY_BLOCK}' block"
+                )
+            ov_meta = _overlay_from_block(raw_ov)
+            if ov_meta.parent_identity != src_identity:
+                raise OverlayLinkError(
+                    f"Overlay {ov_path} parent_identity mismatch: "
+                    f"expected {src_identity}, got {ov_meta.parent_identity}"
+                )
+            applied_identities.append(ov_identity)
+    else:
+        for ov_path in overlay_paths:
+            raw_ov = _read_single_block(ov_path, OVERLAY_BLOCK)
+            if raw_ov is None:
+                raise OverlayLinkError(
+                    f"Overlay {ov_path} missing required '{OVERLAY_BLOCK}' block"
+                )
+            _overlay_from_block(raw_ov)
+            try:
+                applied_identities.append(episode_identity(ov_path))
+            except Exception:
+                pass
+
+    base = _load_single_wshard(
+        path_or_file, channel_filter, lane_filter, channels, lanes
+    )
+    for ov_path in overlay_paths:
+        ov_ep = _load_single_wshard(
+            ov_path, channel_filter, lane_filter, channels, lanes
+        )
+        _merge_overlay_into(base, ov_ep, allow_override=allow_override)
+
+    base.overlay = None
+    base.overlay_identities = applied_identities
+    return base
+
+
+def compute_crc32(data: bytes) -> int:
+    """
+    Compute CRC32C (Castagnoli) checksum, matching Go's crc32.Castagnoli.
+    """
+    return crc32c.crc32c(data)
+
+
+def save_wshard(
+    ep: Episode,
+    path_or_file: Union[str, Path, BinaryIO],
+    compression: CompressionType = CompressionType.NONE,
+    compression_level: CompressionLevel = CompressionLevel.DEFAULT,
+) -> None:
+    """
+    Save an episode to W-SHARD format.
+
+    On filesystem paths, writes atomically via a sibling temp file, fsyncs
+    before rename, and replaces the target path via ``os.replace``.
+
+    Args:
+        ep: Episode to save
+        path_or_file: Output file path or file-like object
+        compression: Compression algorithm to use
+        compression_level: Compression level
+    """
+    ep.validate()
+    data = _encode_wshard(ep, compression, compression_level)
+    _write_atomic(data, path_or_file)
+
+
+def save_overlay(
+    overlay_ep: Episode,
+    path_or_file: Union[str, Path, BinaryIO],
+    *,
+    parent_identity: Optional[str] = None,
+    parent_path: Optional[Union[str, Path]] = None,
+    overlay_kind: Optional[str] = None,
+    compression: CompressionType = CompressionType.ZSTD,
+    compression_level: CompressionLevel = CompressionLevel.DEFAULT,
+) -> str:
+    """Save a derived overlay shard (``meta/overlay`` + ``meta/identity``) and return its 64-hex identity.
+
+    If ``parent_path`` is provided and ``parent_identity`` is None, verifies the
+    parent on disk via ``verify_identity(parent_path)`` and extracts its
+    ``episode_id`` when not already set on ``overlay_ep.overlay``.
+    """
+    resolved_parent_id = parent_identity
+    if resolved_parent_id is None:
+        if parent_path is not None:
+            try:
+                resolved_parent_id = verify_identity(parent_path)
+            except Exception as exc:
+                raise OverlayLinkError(
+                    f"Parent episode verification failed for {parent_path}: {exc}"
+                ) from exc
+        elif overlay_ep.overlay is not None:
+            resolved_parent_id = overlay_ep.overlay.parent_identity
+        else:
+            raise OverlayLinkError(
+                "save_overlay requires parent_identity, parent_path, or overlay_ep.overlay"
+            )
+
+    if not isinstance(resolved_parent_id, str) or not _HEX64_RE.match(
+        resolved_parent_id
+    ):
+        raise OverlayLinkError(
+            f"parent_identity must be 64 lowercase hex chars, got {resolved_parent_id!r}"
+        )
+
+    parent_episode_id = (
+        overlay_ep.overlay.parent_episode_id
+        if overlay_ep.overlay is not None and overlay_ep.overlay.parent_episode_id
+        else ""
+    )
+    if not parent_episode_id and parent_path is not None:
+        raw_meta_ep = _read_single_block(parent_path, "meta/episode")
+        if raw_meta_ep is not None:
+            try:
+                parent_episode_id = str(
+                    json.loads(raw_meta_ep.decode("utf-8")).get("episode_id", "")
+                )
+            except Exception:
+                parent_episode_id = ""
+    if not parent_episode_id:
+        parent_episode_id = overlay_ep.id
+
+    resolved_kind = (
+        overlay_kind
+        if overlay_kind is not None
+        else (overlay_ep.overlay.overlay_kind if overlay_ep.overlay is not None else "")
+    )
+    allow_ov = (
+        overlay_ep.overlay.allow_override
+        if overlay_ep.overlay is not None
+        else False
+    )
+
+    ov_meta = OverlayMeta(
+        parent_identity=resolved_parent_id,
+        parent_episode_id=parent_episode_id,
+        overlay_kind=resolved_kind,
+        allow_override=allow_ov,
+    )
+    _validate_overlay_meta(ov_meta)
+
+    prev_overlay = overlay_ep.overlay
+    try:
+        overlay_ep.overlay = ov_meta
+        overlay_ep.validate()
+        data, identity_hex = _encode_wshard_with_identity(
+            overlay_ep, compression, compression_level
+        )
+    finally:
+        overlay_ep.overlay = prev_overlay
+
+    _write_atomic(data, path_or_file)
+    return identity_hex
 
 
 def _parse_and_validate_header(
@@ -709,7 +1013,203 @@ def _timebase_meta(tb: TimebaseSpec) -> Dict[str, Any]:
     if tb.type == TimebaseType.TICKS and tb.tick_hz > 0:
         meta["tick_hz"] = tb.tick_hz
         meta["dt_ns"] = round(1e9 / tb.tick_hz)
+    if tb.epoch_ns_str:
+        if not isinstance(tb.epoch_ns_str, str) or not _EPOCH_NS_STR_RE.match(
+            tb.epoch_ns_str
+        ):
+            raise ValueError(
+                f"timebase.epoch_ns_str must be a base-10 integer string, "
+                f"got {tb.epoch_ns_str!r}"
+            )
+        meta["epoch_ns_str"] = tb.epoch_ns_str
     return meta
+
+
+def _uses_v02_features(ep: Episode) -> bool:
+    """Return True iff the episode uses any Robotics v0.2 feature (§0.1)."""
+    if ep.overlay is not None:
+        return True
+    if ep.events:
+        return True
+    if ep.timebase.epoch_ns_str:
+        return True
+    for _, ch in ep._iter_all_channels():
+        if ch is not None and (ch.is_video or ch.timestamps_ns is not None):
+            return True
+    return False
+
+
+def _encode_int64_le(arr: np.ndarray) -> bytes:
+    """Encode a 1-D int64 numpy array to contiguous little-endian bytes."""
+    a = np.ascontiguousarray(arr)
+    if a.ndim != 1 or a.dtype != np.dtype(np.int64):
+        raise ValueError(
+            f"Timestamp block must be 1-D int64, got shape={a.shape}, dtype={a.dtype}"
+        )
+    if a.dtype.byteorder == ">":
+        a = a.astype("<i8")
+    return a.tobytes()
+
+
+def _parse_int64_le(data: bytes, name: str) -> np.ndarray:
+    """Decode a contiguous little-endian int64 timestamp block."""
+    if len(data) % 8 != 0:
+        raise ValueError(
+            f"Timestamp block {name!r} byte length {len(data)} is not a multiple of 8"
+        )
+    arr = np.frombuffer(data, dtype="<i8").astype(np.int64, copy=True)
+    if len(arr) > 1 and bool(np.any(arr[1:] < arr[:-1])):
+        raise ValueError(
+            f"Timestamp block {name!r} is not monotonic non-decreasing"
+        )
+    return arr
+
+
+def _parse_video_meta(vdoc: Any) -> VideoMeta:
+    """Parse and strictly validate a ``video`` sub-object from ``meta/channels``."""
+    if not isinstance(vdoc, dict):
+        raise ValueError(
+            f"meta/channels video field must be an object, got {type(vdoc).__name__}"
+        )
+    required = ("codec", "pix_fmt", "width", "height", "gop_size", "fps")
+    for k in required:
+        if k not in vdoc:
+            raise ValueError(f"meta/channels video object missing required key {k!r}")
+    cfg = vdoc.get("codec_config_b64")
+    if cfg == "":
+        cfg = None
+    return VideoMeta(
+        codec=vdoc["codec"],
+        pix_fmt=vdoc["pix_fmt"],
+        width=vdoc["width"],
+        height=vdoc["height"],
+        gop_size=vdoc["gop_size"],
+        fps=float(vdoc["fps"]),
+        codec_config_b64=cfg,
+    )
+
+
+def _event_block(track_name: str, track: EventTrack) -> bytes:
+    """Serialize an ``event/<name>`` track to canonical JSON (``wshard.event.v1``)."""
+    _validate_event_track_name(track_name)
+    sorted_segs = sorted(
+        track.segments, key=lambda s: (s.start_ns, s.end_ns, s.label)
+    )
+    seg_docs = []
+    for idx, seg in enumerate(sorted_segs):
+        s_ns = _check_safe_int(f"event/{track_name}[{idx}].start_ns", seg.start_ns)
+        e_ns = _check_safe_int(f"event/{track_name}[{idx}].end_ns", seg.end_ns)
+        if s_ns > e_ns:
+            raise ValueError(
+                f"event/{track_name}[{idx}] start_ns ({s_ns}) > end_ns ({e_ns})"
+            )
+        if not isinstance(seg.label, str):
+            raise ValueError(f"event/{track_name}[{idx}].label must be a string")
+        if not isinstance(seg.meta, dict):
+            raise ValueError(f"event/{track_name}[{idx}].meta must be a dict")
+        seg_docs.append(
+            {
+                "start_ns": s_ns,
+                "end_ns": e_ns,
+                "label": seg.label,
+                "meta": dict(seg.meta) if seg.meta else {},
+            }
+        )
+    return _meta_block({"schema": EVENT_SCHEMA, "segments": seg_docs})
+
+
+def _event_from_block(track_name: str, data: bytes) -> EventTrack:
+    """Decode and strictly validate an ``event/<name>`` JSON block."""
+    _validate_event_track_name(track_name)
+    doc = json.loads(data.decode("utf-8"))
+    if not isinstance(doc, dict):
+        raise ValueError(
+            f"event/{track_name} must be a JSON object, got {type(doc).__name__}"
+        )
+    schema = doc.get("schema")
+    if schema != EVENT_SCHEMA:
+        raise ValueError(
+            f"event/{track_name} invalid schema: {schema!r} (expected {EVENT_SCHEMA!r})"
+        )
+    raw_segs = doc.get("segments")
+    if not isinstance(raw_segs, list):
+        raise ValueError(f"event/{track_name} 'segments' must be a list")
+
+    segments: List[EventSegment] = []
+    for idx, item in enumerate(raw_segs):
+        if not isinstance(item, dict):
+            raise ValueError(
+                f"event/{track_name} segment {idx} must be a JSON object"
+            )
+        for req_key in ("start_ns", "end_ns", "label", "meta"):
+            if req_key not in item:
+                raise ValueError(
+                    f"event/{track_name} segment {idx} missing required key {req_key!r}"
+                )
+        s_ns = _check_safe_int(
+            f"event/{track_name}[{idx}].start_ns", item["start_ns"]
+        )
+        e_ns = _check_safe_int(f"event/{track_name}[{idx}].end_ns", item["end_ns"])
+        if s_ns > e_ns:
+            raise ValueError(
+                f"event/{track_name}[{idx}] start_ns ({s_ns}) > end_ns ({e_ns})"
+            )
+        label = item["label"]
+        if not isinstance(label, str):
+            raise ValueError(
+                f"event/{track_name}[{idx}].label must be a string, got {type(label).__name__}"
+            )
+        meta = item["meta"]
+        if not isinstance(meta, dict):
+            raise ValueError(
+                f"event/{track_name}[{idx}].meta must be an object, got {type(meta).__name__}"
+            )
+        segments.append(
+            EventSegment(start_ns=s_ns, end_ns=e_ns, label=label, meta=dict(meta))
+        )
+
+    return EventTrack(name=track_name, segments=segments)
+
+
+def _overlay_block(ov: OverlayMeta) -> bytes:
+    """Serialize ``meta/overlay`` to canonical JSON (``wshard.overlay.v1``)."""
+    _validate_overlay_meta(ov)
+    doc = {
+        "schema": OVERLAY_SCHEMA,
+        "parent_identity": ov.parent_identity,
+        "parent_episode_id": ov.parent_episode_id,
+        "overlay_kind": ov.overlay_kind,
+        "allow_override": ov.allow_override,
+    }
+    return _meta_block(doc)
+
+
+def _overlay_from_block(data: bytes) -> OverlayMeta:
+    """Decode and strictly validate ``meta/overlay`` (fail-closed with OverlayLinkError)."""
+    try:
+        doc = json.loads(data.decode("utf-8"))
+    except Exception as exc:
+        raise OverlayLinkError(f"Invalid meta/overlay JSON: {exc}") from exc
+    if not isinstance(doc, dict):
+        raise OverlayLinkError(
+            f"meta/overlay must be a JSON object, got {type(doc).__name__}"
+        )
+    schema = doc.get("schema")
+    if schema != OVERLAY_SCHEMA:
+        raise OverlayLinkError(
+            f"Unsupported meta/overlay schema: {schema!r} (expected {OVERLAY_SCHEMA!r})"
+        )
+    for key in ("parent_identity", "parent_episode_id", "overlay_kind", "allow_override"):
+        if key not in doc:
+            raise OverlayLinkError(f"meta/overlay missing required key {key!r}")
+    ov = OverlayMeta(
+        parent_identity=doc["parent_identity"],
+        parent_episode_id=doc["parent_episode_id"],
+        overlay_kind=doc["overlay_kind"],
+        allow_override=doc["allow_override"],
+    )
+    _validate_overlay_meta(ov)
+    return ov
 
 
 def _check_str(field: str, value: Any) -> str:
@@ -948,10 +1448,22 @@ def _episode_from_blocks(blocks: Dict[str, bytes]) -> Episode:
 
     if "meta/wshard" in blocks:
         meta_wshard = json.loads(blocks["meta/wshard"].decode("utf-8"))
+        if not isinstance(meta_wshard, dict):
+            raise ValueError("meta/wshard must be a JSON object")
+        ws_ver = meta_wshard.get("version", WSHARD_VERSION)
+        if ws_ver not in SUPPORTED_WSHARD_VERSIONS:
+            raise ValueError(
+                f"Unsupported meta/wshard version: {ws_ver!r} "
+                f"(supported: {sorted(SUPPORTED_WSHARD_VERSIONS)})"
+            )
     if "meta/episode" in blocks:
         meta_episode = json.loads(blocks["meta/episode"].decode("utf-8"))
+        if not isinstance(meta_episode, dict):
+            raise ValueError("meta/episode must be a JSON object")
     if "meta/channels" in blocks:
         meta_channels = json.loads(blocks["meta/channels"].decode("utf-8"))
+        if not isinstance(meta_channels, dict):
+            raise ValueError("meta/channels must be a JSON object")
 
     ep_id = meta_episode.get("episode_id", "unknown")
     length_t = meta_episode.get("length_T", 0)
@@ -983,6 +1495,42 @@ def _episode_from_blocks(blocks: Dict[str, bytes]) -> Episode:
             ep.timebase.tick_hz = 1e9 / dt_ns if dt_ns > 0 else 30.0
     elif tb_type == "timestamps_ns":
         ep.timebase.type = TimebaseType.TIMESTAMPS_NS
+    if "epoch_ns_str" in timebase_meta:
+        epoch_str = timebase_meta["epoch_ns_str"]
+        if not isinstance(epoch_str, str) or not _EPOCH_NS_STR_RE.match(epoch_str):
+            raise ValueError(
+                f"Invalid meta/episode timebase.epoch_ns_str: {epoch_str!r}"
+            )
+        ep.timebase.epoch_ns_str = epoch_str
+        ep.timebase.epoch_ns = int(epoch_str)
+
+    if "time/timestamps_ns" in blocks:
+        ep.timestamps_ns = _parse_int64_le(
+            blocks["time/timestamps_ns"], "time/timestamps_ns"
+        )
+
+    def _attach_channel_time(ch: Channel, block_name: str, ch_def: Optional[Dict[str, Any]] = None) -> None:
+        tb_name = (
+            ch_def.get("time_block")
+            if ch_def is not None and ch_def.get("time_block")
+            else f"time/{block_name}"
+        )
+        if tb_name in blocks:
+            ts_arr = _parse_int64_le(blocks[tb_name], tb_name)
+            if len(ts_arr) != ch.length:
+                raise ValueError(
+                    f"Per-channel timestamp block {tb_name!r} length {len(ts_arr)} != "
+                    f"channel length {ch.length}"
+                )
+            if ch.is_video and ch.video_index is not None:
+                pts = np.array(
+                    [e.pts_ns for e in ch.video_index.entries], dtype=np.int64
+                )
+                if not np.array_equal(ts_arr, pts):
+                    raise ValueError(
+                        f"Video channel '{ch.name}' {tb_name!r} does not match WVID pts_ns"
+                    )
+            ch.timestamps_ns = ts_arr
 
     channels_list = meta_channels.get("channels", [])
     meta_parsed_actions = set()
@@ -991,6 +1539,35 @@ def _episode_from_blocks(blocks: Dict[str, bytes]) -> Episode:
         signal_block = ch_def.get("signal_block", f"signal/{ch_id}")
 
         if signal_block in blocks:
+            if "video" in ch_def:
+                vmeta = _parse_video_meta(ch_def["video"])
+                idx_block = ch_def.get("index_block", f"index/{ch_id}")
+                if idx_block not in blocks:
+                    raise ValueError(
+                        f"Video channel '{ch_id}' missing required index block {idx_block!r}"
+                    )
+                raw_bitstream = np.frombuffer(
+                    blocks[signal_block], dtype=np.uint8
+                ).copy()
+                vidx = VideoIndex.from_bytes(
+                    blocks[idx_block], bitstream_len=len(raw_bitstream)
+                )
+                ch = Channel(
+                    name=ch_id,
+                    dtype=DType.UINT8,
+                    shape=[vmeta.height, vmeta.width, 3],
+                    data=raw_bitstream,
+                    modality=Modality.VIDEO,
+                    sampling_rate_hz=ch_def.get("sampling_rate_hz"),
+                    content_type=ch_def.get("content_type")
+                    or VIDEO_CODEC_CONTENT_TYPE[vmeta.codec],
+                    video=vmeta,
+                    video_index=vidx,
+                )
+                _attach_channel_time(ch, signal_block, ch_def)
+                ep.observations[ch_id] = ch
+                continue
+
             ch = _parse_tensor_block(blocks[signal_block], ch_def)
             if ch:
                 modality_str = ch_def.get("modality")
@@ -1005,6 +1582,7 @@ def _episode_from_blocks(blocks: Dict[str, bytes]) -> Episode:
                     ch.content_type = ch_def["content_type"]
                 if signal_block.startswith(("omen/", "uncert/")):
                     continue  # routed below, into ep.omens / ep.uncerts
+                _attach_channel_time(ch, signal_block, ch_def)
                 if signal_block.startswith("action/"):
                     ep.actions[ch_id] = ch
                     meta_parsed_actions.add(signal_block)
@@ -1028,15 +1606,18 @@ def _episode_from_blocks(blocks: Dict[str, bytes]) -> Episode:
             else:
                 ch = _parse_simple_tensor(block_data, action_name)
             if ch:
+                _attach_channel_time(ch, name)
                 ep.actions[action_name] = ch
 
     if "reward" in blocks:
         ep.rewards = _parse_simple_tensor(blocks["reward"], "reward")
+        _attach_channel_time(ep.rewards, "reward")
 
     if "done" in blocks:
         ep.terminations = _parse_simple_tensor(blocks["done"], "done", DType.UINT8)
         ep.terminations.data = ep.terminations.data.astype(np.bool_)
         ep.terminations.dtype = DType.BOOL
+        _attach_channel_time(ep.terminations, "done")
 
     if "truncation" in blocks:
         ep.truncations = _parse_simple_tensor(
@@ -1044,6 +1625,7 @@ def _episode_from_blocks(blocks: Dict[str, bytes]) -> Episode:
         )
         ep.truncations.data = ep.truncations.data.astype(np.bool_)
         ep.truncations.dtype = DType.BOOL
+        _attach_channel_time(ep.truncations, "truncation")
 
     # Omen blocks: omen/{channel_id}/{model_id}. Seed chan_defs from legacy
     # meta/wshard omen_channels / uncert_channels (e.g. Phase-3 pusht-derived)
@@ -1090,6 +1672,7 @@ def _episode_from_blocks(blocks: Dict[str, bytes]) -> Episode:
                 shape=[],
                 data=np.frombuffer(block_data, dtype=np.uint8),
             )
+        _attach_channel_time(ch, name, omen_def)
         ep.omens.setdefault(ch_id, {})[model_id] = ch
 
     # Uncert blocks: uncert/{channel_id}/{model_id}/{uncert_type}. Same
@@ -1118,6 +1701,7 @@ def _episode_from_blocks(blocks: Dict[str, bytes]) -> Episode:
                 shape=[],
                 data=np.frombuffer(block_data, dtype=np.uint8),
             )
+        _attach_channel_time(ch, name, d)
         ep.uncerts.setdefault(ch_id, {}).setdefault(model_id, {})[uncert_type] = ch
 
     residual_encoding = meta_wshard.get("residual_encoding", RESIDUAL_ENCODING_RAW)
@@ -1131,6 +1715,15 @@ def _episode_from_blocks(blocks: Dict[str, bytes]) -> Episode:
                 data=bytes(block_data),
             )
             ep.metadata.setdefault("_residual_encoding", residual_encoding)
+
+    # Event tracks: event/<name> (v0.2)
+    for name, block_data in blocks.items():
+        if name.startswith("event/"):
+            track_name = name[6:]
+            ep.events[track_name] = _event_from_block(track_name, block_data)
+
+    if OVERLAY_BLOCK in blocks:
+        ep.overlay = _overlay_from_block(blocks[OVERLAY_BLOCK])
 
     if PROVENANCE_BLOCK in blocks:
         ep.provenance = _provenance_from_block(blocks[PROVENANCE_BLOCK])
@@ -1190,25 +1783,22 @@ def _decode_wshard_streaming(
     return _episode_from_blocks(blocks)
 
 
-def _encode_wshard(
+def _encode_wshard_with_identity(
     ep: Episode,
     compression: CompressionType = CompressionType.NONE,
     compression_level: CompressionLevel = CompressionLevel.DEFAULT,
     content_types: Optional[Dict[str, int]] = None,
-) -> bytes:
-    """Encode Episode to W-SHARD binary format."""
+) -> Tuple[bytes, str]:
+    """Encode Episode to W-SHARD binary format and return ``(bytes, identity_64hex)``."""
     # Build blocks
-    blocks = {}
+    blocks: Dict[str, bytes] = {}
+    block_content_types: Dict[str, int] = dict(content_types) if content_types else {}
 
-    # Meta/wshard
-    # Keys agreed with the Go writer. Nothing here may depend on which writer
-    # ran or what was importable when it did: this block is inside the seal, so
-    # an install-dependent key makes the identity install-dependent too. That
-    # is what the dropped "residual_encoding" (it tracked HAS_COWRIE, and both
-    # decode branches were the same call) and "streaming" did.
+    # Meta/wshard (§0.1: strictly "0.1" when no v0.2 features are present; "0.2" otherwise)
+    ws_version = WSHARD_VERSION_V02 if _uses_v02_features(ep) else WSHARD_VERSION
     meta_wshard = {
         "format": "W-SHARD",
-        "version": WSHARD_VERSION,
+        "version": ws_version,
         "endianness": "little",
         "residual_edges": "pad",
     }
@@ -1232,11 +1822,8 @@ def _encode_wshard(
 
     # Meta/channels. Sorted by block name, and the sole home for every channel's
     # dtype/shape -- including omen/ and uncert/, whose blocks are bare tensor
-    # bytes on disk. Sorted because the alternative is dict insertion order,
-    # which records how the caller built the episode; the block is in the seal,
-    # so that would give one episode two identities. Nothing derived goes in
-    # here: content_type_code was a copy of modality's code and modality_groups
-    # a regrouping of this same list, neither read by any implementation.
+    # bytes on disk. Optional v0.2 keys (video, index_block, time_block, length)
+    # are omitted on v0.1 channels to guarantee bit-exact v0.1 identity parity.
     def _ch_def(ch_id: str, block: str, ch: Channel) -> Dict[str, Any]:
         d: Dict[str, Any] = {
             "id": ch_id,
@@ -1244,12 +1831,37 @@ def _encode_wshard(
             "shape": ch.shape,
             "signal_block": block,
         }
-        if ch.modality is not None:
-            d["modality"] = ch.modality.value
+        if ch.is_video:
+            assert ch.video is not None and ch.video_index is not None
+            d["modality"] = Modality.VIDEO.value
+            d["content_type"] = ch.content_type or VIDEO_CODEC_CONTENT_TYPE[ch.video.codec]
+            d["index_block"] = f"index/{ch_id}"
+            d["length"] = len(ch.video_index.entries)
+            vdoc: Dict[str, Any] = {
+                "codec": ch.video.codec,
+                "fps": ch.video.fps,
+                "gop_size": ch.video.gop_size,
+                "height": ch.video.height,
+                "pix_fmt": ch.video.pix_fmt,
+                "width": ch.video.width,
+            }
+            if ch.video.codec_config_b64:
+                vdoc["codec_config_b64"] = ch.video.codec_config_b64
+            d["video"] = vdoc
+        else:
+            if ch.modality is not None:
+                d["modality"] = ch.modality.value
+            if ch.content_type is not None:
+                d["content_type"] = ch.content_type
+
         if ch.sampling_rate_hz is not None:
             d["sampling_rate_hz"] = ch.sampling_rate_hz
-        if ch.content_type is not None:
-            d["content_type"] = ch.content_type
+
+        if ch.timestamps_ns is not None:
+            d["time_block"] = f"time/{block}"
+            d["length"] = ch.length
+        elif not ch.is_video and ch.length != ep.length:
+            d["length"] = ch.length
         return d
 
     channels_list = [
@@ -1278,36 +1890,64 @@ def _encode_wshard(
     ]
     blocks["meta/channels"] = _meta_block({"channels": channels_list})
 
-    # Signal blocks (observations)
+    # Signal blocks (observations, including opaque video + WVID index)
     for name, ch in ep.observations.items():
-        blocks[f"signal/{name}"] = _encode_tensor(ch)
+        sig_name = f"signal/{name}"
+        if ch.is_video:
+            assert ch.video_index is not None
+            bitstream = np.ascontiguousarray(ch.data, dtype=np.uint8).tobytes()
+            ch.video_index.validate(bitstream_len=len(bitstream))
+            idx_name = f"index/{name}"
+            blocks[sig_name] = bitstream
+            blocks[idx_name] = ch.video_index.to_bytes()
+            block_content_types[sig_name] = CONTENT_TYPE_VIDEO
+            block_content_types[idx_name] = CONTENT_TYPE_BLOB
+        else:
+            blocks[sig_name] = _encode_tensor(ch)
+        if ch.timestamps_ns is not None:
+            blocks[f"time/{sig_name}"] = _encode_int64_le(ch.timestamps_ns)
 
     # Action blocks
     for name, ch in ep.actions.items():
-        blocks[f"action/{name}"] = _encode_tensor(ch)
+        act_name = f"action/{name}"
+        blocks[act_name] = _encode_tensor(ch)
+        if ch.timestamps_ns is not None:
+            blocks[f"time/{act_name}"] = _encode_int64_le(ch.timestamps_ns)
 
     # Reward
-    if ep.rewards:
+    if ep.rewards is not None:
         blocks["reward"] = _encode_tensor(ep.rewards)
+        if ep.rewards.timestamps_ns is not None:
+            blocks["time/reward"] = _encode_int64_le(ep.rewards.timestamps_ns)
 
     # Done
-    if ep.terminations:
+    if ep.terminations is not None:
         blocks["done"] = _encode_tensor(ep.terminations)
+        if ep.terminations.timestamps_ns is not None:
+            blocks["time/done"] = _encode_int64_le(ep.terminations.timestamps_ns)
 
     # Truncation (optional; omitted when None to preserve v0.1 identity parity)
     if ep.truncations is not None:
         blocks["truncation"] = _encode_tensor(ep.truncations)
+        if ep.truncations.timestamps_ns is not None:
+            blocks["time/truncation"] = _encode_int64_le(ep.truncations.timestamps_ns)
 
     # Omen blocks (cached model predictions): omen/{channel_id}/{model_id}
     for ch_id, models in ep.omens.items():
         for model_id, ch in models.items():
-            blocks[f"omen/{ch_id}/{model_id}"] = _encode_tensor(ch)
+            blk = f"omen/{ch_id}/{model_id}"
+            blocks[blk] = _encode_tensor(ch)
+            if ch.timestamps_ns is not None:
+                blocks[f"time/{blk}"] = _encode_int64_le(ch.timestamps_ns)
 
     # Uncert blocks: uncert/{channel_id}/{model_id}/{uncert_type}
     for ch_id, models in ep.uncerts.items():
         for model_id, types in models.items():
             for utype, ch in types.items():
-                blocks[f"uncert/{ch_id}/{model_id}/{utype}"] = _encode_tensor(ch)
+                blk = f"uncert/{ch_id}/{model_id}/{utype}"
+                blocks[blk] = _encode_tensor(ch)
+                if ch.timestamps_ns is not None:
+                    blocks[f"time/{blk}"] = _encode_int64_le(ch.timestamps_ns)
 
     # Residual blocks: residual/{channel_id}/sign2nddiff
     for ch_id, res in ep.residuals.items():
@@ -1318,16 +1958,34 @@ def _encode_wshard(
             )
         blocks[f"residual/{ch_id}/sign2nddiff"] = res.data
 
-    # Time ticks
-    ticks = np.arange(ep.length, dtype=np.int32)
-    blocks["time/ticks"] = ticks.tobytes()
+    # Event tracks: event/<name> (v0.2 canonical JSON)
+    for track_name in sorted(ep.events):
+        blk = f"event/{track_name}"
+        blocks[blk] = _event_block(track_name, ep.events[track_name])
+        block_content_types[blk] = CONTENT_TYPE_JSON
+
+    # Episode-level time/ticks (§2.2 & §3.1: omitted on overlays or when length == 0)
+    if ep.overlay is None and ep.length > 0:
+        ticks = np.arange(ep.length, dtype="<i4")
+        blocks["time/ticks"] = ticks.tobytes()
+
+    # Episode-level time/timestamps_ns (optional)
+    if ep.timestamps_ns is not None:
+        blocks["time/timestamps_ns"] = _encode_int64_le(ep.timestamps_ns)
+
+    # Overlay metadata (written before meta/identity so the seal commits to it)
+    if ep.overlay is not None:
+        blocks[OVERLAY_BLOCK] = _overlay_block(ep.overlay)
+        block_content_types[OVERLAY_BLOCK] = CONTENT_TYPE_JSON
 
     if ep.provenance is not None:
         blocks[PROVENANCE_BLOCK] = _provenance_block(ep.provenance)
 
     # Written last: commits to every other block's uncompressed bytes,
-    # meta/provenance included.
-    blocks[IDENTITY_BLOCK] = _identity_block(blocks)
+    # including video, index, time/*, event/*, meta/overlay, and meta/provenance.
+    ident_bytes = _identity_block(blocks)
+    blocks[IDENTITY_BLOCK] = ident_bytes
+    identity_hex = hashlib.sha256(ident_bytes).hexdigest()
 
     # Sort block names for consistent ordering
     sorted_names = sorted(blocks.keys())
@@ -1362,7 +2020,13 @@ def _encode_wshard(
         orig_data = blocks[name]
         orig_sizes[name] = len(orig_data)
 
-        if compressor and should_compress(name, orig_data):
+        # Pillar 1 (§1.1): NEVER compress ContentTypeVideo or index/* blocks
+        is_uncompressible = (
+            block_content_types.get(name, 0) == CONTENT_TYPE_VIDEO
+            or name.startswith("index/")
+        )
+
+        if compressor and not is_uncompressible and should_compress(name, orig_data):
             compressed = compressor.compress(orig_data)
             if len(compressed) < len(orig_data):
                 compressed_blocks[name] = compressed
@@ -1402,7 +2066,6 @@ def _encode_wshard(
     total_size = current_offset
 
     # Content types map (default 0 on v0.1; sets ShardFlagHasContentTypes when non-zero)
-    block_content_types: Dict[str, int] = dict(content_types) if content_types else {}
     has_content_types = any(
         block_content_types.get(name, 0) != 0 for name in sorted_names
     )
@@ -1466,7 +2129,23 @@ def _encode_wshard(
         ) % DEFAULT_ALIGNMENT
         result.extend(b"\x00" * pad_size)
 
-    return bytes(result)
+    return bytes(result), identity_hex
+
+
+def _encode_wshard(
+    ep: Episode,
+    compression: CompressionType = CompressionType.NONE,
+    compression_level: CompressionLevel = CompressionLevel.DEFAULT,
+    content_types: Optional[Dict[str, int]] = None,
+) -> bytes:
+    """Encode Episode to W-SHARD binary format."""
+    data, _ = _encode_wshard_with_identity(
+        ep,
+        compression=compression,
+        compression_level=compression_level,
+        content_types=content_types,
+    )
+    return data
 
 
 def _parse_index_entry(data: bytes) -> Dict[str, Any]:

@@ -2,11 +2,60 @@
 W-SHARD Types - Core data structures for world model episodes.
 """
 
+from bisect import bisect_right
 import copy
-from enum import Enum
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Any
+from enum import Enum
+import math
+import re
+import struct
+from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple, Union
 import numpy as np
+
+
+# ============================================================
+# Pillar 1: Opaque Keyframe-Indexed Video Constants (WVID v1)
+# ============================================================
+
+VIDEO_INDEX_MAGIC = b"WVID"
+VIDEO_INDEX_VERSION = 1
+VIDEO_INDEX_HEADER_SIZE = 16
+VIDEO_INDEX_RECORD_SIZE = 32
+VIDEO_FLAG_KEYFRAME = 0x00000001
+MAX_VIDEO_FRAMES = 1_000_000
+MAX_VIDEO_PACKET_BYTES = 64 * 1024 * 1024
+MAX_VIDEO_PACKET_GAP_BYTES = 64
+MAX_VIDEO_GOP_BYTES = 256 * 1024 * 1024
+
+VIDEO_CODEC_CONTENT_TYPE: Dict[str, str] = {
+    "h264": "video/h264",
+    "av1": "video/av1",
+    "mjpeg": "video/mjpeg",
+}
+
+_VIDEO_HEADER_STRUCT = struct.Struct("<4sHHII")
+_VIDEO_RECORD_STRUCT = struct.Struct("<IIqQII")
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_EPOCH_NS_STR_RE = re.compile(r"^-?[0-9]+$")
+_MAX_SAFE_INT = (1 << 53) - 1
+
+
+def _validate_event_track_name(name: str) -> None:
+    """Validate event/<name> track name against empty/path-traversal rules."""
+    if not isinstance(name, str) or not name:
+        raise ValueError("Event track name must be a non-empty string")
+    try:
+        name.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError(f"Event track name is not valid UTF-8: {exc}") from exc
+    if name.startswith("/") or name.endswith("/"):
+        raise ValueError(f"Event track name {name!r} must not start or end with '/'")
+    parts = name.split("/")
+    for seg in parts:
+        if not seg or seg in (".", ".."):
+            raise ValueError(
+                f"Event track name {name!r} contains invalid path segment {seg!r}"
+            )
 
 
 class Format(str, Enum):
@@ -55,6 +104,7 @@ class DType(str, Enum):
         if self == DType.BFLOAT16:
             try:
                 import ml_dtypes
+
                 return np.dtype(ml_dtypes.bfloat16)
             except ImportError:
                 return np.dtype(np.uint16)  # Preserves 2-byte layout
@@ -86,6 +136,7 @@ class DType(str, Enum):
         # Check for ml_dtypes bfloat16 first
         try:
             import ml_dtypes
+
             if dtype == np.dtype(ml_dtypes.bfloat16):
                 return cls.BFLOAT16
         except ImportError:
@@ -122,13 +173,13 @@ class Modality(str, Enum):
     def content_type(self) -> int:
         """Map modality to shard v2 content type code."""
         mapping = {
-            Modality.RGB: 0x0006,           # IMAGE
-            Modality.DEPTH: 0x0001,         # TENSOR
-            Modality.LANGUAGE: 0x0005,      # TEXT
-            Modality.PROPRIOCEPTION: 0x0001, # TENSOR
-            Modality.AUDIO: 0x0007,         # AUDIO
-            Modality.VIDEO: 0x0008,         # VIDEO
-            Modality.POINTCLOUD: 0x0001,    # TENSOR
+            Modality.RGB: 0x0006,  # IMAGE
+            Modality.DEPTH: 0x0001,  # TENSOR
+            Modality.LANGUAGE: 0x0005,  # TEXT
+            Modality.PROPRIOCEPTION: 0x0001,  # TENSOR
+            Modality.AUDIO: 0x0007,  # AUDIO
+            Modality.VIDEO: 0x0008,  # VIDEO
+            Modality.POINTCLOUD: 0x0001,  # TENSOR
         }
         return mapping.get(self, 0x0000)
 
@@ -148,6 +199,374 @@ class TimebaseSpec:
     type: TimebaseType = TimebaseType.TICKS
     tick_hz: float = 30.0
     epoch_ns: int = 0
+    epoch_ns_str: str = ""
+
+
+@dataclass(frozen=True)
+class VideoMeta:
+    """Metadata for a keyframe-indexed opaque video channel."""
+
+    codec: str  # "h264" | "av1" | "mjpeg"
+    pix_fmt: str  # "yuv420p" | "yuvj420p" | "rgb24"
+    width: int
+    height: int
+    gop_size: int
+    fps: float
+    codec_config_b64: Optional[str] = None
+
+    def __post_init__(self) -> None:
+        if self.codec not in VIDEO_CODEC_CONTENT_TYPE:
+            raise ValueError(
+                f"Unsupported video codec {self.codec!r}; "
+                f"expected one of {sorted(VIDEO_CODEC_CONTENT_TYPE)}"
+            )
+        if not isinstance(self.pix_fmt, str) or not self.pix_fmt:
+            raise ValueError("VideoMeta.pix_fmt must be a non-empty string")
+        if (
+            not isinstance(self.width, int)
+            or isinstance(self.width, bool)
+            or self.width <= 0
+        ):
+            raise ValueError(f"VideoMeta.width must be a positive int, got {self.width!r}")
+        if (
+            not isinstance(self.height, int)
+            or isinstance(self.height, bool)
+            or self.height <= 0
+        ):
+            raise ValueError(
+                f"VideoMeta.height must be a positive int, got {self.height!r}"
+            )
+        if (
+            not isinstance(self.gop_size, int)
+            or isinstance(self.gop_size, bool)
+            or self.gop_size < 1
+        ):
+            raise ValueError(
+                f"VideoMeta.gop_size must be an int >= 1, got {self.gop_size!r}"
+            )
+        if (
+            not isinstance(self.fps, (int, float))
+            or isinstance(self.fps, bool)
+            or not math.isfinite(self.fps)
+            or self.fps <= 0
+        ):
+            raise ValueError(f"VideoMeta.fps must be finite and > 0, got {self.fps!r}")
+        if self.codec_config_b64 is not None and not isinstance(
+            self.codec_config_b64, str
+        ):
+            raise ValueError("VideoMeta.codec_config_b64 must be a string or None")
+
+
+@dataclass(frozen=True)
+class VideoFrameEntry:
+    """Single 32-byte record in a WVID v1 video index."""
+
+    frame_idx: int
+    flags: int
+    pts_ns: int
+    byte_offset: int
+    byte_len: int
+
+    @property
+    def is_keyframe(self) -> bool:
+        return bool(self.flags & VIDEO_FLAG_KEYFRAME)
+
+
+@dataclass
+class VideoIndex:
+    """Fixed-stride WVID v1 binary frame index for an opaque video channel."""
+
+    entries: List[VideoFrameEntry]
+    version: int = VIDEO_INDEX_VERSION
+    flags: int = 0
+
+    def validate(self, bitstream_len: Optional[int] = None) -> None:
+        """Validate all WVID v1 security and monotonicity invariants (fail-closed)."""
+        if self.version != VIDEO_INDEX_VERSION:
+            raise ValueError(
+                f"Unsupported WVID version: {self.version} (expected {VIDEO_INDEX_VERSION})"
+            )
+        if self.flags != 0:
+            raise ValueError(
+                f"Unsupported WVID header flags: 0x{self.flags:08x} (expected 0)"
+            )
+        frame_count = len(self.entries)
+        if frame_count > MAX_VIDEO_FRAMES:
+            raise ValueError(
+                f"WVID frame_count {frame_count} exceeds MAX_VIDEO_FRAMES ({MAX_VIDEO_FRAMES})"
+            )
+        if frame_count == 0:
+            return
+
+        if (self.entries[0].flags & VIDEO_FLAG_KEYFRAME) == 0:
+            raise ValueError(
+                "WVID entry 0 must have VIDEO_FLAG_KEYFRAME set (stream must start with keyframe)"
+            )
+
+        current_kf_offset = self.entries[0].byte_offset
+        prev: Optional[VideoFrameEntry] = None
+
+        for i, rec in enumerate(self.entries):
+            if rec.frame_idx != i:
+                raise ValueError(
+                    f"WVID entry {i} has frame_idx={rec.frame_idx} (expected {i})"
+                )
+            if rec.flags < 0 or (rec.flags & ~VIDEO_FLAG_KEYFRAME) != 0:
+                raise ValueError(
+                    f"WVID entry {i} has reserved flag bits set: 0x{rec.flags:08x}"
+                )
+            if rec.pts_ns < -(1 << 63) or rec.pts_ns >= (1 << 63):
+                raise ValueError(f"WVID entry {i} pts_ns out of int64 range: {rec.pts_ns}")
+            if rec.byte_offset < 0 or rec.byte_offset >= (1 << 64):
+                raise ValueError(
+                    f"WVID entry {i} byte_offset out of uint64 range: {rec.byte_offset}"
+                )
+            if rec.byte_len < 0 or rec.byte_len > MAX_VIDEO_PACKET_BYTES:
+                raise ValueError(
+                    f"WVID entry {i} byte_len {rec.byte_len} exceeds "
+                    f"MAX_VIDEO_PACKET_BYTES ({MAX_VIDEO_PACKET_BYTES})"
+                )
+            if rec.byte_offset + rec.byte_len >= (1 << 64):
+                raise ValueError(f"WVID entry {i} byte span overflows uint64")
+
+            if prev is not None:
+                if rec.pts_ns < prev.pts_ns:
+                    raise ValueError(
+                        f"WVID non-monotonic pts_ns at frame {i}: "
+                        f"{rec.pts_ns} < {prev.pts_ns}"
+                    )
+                prev_end = prev.byte_offset + prev.byte_len
+                if rec.byte_offset < prev_end:
+                    raise ValueError(
+                        f"WVID overlapping or non-monotonic byte_offset at frame {i}: "
+                        f"{rec.byte_offset} < prev_end {prev_end}"
+                    )
+                gap = rec.byte_offset - prev_end
+                if gap > MAX_VIDEO_PACKET_GAP_BYTES:
+                    raise ValueError(
+                        f"WVID inter-packet gap {gap} bytes at frame {i} exceeds "
+                        f"MAX_VIDEO_PACKET_GAP_BYTES ({MAX_VIDEO_PACKET_GAP_BYTES})"
+                    )
+
+            if rec.flags & VIDEO_FLAG_KEYFRAME:
+                current_kf_offset = rec.byte_offset
+
+            gop_span = (rec.byte_offset + rec.byte_len) - current_kf_offset
+            if gop_span > MAX_VIDEO_GOP_BYTES:
+                raise ValueError(
+                    f"WVID GOP byte span {gop_span} at frame {i} exceeds "
+                    f"MAX_VIDEO_GOP_BYTES ({MAX_VIDEO_GOP_BYTES})"
+                )
+
+            if bitstream_len is not None:
+                if (
+                    rec.byte_offset > bitstream_len
+                    or rec.byte_len > bitstream_len - rec.byte_offset
+                ):
+                    raise ValueError(
+                        f"WVID entry {i} span [{rec.byte_offset}, "
+                        f"{rec.byte_offset + rec.byte_len}) exceeds bitstream_len ({bitstream_len})"
+                    )
+
+            prev = rec
+
+    def to_bytes(self) -> bytes:
+        """Serialize to canonical little-endian WVID v1 bytes (fail-closed)."""
+        self.validate()
+        frame_count = len(self.entries)
+        buf = bytearray(VIDEO_INDEX_HEADER_SIZE + VIDEO_INDEX_RECORD_SIZE * frame_count)
+        _VIDEO_HEADER_STRUCT.pack_into(
+            buf,
+            0,
+            VIDEO_INDEX_MAGIC,
+            self.version,
+            VIDEO_INDEX_RECORD_SIZE,
+            frame_count,
+            self.flags,
+        )
+        off = VIDEO_INDEX_HEADER_SIZE
+        for rec in self.entries:
+            _VIDEO_RECORD_STRUCT.pack_into(
+                buf,
+                off,
+                rec.frame_idx,
+                rec.flags,
+                rec.pts_ns,
+                rec.byte_offset,
+                rec.byte_len,
+                0,
+            )
+            off += VIDEO_INDEX_RECORD_SIZE
+        return bytes(buf)
+
+    @classmethod
+    def from_bytes(
+        cls, data: bytes, bitstream_len: Optional[int] = None
+    ) -> "VideoIndex":
+        """Parse and strictly validate WVID v1 bytes (fail-closed)."""
+        if len(data) < VIDEO_INDEX_HEADER_SIZE:
+            raise ValueError(
+                f"WVID buffer too short: got {len(data)} bytes, need at least {VIDEO_INDEX_HEADER_SIZE}"
+            )
+        magic, version, entry_size, frame_count, hdr_flags = (
+            _VIDEO_HEADER_STRUCT.unpack_from(data, 0)
+        )
+        if magic != VIDEO_INDEX_MAGIC:
+            raise ValueError(f"Invalid WVID magic: {magic!r}")
+        if version != VIDEO_INDEX_VERSION:
+            raise ValueError(
+                f"Unsupported WVID version: {version} (expected {VIDEO_INDEX_VERSION})"
+            )
+        if entry_size != VIDEO_INDEX_RECORD_SIZE:
+            raise ValueError(
+                f"Invalid WVID entry_size: {entry_size} (expected {VIDEO_INDEX_RECORD_SIZE})"
+            )
+        if hdr_flags != 0:
+            raise ValueError(
+                f"Unsupported WVID header flags: 0x{hdr_flags:08x} (expected 0)"
+            )
+        if frame_count > MAX_VIDEO_FRAMES:
+            raise ValueError(
+                f"WVID frame_count {frame_count} exceeds MAX_VIDEO_FRAMES ({MAX_VIDEO_FRAMES})"
+            )
+        expected_len = VIDEO_INDEX_HEADER_SIZE + VIDEO_INDEX_RECORD_SIZE * frame_count
+        if len(data) != expected_len:
+            raise ValueError(
+                f"WVID buffer length mismatch: got {len(data)} bytes, expected {expected_len}"
+            )
+
+        entries: List[VideoFrameEntry] = []
+        off = VIDEO_INDEX_HEADER_SIZE
+        for i in range(frame_count):
+            frame_idx, flags, pts_ns, byte_offset, byte_len, reserved = (
+                _VIDEO_RECORD_STRUCT.unpack_from(data, off)
+            )
+            if reserved != 0:
+                raise ValueError(
+                    f"WVID entry {i} has non-zero reserved field: 0x{reserved:08x}"
+                )
+            entries.append(
+                VideoFrameEntry(
+                    frame_idx=frame_idx,
+                    flags=flags,
+                    pts_ns=pts_ns,
+                    byte_offset=byte_offset,
+                    byte_len=byte_len,
+                )
+            )
+            off += VIDEO_INDEX_RECORD_SIZE
+
+        idx = cls(entries=entries, version=version, flags=hdr_flags)
+        idx.validate(bitstream_len=bitstream_len)
+        return idx
+
+    def _keyframe_indices(self) -> List[int]:
+        return [
+            i for i, rec in enumerate(self.entries) if (rec.flags & VIDEO_FLAG_KEYFRAME)
+        ]
+
+    def enclosing_gop(self, frame_idx: int) -> Tuple[int, int, int]:
+        """Return ``(keyframe_idx, byte_offset, byte_len_up_to_frame)``."""
+        if not isinstance(frame_idx, int) or isinstance(frame_idx, bool):
+            raise ValueError(f"frame_idx must be an int, got {type(frame_idx).__name__}")
+        n = len(self.entries)
+        if frame_idx < 0 or frame_idx >= n:
+            raise IndexError(f"frame_idx {frame_idx} out of range [0, {n})")
+        kf = frame_idx
+        while kf >= 0 and (self.entries[kf].flags & VIDEO_FLAG_KEYFRAME) == 0:
+            kf -= 1
+        if kf < 0:
+            raise ValueError(f"No preceding keyframe found for frame {frame_idx}")
+        start_byte = self.entries[kf].byte_offset
+        end_byte = self.entries[frame_idx].byte_offset + self.entries[frame_idx].byte_len
+        span_len = end_byte - start_byte
+        if span_len > MAX_VIDEO_GOP_BYTES:
+            raise ValueError(
+                f"Enclosing GOP byte span {span_len} exceeds MAX_VIDEO_GOP_BYTES ({MAX_VIDEO_GOP_BYTES})"
+            )
+        return (kf, start_byte, span_len)
+
+    def minimal_gop_runs(
+        self, indices: Sequence[int]
+    ) -> List[Tuple[int, int, List[int]]]:
+        """Return sorted list of ``(kf_idx, end_idx, sorted_target_indices_in_gop)``."""
+        n = len(self.entries)
+        if not indices:
+            return []
+        unique_targets: List[int] = []
+        seen = set()
+        for q in indices:
+            if not isinstance(q, (int, np.integer)) or isinstance(q, bool):
+                raise ValueError(f"Frame index must be an int, got {type(q).__name__}")
+            qi = int(q)
+            if qi < 0 or qi >= n:
+                raise IndexError(f"Frame index {qi} out of range [0, {n})")
+            if qi not in seen:
+                seen.add(qi)
+                unique_targets.append(qi)
+
+        kfs = self._keyframe_indices()
+        if not kfs:
+            raise ValueError("VideoIndex contains no keyframes")
+
+        groups: Dict[int, List[int]] = {}
+        for qi in unique_targets:
+            pos = bisect_right(kfs, qi) - 1
+            if pos < 0:
+                raise ValueError(f"No preceding keyframe found for frame {qi}")
+            kf = kfs[pos]
+            groups.setdefault(kf, []).append(qi)
+
+        runs: List[Tuple[int, int, List[int]]] = []
+        for kf in sorted(groups):
+            targets = sorted(groups[kf])
+            end_idx = targets[-1]
+            span_len = (
+                self.entries[end_idx].byte_offset + self.entries[end_idx].byte_len
+            ) - self.entries[kf].byte_offset
+            if span_len > MAX_VIDEO_GOP_BYTES:
+                raise ValueError(
+                    f"GOP byte span {span_len} for kf={kf}..{end_idx} exceeds "
+                    f"MAX_VIDEO_GOP_BYTES ({MAX_VIDEO_GOP_BYTES})"
+                )
+            runs.append((kf, end_idx, targets))
+        return runs
+
+
+@dataclass
+class EventSegment:
+    """Single labeled temporal interval ``[start_ns, end_ns)`` (or point if equal)."""
+
+    start_ns: int
+    end_ns: int
+    label: str
+    meta: Dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class EventTrack:
+    """Named collection of temporal event/subtask segments (``event/<name>``)."""
+
+    name: str
+    segments: List[EventSegment] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class OverlayMeta:
+    """Cryptographic parent link metadata for a derived overlay shard (``meta/overlay``)."""
+
+    parent_identity: str  # 64-hex SHA-256 of source episode
+    parent_episode_id: str
+    overlay_kind: str
+    allow_override: bool = False
+
+
+class OverlayLinkError(ValueError):
+    """Raised when overlay link verification or parent binding fails."""
+
+
+class OverlayConflictError(ValueError):
+    """Raised when an overlay collides with an existing channel/lane and allow_override=False."""
 
 
 @dataclass
@@ -157,24 +576,51 @@ class Channel:
     name: str
     dtype: DType
     shape: List[int]  # Per-timestep shape (excluding T)
-    data: np.ndarray  # Raw data, shape [T, ...shape]
+    data: np.ndarray  # Raw data, shape [T, ...shape] (or 1-D uint8 bitstream for video)
     semantics: str = ""
     # VLA multi-modal fields (Gap 5)
     modality: Optional["Modality"] = None
     sampling_rate_hz: Optional[float] = None
     content_type: Optional[str] = None
+    # Robotics v0.2 fields (Pillars 1 & 2)
+    video: Optional[VideoMeta] = None
+    video_index: Optional[VideoIndex] = None
+    timestamps_ns: Optional[np.ndarray] = None
+    valid_mask: Optional[np.ndarray] = None
+    aligned_frame_indices: Optional[np.ndarray] = None
 
     def __post_init__(self):
         """Validate and convert data if needed."""
         if not isinstance(self.data, np.ndarray):
             self.data = np.array(self.data)
+        if self.timestamps_ns is not None and not isinstance(
+            self.timestamps_ns, np.ndarray
+        ):
+            self.timestamps_ns = np.array(self.timestamps_ns)
+        if self.valid_mask is not None and not isinstance(self.valid_mask, np.ndarray):
+            self.valid_mask = np.asarray(self.valid_mask, dtype=np.bool_)
+        if self.aligned_frame_indices is not None and not isinstance(
+            self.aligned_frame_indices, np.ndarray
+        ):
+            self.aligned_frame_indices = np.asarray(
+                self.aligned_frame_indices, dtype=np.int64
+            )
+
+    @property
+    def is_video(self) -> bool:
+        """Whether this channel holds an opaque keyframe-indexed video bitstream."""
+        return self.video is not None
 
     @property
     def length(self) -> int:
         """Number of timesteps in the channel."""
-        if self.data is None or self.data.size == 0:
+        if self.video_index is not None:
+            if self.aligned_frame_indices is not None:
+                return int(len(self.aligned_frame_indices))
+            return len(self.video_index.entries)
+        if self.data is None or self.data.ndim == 0:
             return 0
-        return self.data.shape[0]
+        return int(self.data.shape[0])
 
     def clone(self) -> "Channel":
         """Create a deep copy."""
@@ -187,6 +633,25 @@ class Channel:
             modality=self.modality,
             sampling_rate_hz=self.sampling_rate_hz,
             content_type=self.content_type,
+            video=self.video,
+            video_index=(
+                VideoIndex(
+                    entries=list(self.video_index.entries),
+                    version=self.video_index.version,
+                    flags=self.video_index.flags,
+                )
+                if self.video_index is not None
+                else None
+            ),
+            timestamps_ns=(
+                self.timestamps_ns.copy() if self.timestamps_ns is not None else None
+            ),
+            valid_mask=self.valid_mask.copy() if self.valid_mask is not None else None,
+            aligned_frame_indices=(
+                self.aligned_frame_indices.copy()
+                if self.aligned_frame_indices is not None
+                else None
+            ),
         )
 
 
@@ -232,6 +697,39 @@ class Provenance:
     source: Dict[str, str] = field(default_factory=dict)
 
 
+def _validate_timestamps_array(label: str, ts: np.ndarray, expected_len: int) -> None:
+    """Validate a 1-D int64 monotonic non-decreasing timestamp array."""
+    if not isinstance(ts, np.ndarray):
+        raise ValueError(f"{label} timestamps_ns must be a numpy ndarray")
+    if ts.ndim != 1:
+        raise ValueError(f"{label} timestamps_ns must be 1-D, got {ts.ndim}-D")
+    if ts.dtype != np.dtype(np.int64):
+        raise ValueError(
+            f"{label} timestamps_ns must have dtype int64, got {ts.dtype}"
+        )
+    if len(ts) != expected_len:
+        raise ValueError(
+            f"{label} timestamps_ns length mismatch: got {len(ts)}, want {expected_len}"
+        )
+    if len(ts) > 1 and bool(np.any(ts[1:] < ts[:-1])):
+        raise ValueError(f"{label} timestamps_ns must be monotonic non-decreasing")
+
+
+def _validate_overlay_meta(ov: OverlayMeta) -> None:
+    if not isinstance(ov.parent_identity, str) or not _HEX64_RE.match(
+        ov.parent_identity
+    ):
+        raise OverlayLinkError(
+            f"overlay parent_identity must be 64 lowercase hex chars, got {ov.parent_identity!r}"
+        )
+    if not isinstance(ov.parent_episode_id, str) or not ov.parent_episode_id:
+        raise OverlayLinkError("overlay parent_episode_id must be a non-empty string")
+    if not isinstance(ov.overlay_kind, str) or not ov.overlay_kind:
+        raise OverlayLinkError("overlay overlay_kind must be a non-empty string")
+    if not isinstance(ov.allow_override, bool):
+        raise OverlayLinkError("overlay allow_override must be a bool")
+
+
 @dataclass
 class Episode:
     """
@@ -244,6 +742,7 @@ class Episode:
     - Terminations/Truncations: episode boundary flags
     - Omens: cached model predictions per channel per model
     - Residuals: compact innovation representations
+    - Events: temporal event / subtask segment tracks (v0.2)
     - Metadata: format-specific auxiliary data
     """
 
@@ -254,6 +753,7 @@ class Episode:
     # Temporal info
     length: int = 0
     timebase: TimebaseSpec = field(default_factory=TimebaseSpec)
+    timestamps_ns: Optional[np.ndarray] = None
 
     # Core data streams
     observations: Dict[str, Channel] = field(default_factory=dict)
@@ -275,6 +775,13 @@ class Episode:
     # W-SHARD specific: residual encodings
     residuals: Dict[str, Residual] = field(default_factory=dict)
 
+    # Robotics v0.2: temporal event / subtask segment tracks (event/<name>)
+    events: Dict[str, EventTrack] = field(default_factory=dict)
+
+    # Robotics v0.2: derived overlay metadata (meta/overlay) and merged overlay IDs
+    overlay: Optional[OverlayMeta] = None
+    overlay_identities: List[str] = field(default_factory=list)
+
     # Format-specific metadata
     metadata: Dict[str, Any] = field(default_factory=dict)
 
@@ -294,6 +801,28 @@ class Episode:
         """Whether this episode is a chunk of a larger episode."""
         return self.chunk_index is not None
 
+    def _iter_all_channels(self) -> List[Tuple[str, Optional[Channel]]]:
+        """Return (label, channel) pairs across every tensor/video lane."""
+        out: List[Tuple[str, Optional[Channel]]] = []
+        for name, ch in self.observations.items():
+            out.append((f"Observation '{name}'", ch))
+        for name, ch in self.actions.items():
+            out.append((f"Action '{name}'", ch))
+        if self.rewards is not None:
+            out.append(("Rewards", self.rewards))
+        if self.terminations is not None:
+            out.append(("Terminations", self.terminations))
+        if self.truncations is not None:
+            out.append(("Truncations", self.truncations))
+        for ch_id, models in self.omens.items():
+            for model_id, ch in models.items():
+                out.append((f"Omen '{ch_id}/{model_id}'", ch))
+        for ch_id, models in self.uncerts.items():
+            for model_id, utypes in models.items():
+                for utype, ch in utypes.items():
+                    out.append((f"Uncert '{ch_id}/{model_id}/{utype}'", ch))
+        return out
+
     def validate(self) -> None:
         """
         Validate episode for internal consistency.
@@ -303,18 +832,47 @@ class Episode:
         """
         if not self.id:
             raise ValueError("Episode ID is required")
-        if self.length <= 0:
-            raise ValueError(f"Invalid episode length: {self.length}")
+
+        all_channels = self._iter_all_channels()
+        for label, ch in all_channels:
+            if ch is None:
+                raise ValueError(f"Nil channel: {label}")
+
+        has_per_channel_ts = any(
+            ch is not None and ch.timestamps_ns is not None for _, ch in all_channels
+        )
+
+        # Length validation (§2.2 & §3.1)
+        if self.overlay is None:
+            if not has_per_channel_ts:
+                if self.length <= 0:
+                    raise ValueError(f"Invalid episode length: {self.length}")
+            else:
+                if self.length < 0:
+                    raise ValueError(f"Invalid episode length: {self.length}")
+        else:
+            if self.length < 0:
+                raise ValueError(f"Invalid episode length: {self.length}")
+            _validate_overlay_meta(self.overlay)
+
+        # Validate epoch_ns_str if set
+        if self.timebase.epoch_ns_str:
+            if not isinstance(
+                self.timebase.epoch_ns_str, str
+            ) or not _EPOCH_NS_STR_RE.match(self.timebase.epoch_ns_str):
+                raise ValueError(
+                    f"timebase.epoch_ns_str must be a base-10 integer string, "
+                    f"got {self.timebase.epoch_ns_str!r}"
+                )
+
+        # Validate episode-level timestamps_ns if present
+        if self.timestamps_ns is not None:
+            _validate_timestamps_array("Episode", self.timestamps_ns, self.length)
 
         # Validate chunk fields if present
         if self.chunk_index is not None:
             if self.chunk_index < 0:
                 raise ValueError(f"chunk_index must be >= 0, got {self.chunk_index}")
-            # total_chunks is optional. A writer emitting chunks as they are
-            # produced does not know the total until it finalizes, and the
-            # manifest is what records it -- requiring it here made
-            # ChunkedEpisodeWriter.write_chunk unusable on its own. Go writes
-            # the field omitempty for the same reason.
             if self.total_chunks is not None:
                 if self.total_chunks <= 0:
                     raise ValueError(
@@ -331,46 +889,119 @@ class Episode:
                 if self.timestep_range[0] > self.timestep_range[1]:
                     raise ValueError("timestep_range start must be <= end")
 
-        # Validate observations
-        for name, ch in self.observations.items():
-            if ch is None:
-                raise ValueError(f"Nil observation channel: {name}")
-            if ch.length != self.length:
-                raise ValueError(
-                    f"Observation '{name}' length mismatch: "
-                    f"got {ch.length}, want {self.length}"
-                )
+        # Validate all channels
+        for label, ch in all_channels:
+            assert ch is not None
+            if ch.is_video:
+                assert ch.video is not None
+                if ch.video_index is None:
+                    raise ValueError(f"{label} video channel missing video_index")
+                if ch.dtype != DType.UINT8:
+                    raise ValueError(
+                        f"{label} video channel must have dtype u8, got {ch.dtype.value}"
+                    )
+                expected_shape = [ch.video.height, ch.video.width, 3]
+                if ch.shape != expected_shape:
+                    raise ValueError(
+                        f"{label} video channel shape mismatch: "
+                        f"got {ch.shape}, want {expected_shape}"
+                    )
+                if ch.data.ndim != 1 or ch.data.dtype != np.uint8:
+                    raise ValueError(
+                        f"{label} video channel data must be 1-D uint8 bitstream"
+                    )
+                ch.video_index.validate(bitstream_len=int(ch.data.nbytes))
 
-        # Validate actions
-        for name, ch in self.actions.items():
-            if ch is None:
-                raise ValueError(f"Nil action channel: {name}")
-            if ch.length != self.length:
-                raise ValueError(
-                    f"Action '{name}' length mismatch: "
-                    f"got {ch.length}, want {self.length}"
-                )
+            if ch.timestamps_ns is None:
+                if ch.length != self.length:
+                    raise ValueError(
+                        f"{label} length mismatch: "
+                        f"got {ch.length}, want {self.length}"
+                    )
+            else:
+                _validate_timestamps_array(label, ch.timestamps_ns, ch.length)
+                if (
+                    ch.is_video
+                    and ch.video_index is not None
+                    and ch.aligned_frame_indices is None
+                ):
+                    pts = np.array(
+                        [e.pts_ns for e in ch.video_index.entries], dtype=np.int64
+                    )
+                    if not np.array_equal(ch.timestamps_ns, pts):
+                        raise ValueError(
+                            f"{label} timestamps_ns must equal video_index pts_ns"
+                        )
 
-        # Validate rewards
-        if self.rewards is not None and self.rewards.length != self.length:
-            raise ValueError(
-                f"Rewards length mismatch: "
-                f"got {self.rewards.length}, want {self.length}"
-            )
+        # Validate event tracks (§2.3)
+        for track_name, track in self.events.items():
+            _validate_event_track_name(track_name)
+            if track is None:
+                raise ValueError(f"Nil event track: {track_name}")
+            for idx, seg in enumerate(track.segments):
+                if (
+                    not isinstance(seg.start_ns, int)
+                    or isinstance(seg.start_ns, bool)
+                    or abs(seg.start_ns) > _MAX_SAFE_INT
+                ):
+                    raise ValueError(
+                        f"Event '{track_name}' segment {idx} invalid start_ns: {seg.start_ns!r}"
+                    )
+                if (
+                    not isinstance(seg.end_ns, int)
+                    or isinstance(seg.end_ns, bool)
+                    or abs(seg.end_ns) > _MAX_SAFE_INT
+                ):
+                    raise ValueError(
+                        f"Event '{track_name}' segment {idx} invalid end_ns: {seg.end_ns!r}"
+                    )
+                if seg.start_ns > seg.end_ns:
+                    raise ValueError(
+                        f"Event '{track_name}' segment {idx} start_ns ({seg.start_ns}) > "
+                        f"end_ns ({seg.end_ns})"
+                    )
+                if not isinstance(seg.label, str):
+                    raise ValueError(
+                        f"Event '{track_name}' segment {idx} label must be str"
+                    )
+                if not isinstance(seg.meta, dict):
+                    raise ValueError(
+                        f"Event '{track_name}' segment {idx} meta must be dict"
+                    )
 
-        # Validate terminations
-        if self.terminations is not None and self.terminations.length != self.length:
-            raise ValueError(
-                f"Terminations length mismatch: "
-                f"got {self.terminations.length}, want {self.length}"
-            )
+    def align(
+        self,
+        to: Union[str, np.ndarray, Sequence[int]],
+        policy: Union[
+            Literal["causal_nearest", "nearest", "linear", "hold"], Dict[str, str]
+        ] = "causal_nearest",
+        max_gap_ns: Optional[int] = None,
+        channels: Optional[Sequence[str]] = None,
+        fill_value: Optional[Union[float, int, bool]] = None,
+        return_masks: bool = False,
+    ) -> Union["Episode", Tuple["Episode", Dict[str, np.ndarray]]]:
+        """Align a multi-rate episode onto a common target timestamp grid."""
+        from .align import align_episode
 
-        # Validate truncations
-        if self.truncations is not None and self.truncations.length != self.length:
-            raise ValueError(
-                f"Truncations length mismatch: "
-                f"got {self.truncations.length}, want {self.length}"
-            )
+        return align_episode(
+            self,
+            to=to,
+            policy=policy,
+            max_gap_ns=max_gap_ns,
+            channels=channels,
+            fill_value=fill_value,
+            return_masks=return_masks,
+        )
+
+    def active_events(
+        self,
+        track_name: str,
+        timestamps_ns: Optional[Sequence[int]] = None,
+    ) -> List[List[EventSegment]]:
+        """Query active event segments at each timestamp (handling ``epoch_ns_str``)."""
+        from .align import active_events as _active_events
+
+        return _active_events(self, track_name, timestamps_ns=timestamps_ns)
 
     def clone(self) -> "Episode":
         """Create a deep copy."""
@@ -382,8 +1013,14 @@ class Episode:
                 type=self.timebase.type,
                 tick_hz=self.timebase.tick_hz,
                 epoch_ns=self.timebase.epoch_ns,
+                epoch_ns_str=self.timebase.epoch_ns_str,
+            ),
+            timestamps_ns=(
+                self.timestamps_ns.copy() if self.timestamps_ns is not None else None
             ),
             source_format=self.source_format,
+            overlay=self.overlay,
+            overlay_identities=list(self.overlay_identities),
             chunk_index=self.chunk_index,
             total_chunks=self.total_chunks,
             timestep_range=self.timestep_range.copy() if self.timestep_range else None,
@@ -427,6 +1064,21 @@ class Episode:
                 data=v.data,
                 scales=v.scales.copy() if v.scales else None,
                 mask=v.mask,
+            )
+
+        # Clone events
+        for k, trk in self.events.items():
+            ep.events[k] = EventTrack(
+                name=trk.name,
+                segments=[
+                    EventSegment(
+                        start_ns=s.start_ns,
+                        end_ns=s.end_ns,
+                        label=s.label,
+                        meta=copy.deepcopy(s.meta),
+                    )
+                    for s in trk.segments
+                ],
             )
 
         # Clone provenance (deep)
