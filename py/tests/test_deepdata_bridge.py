@@ -76,7 +76,7 @@ def _save_tmp_episode(ep: Episode, tmp_dir: str) -> str:
 
 def _mock_urlopen_factory(response_body: dict, status: int = 200):
     """Create a mock urlopen context manager returning the given JSON body."""
-    def _mock_urlopen(req):
+    def _mock_urlopen(req, timeout=None):
         resp = MagicMock()
         resp.read.return_value = json.dumps(response_body).encode("utf-8")
         resp.status = status
@@ -127,7 +127,7 @@ class TestTrajectoryIngestor:
         call_count = 0
         original_factory = _mock_urlopen_factory({})
 
-        def counting_urlopen(req):
+        def counting_urlopen(req, timeout=None):
             nonlocal call_count
             call_count += 1
             return original_factory(req)
@@ -143,7 +143,7 @@ class TestTrajectoryIngestor:
         """409 Conflict (already exists) is silently ignored."""
         import urllib.error
 
-        def raise_409(req):
+        def raise_409(req, timeout=None):
             raise urllib.error.HTTPError(
                 req.full_url, 409, "Conflict", {}, io.BytesIO(b"{}"),
             )
@@ -158,7 +158,7 @@ class TestTrajectoryIngestor:
         ep = _make_episode()
         captured_payloads = []
 
-        def capturing_urlopen(req):
+        def capturing_urlopen(req, timeout=None):
             body = req.data
             if body:
                 captured_payloads.append(json.loads(body))
@@ -214,7 +214,7 @@ class TestTrajectoryIngestor:
         ep = _make_episode(length=64)
         captured_payloads = []
 
-        def capturing_urlopen(req):
+        def capturing_urlopen(req, timeout=None):
             body = req.data
             if body:
                 captured_payloads.append(json.loads(body))
@@ -247,7 +247,7 @@ class TestTrajectoryIngestor:
         """Episode shorter than window_size still produces one window."""
         ep = _make_episode(length=10)
 
-        def noop_urlopen(req):
+        def noop_urlopen(req, timeout=None):
             resp = MagicMock()
             resp.read.return_value = b"{}"
             resp.__enter__ = lambda s: s
@@ -272,7 +272,7 @@ class TestTrajectoryIngestor:
 
         captured_payloads = []
 
-        def capturing_urlopen(req):
+        def capturing_urlopen(req, timeout=None):
             body = req.data
             if body:
                 captured_payloads.append(json.loads(body))
@@ -348,7 +348,7 @@ class TestTrajectoryRetriever:
         """env_id filter is sent in the request body."""
         captured = []
 
-        def capturing_urlopen(req):
+        def capturing_urlopen(req, timeout=None):
             if req.data:
                 captured.append(json.loads(req.data))
             resp = MagicMock()
@@ -372,7 +372,7 @@ class TestTrajectoryRetriever:
         """Multiple filters are combined with $and."""
         captured = []
 
-        def capturing_urlopen(req):
+        def capturing_urlopen(req, timeout=None):
             if req.data:
                 captured.append(json.loads(req.data))
             resp = MagicMock()
@@ -404,7 +404,7 @@ class TestTrajectoryRetriever:
         """No filters means no 'filter' key in the payload."""
         captured = []
 
-        def capturing_urlopen(req):
+        def capturing_urlopen(req, timeout=None):
             if req.data:
                 captured.append(json.loads(req.data))
             resp = MagicMock()
@@ -427,7 +427,7 @@ class TestTrajectoryRetriever:
         """Timestep search hits the correct collection endpoint."""
         captured_urls = []
 
-        def capturing_urlopen(req):
+        def capturing_urlopen(req, timeout=None):
             captured_urls.append(req.full_url)
             resp = MagicMock()
             resp.read.return_value = json.dumps({
@@ -484,7 +484,7 @@ class TestHttpJson:
     def test_post_with_data(self):
         captured_methods = []
 
-        def capturing_urlopen(req):
+        def capturing_urlopen(req, timeout=None):
             captured_methods.append(req.get_method())
             resp = MagicMock()
             resp.read.return_value = b'{"inserted": 1}'
@@ -500,7 +500,7 @@ class TestHttpJson:
         assert result == {"inserted": 1}
 
     def test_empty_response_body(self):
-        def empty_urlopen(req):
+        def empty_urlopen(req, timeout=None):
             resp = MagicMock()
             resp.read.return_value = b""
             resp.__enter__ = lambda s: s
@@ -512,3 +512,7 @@ class TestHttpJson:
             result = _http_json("http://localhost:8080/empty")
 
         assert result == {}
+
+    def test_rejects_non_http_scheme(self):
+        with pytest.raises(ValueError, match="Unsupported URL scheme"):
+            _http_json("file:///etc/passwd")

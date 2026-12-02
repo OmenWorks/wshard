@@ -1,6 +1,6 @@
 {
   "name": "@wshard/core",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "WShard - read-only TypeScript/JavaScript reader for W-SHARD episodes",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -13,7 +13,6 @@
     "build": "tsc",
     "test": "vitest run",
     "test:watch": "vitest",
-    "lint": "eslint src",
     "prepare": "tsc",
     "prepublishOnly": "npm run build"
   },

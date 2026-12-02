@@ -46,10 +46,13 @@ pip install "git+https://github.com/phenomenon0/wshard.git#subdirectory=py"
 ```bash
 GIT="git+https://github.com/phenomenon0/wshard.git#subdirectory=py"
 
-pip install "wshard[bf16] @ $GIT"    # ml_dtypes for bfloat16 channels
-pip install "wshard[hdf5] @ $GIT"    # h5py for HDF5 import bridge
-pip install "wshard[torch] @ $GIT"   # PyTorch tensor adapters
-pip install "wshard[dev] @ $GIT"     # pytest, build tools
+pip install "wshard[robotics] @ $GIT" # video (av+pillow), hdf5, mcap, bf16
+pip install "wshard[video] @ $GIT"    # PyAV + Pillow for H.264/AV1/MJPEG blocks
+pip install "wshard[hdf5] @ $GIT"     # h5py for ALOHA/robomimic HDF5 bridge
+pip install "wshard[mcap] @ $GIT"     # mcap for ROS2/MCAP multi-rate bridge
+pip install "wshard[bf16] @ $GIT"     # ml_dtypes for bfloat16 channels
+pip install "wshard[torch] @ $GIT"    # PyTorch / LeRobot adapter
+pip install "wshard[dev] @ $GIT"      # pytest, build tools
 ```
 
 ## Status

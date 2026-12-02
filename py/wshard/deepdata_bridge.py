@@ -18,6 +18,7 @@ import json
 import os
 import urllib.request
 import urllib.error
+import urllib.parse
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Tuple, Any
 
@@ -57,6 +58,9 @@ def _http_json(url: str, data: Optional[dict] = None, method: str = "GET") -> di
         urllib.error.HTTPError: On non-2xx responses.
         json.JSONDecodeError: On malformed response body.
     """
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError(f"Unsupported URL scheme {parsed.scheme!r}: only http and https are allowed")
     headers = {"Content-Type": "application/json"}
     body = None
     if data is not None:
@@ -64,7 +68,7 @@ def _http_json(url: str, data: Optional[dict] = None, method: str = "GET") -> di
         if method == "GET":
             method = "POST"
     req = urllib.request.Request(url, data=body, headers=headers, method=method)
-    with urllib.request.urlopen(req) as resp:
+    with urllib.request.urlopen(req, timeout=30.0) as resp:
         resp_body = resp.read()
         if not resp_body:
             return {}

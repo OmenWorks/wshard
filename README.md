@@ -118,11 +118,10 @@ W-SHARD is a **neutral runtime episode container**, not a database, pub/sub tran
 # Python (core — zero unpublished deps)
 pip install "git+https://github.com/phenomenon0/wshard.git#subdirectory=py"
 
-# Local editable install with optional robotics extras (PyAV video, HDF5, MCAP, bf16)
+# Local editable install with all robotics extras (PyAV video, HDF5, MCAP, bf16)
 git clone https://github.com/phenomenon0/wshard
 cd wshard
-pip install -e "./py[dev,bf16,hdf5]"
-pip install av pillow mcap   # optional: H.264/AV1/MJPEG video blocks & ROS2 MCAP bridge
+pip install -e "./py[dev,robotics]"
 
 # Go (zero-CGO)
 go get github.com/phenomenon0/wshard/go@latest
