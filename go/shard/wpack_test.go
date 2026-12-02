@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sync/atomic"
 	"testing"
 )
 
@@ -391,5 +392,499 @@ func TestWPackManyEpisodesZstdFixedPoint(t *testing.T) {
 	}
 	if ep17.ID != "dataset_ep_0017" || ep17.LengthT != 4 {
 		t.Fatalf("unexpected ep17: %+v", ep17)
+	}
+}
+
+// buildCustomWPack constructs a raw .wpack file for adversarial testing.
+func buildCustomWPack(
+	t *testing.T,
+	rawPackIndex []byte,
+	outerEpName string,
+	outerEpFlags uint16,
+	outerEpOffset uint64,
+	outerEpDiskSize uint64,
+	outerEpOrigSize uint64,
+	outerEpChecksum uint32,
+	epPayloadOffset uint64,
+	epPayload []byte,
+	totalSize uint64,
+) []byte {
+	t.Helper()
+	st := append([]byte(PackIndexBlock), 0)
+	name1Off := uint32(len(st))
+	st = append(st, []byte(outerEpName)...)
+	st = append(st, 0)
+
+	stOff := uint64(ShardHeaderSize + 2*ShardIndexEntrySize)
+	dsOff := alignUp64(stOff + uint64(len(st)))
+	if epPayloadOffset < alignUp64(dsOff+uint64(len(rawPackIndex))) {
+		t.Fatalf("epPayloadOffset %d overlaps meta/pack_index end", epPayloadOffset)
+	}
+	minTotal := epPayloadOffset + uint64(len(epPayload))
+	if totalSize < minTotal {
+		totalSize = minTotal
+	}
+
+	var hdrBuf bytes.Buffer
+	_ = WriteShardHeader(&hdrBuf, &ShardHeader{
+		Magic:              ShardMagic,
+		Version:            ShardVersion2,
+		Role:               ShardRoleWPack,
+		Flags:              ShardFlagLittleEndian | ShardFlagHasChecksums | ShardFlagHasContentTypes,
+		Alignment:          Align64,
+		CompressionDefault: CompressNone,
+		IndexEntrySize:     ShardIndexEntrySize,
+		EntryCount:         2,
+		StringTableOffset:  stOff,
+		DataSectionOffset:  dsOff,
+		TotalFileSize:      totalSize,
+	})
+	_ = WriteIndexEntry(&hdrBuf, &IndexEntry{
+		NameHash:   xxHash64String(PackIndexBlock),
+		NameOffset: 0,
+		NameLen:    uint16(len(PackIndexBlock)),
+		Flags:      0,
+		DataOffset: dsOff,
+		DiskSize:   uint64(len(rawPackIndex)),
+		OrigSize:   uint64(len(rawPackIndex)),
+		Checksum:   ComputeChecksum(rawPackIndex),
+		Reserved:   uint32(ContentTypeJSON),
+	})
+	_ = WriteIndexEntry(&hdrBuf, &IndexEntry{
+		NameHash:   xxHash64String(outerEpName),
+		NameOffset: name1Off,
+		NameLen:    uint16(len(outerEpName)),
+		Flags:      outerEpFlags,
+		DataOffset: outerEpOffset,
+		DiskSize:   outerEpDiskSize,
+		OrigSize:   outerEpOrigSize,
+		Checksum:   outerEpChecksum,
+		Reserved:   uint32(ContentTypeBlob),
+	})
+	hdrBuf.Write(st)
+
+	out := make([]byte, totalSize)
+	copy(out, hdrBuf.Bytes())
+	copy(out[dsOff:], rawPackIndex)
+	copy(out[epPayloadOffset:], epPayload)
+	return out
+}
+
+// sparseRangeReader simulates a huge remote .wpack without allocating GiB in RAM.
+type sparseRangeReader struct {
+	prefix    []byte
+	patches   map[int64][]byte
+	size      int64
+	readCalls atomic.Int64
+	bytesRead atomic.Int64
+}
+
+func (s *sparseRangeReader) Size() int64 { return s.size }
+
+func (s *sparseRangeReader) ReadAt(p []byte, off int64) (int, error) {
+	s.readCalls.Add(1)
+	if off < 0 || off >= s.size {
+		return 0, os.ErrInvalid
+	}
+	clear(p)
+	maxN := len(p)
+	if rem := s.size - off; int64(maxN) > rem {
+		maxN = int(rem)
+	}
+	if off < int64(len(s.prefix)) {
+		copy(p[:maxN], s.prefix[off:])
+	}
+	for pOff, patch := range s.patches {
+		pEnd := pOff + int64(len(patch))
+		reqEnd := off + int64(maxN)
+		start := max(off, pOff)
+		end := min(reqEnd, pEnd)
+		if start < end {
+			copy(p[start-off:end-off], patch[start-pOff:end-pOff])
+		}
+	}
+	s.bytesRead.Add(int64(maxN))
+	if maxN < len(p) {
+		return maxN, os.ErrInvalid
+	}
+	return maxN, nil
+}
+
+func TestWPackHeaderBytesMismatchAndSpeculativeDoS(t *testing.T) {
+	dir := t.TempDir()
+	epPath, epIDHex := writeSampleEpisode(t, dir, "ep_hb", 6, 1.0)
+	epRaw, err := os.ReadFile(epPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	realDS := binary.LittleEndian.Uint64(epRaw[24:32])
+	const epOff uint64 = 4096
+
+	// 1. Small & full-size mismatched header_bytes MUST fail closed in BOTH OpenEpisode and Verify.
+	for _, tc := range []struct {
+		name        string
+		headerBytes uint64
+	}{
+		{"mismatched_header_bytes_small", ShardHeaderSize},
+		{"mismatched_header_bytes_fullsize", uint64(len(epRaw))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			idxJSON, err := MarshalCanonJSON(wpackIndexDoc{
+				Schema:       PackSchemaV1,
+				Alignment:    64,
+				EpisodeCount: 1,
+				Episodes: []PackEpisodeEntry{{
+					EpisodeID:   "ep_hb",
+					EnvID:       "pusht",
+					Offset:      epOff,
+					Size:        uint64(len(epRaw)),
+					HeaderBytes: tc.headerBytes,
+					LengthT:     6,
+					Identity:    epIDHex,
+				}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			packBytes := buildCustomWPack(
+				t, idxJSON, "ep/ep_hb", 0, epOff, uint64(len(epRaw)), uint64(len(epRaw)),
+				ComputeChecksum(epRaw), epOff, epRaw, 0,
+			)
+			pPath := filepath.Join(dir, tc.name+".wpack")
+			if err := os.WriteFile(pPath, packBytes, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			wp, err := OpenWPack(pPath)
+			if err != nil {
+				t.Fatalf("OpenWPack: %v", err)
+			}
+			defer wp.Close()
+
+			if _, err := wp.OpenEpisode("ep_hb", OpenWShardOptions{}); err == nil {
+				t.Fatalf("%s: expected OpenEpisode to reject mismatched header_bytes=%d (real=%d)", tc.name, tc.headerBytes, realDS)
+			}
+			if errs := wp.Verify(); len(errs) == 0 {
+				t.Fatalf("%s: expected Verify() to fail on mismatched header_bytes=%d (real=%d)", tc.name, tc.headerBytes, realDS)
+			}
+		})
+	}
+
+	// 2. Speculative 500 MiB header_bytes DoS: MUST read ONLY the 64B inner header and reject without allocating 500 MiB!
+	t.Run("speculative_500mib_header_bytes_dos", func(t *testing.T) {
+		const fakeEpSize uint64 = 800 << 20    // 800 MiB
+		const forgedHB uint64 = 500 << 20      // 500 MiB (> 1 MiB prefetch cap, <= MaxDataSectionOffset)
+		const virtualPackSize = epOff + fakeEpSize
+
+		idxJSON, err := MarshalCanonJSON(wpackIndexDoc{
+			Schema:       PackSchemaV1,
+			Alignment:    64,
+			EpisodeCount: 1,
+			Episodes: []PackEpisodeEntry{{
+				EpisodeID:   "ep_hb",
+				EnvID:       "pusht",
+				Offset:      epOff,
+				Size:        fakeEpSize,
+				HeaderBytes: forgedHB,
+				LengthT:     6,
+				Identity:    epIDHex,
+			}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Prefix contains outer header + index + string table + meta/pack_index; inner header at epOff has TotalFileSize=fakeEpSize, DataSectionOffset=realDS.
+		prefix := buildCustomWPack(
+			t, idxJSON, "ep/ep_hb", 0, epOff, fakeEpSize, fakeEpSize, 0x12345678,
+			epOff, epRaw[:ShardHeaderSize], epOff+ShardHeaderSize,
+		)
+		// Fix outer TotalFileSize in prefix[40:48] to virtualPackSize, and inner TotalFileSize to fakeEpSize.
+		binary.LittleEndian.PutUint64(prefix[40:48], virtualPackSize)
+		innerHdr := append([]byte(nil), epRaw[:ShardHeaderSize]...)
+		binary.LittleEndian.PutUint64(innerHdr[40:48], fakeEpSize)
+
+		srr := &sparseRangeReader{
+			prefix:  prefix,
+			patches: map[int64][]byte{int64(epOff): innerHdr},
+			size:    int64(virtualPackSize),
+		}
+		wp, err := OpenWPackRange(srr)
+		if err != nil {
+			t.Fatalf("OpenWPackRange: %v", err)
+		}
+		defer wp.Close()
+
+		srr.readCalls.Store(0)
+		srr.bytesRead.Store(0)
+		if _, err := wp.OpenEpisode("ep_hb", OpenWShardOptions{}); err == nil {
+			t.Fatal("expected OpenEpisode to reject forged 500 MiB header_bytes")
+		}
+		if gotBytes := srr.bytesRead.Load(); gotBytes != ShardHeaderSize {
+			t.Fatalf("expected OpenEpisode to read ONLY %d bytes before rejecting 500 MiB header_bytes, read %d", ShardHeaderSize, gotBytes)
+		}
+	})
+
+	// 3. header_bytes > MaxDataSectionOffset rejected immediately at OpenWPackRange.
+	t.Run("over_max_data_section_offset", func(t *testing.T) {
+		fakeEpSize := MaxDataSectionOffset + 4096
+		forgedHB := MaxDataSectionOffset + 64
+		virtualPackSize := epOff + fakeEpSize
+		idxJSON, err := MarshalCanonJSON(wpackIndexDoc{
+			Schema:       PackSchemaV1,
+			Alignment:    64,
+			EpisodeCount: 1,
+			Episodes: []PackEpisodeEntry{{
+				EpisodeID:   "ep_hb",
+				EnvID:       "pusht",
+				Offset:      epOff,
+				Size:        fakeEpSize,
+				HeaderBytes: forgedHB,
+				LengthT:     6,
+				Identity:    epIDHex,
+			}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		prefix := buildCustomWPack(
+			t, idxJSON, "ep/ep_hb", 0, epOff, fakeEpSize, fakeEpSize, 0,
+			epOff, epRaw[:ShardHeaderSize], epOff+ShardHeaderSize,
+		)
+		binary.LittleEndian.PutUint64(prefix[40:48], virtualPackSize)
+		srr := &sparseRangeReader{prefix: prefix, size: int64(virtualPackSize)}
+		if _, err := OpenWPackRange(srr); err == nil {
+			t.Fatal("expected OpenWPackRange to reject header_bytes > MaxDataSectionOffset")
+		}
+	})
+}
+
+func TestWPackVerifyOuterIndexAndIdentityStripping(t *testing.T) {
+	dir := t.TempDir()
+	epPath, epIDHex := writeSampleEpisode(t, dir, "ep_000", 6, 1.0)
+	epRaw, err := os.ReadFile(epPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	realDS := binary.LittleEndian.Uint64(epRaw[24:32])
+	epCRC := ComputeChecksum(epRaw)
+	const epOff uint64 = 4096
+
+	validEntry := PackEpisodeEntry{
+		EpisodeID:   "ep_000",
+		EnvID:       "pusht",
+		Offset:      epOff,
+		Size:        uint64(len(epRaw)),
+		HeaderBytes: realDS,
+		LengthT:     6,
+		Identity:    epIDHex,
+	}
+	validIdxJSON, err := MarshalCanonJSON(wpackIndexDoc{
+		Schema:       PackSchemaV1,
+		Alignment:    64,
+		EpisodeCount: 1,
+		Episodes:     []PackEpisodeEntry{validEntry},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name  string
+		build func() []byte
+	}{
+		{
+			name: "outer_compressed_ep_entry",
+			build: func() []byte {
+				return buildCustomWPack(
+					t, validIdxJSON, "ep/ep_000", EntryFlagCompressed|EntryFlagZstd,
+					epOff, uint64(len(epRaw)), uint64(len(epRaw)), epCRC, epOff, epRaw, 0,
+				)
+			},
+		},
+		{
+			name: "outer_bad_crc32c",
+			build: func() []byte {
+				return buildCustomWPack(
+					t, validIdxJSON, "ep/ep_000", 0,
+					epOff, uint64(len(epRaw)), uint64(len(epRaw)), epCRC^0xFFFFFFFF, epOff, epRaw, 0,
+				)
+			},
+		},
+		{
+			name: "outer_wrong_entry_name",
+			build: func() []byte {
+				return buildCustomWPack(
+					t, validIdxJSON, "ep/other_id", 0,
+					epOff, uint64(len(epRaw)), uint64(len(epRaw)), epCRC, epOff, epRaw, 0,
+				)
+			},
+		},
+		{
+			name: "outer_mismatched_offset",
+			build: func() []byte {
+				return buildCustomWPack(
+					t, validIdxJSON, "ep/ep_000", 0,
+					epOff+64, uint64(len(epRaw))-64, uint64(len(epRaw))-64, epCRC, epOff, epRaw, 0,
+				)
+			},
+		},
+		{
+			name: "stripped_empty_identity",
+			build: func() []byte {
+				stripped := validEntry
+				stripped.Identity = ""
+				rawIdx, _ := MarshalCanonJSON(wpackIndexDoc{
+					Schema:       PackSchemaV1,
+					Alignment:    64,
+					EpisodeCount: 1,
+					Episodes:     []PackEpisodeEntry{stripped},
+				})
+				return buildCustomWPack(
+					t, rawIdx, "ep/ep_000", 0,
+					epOff, uint64(len(epRaw)), uint64(len(epRaw)), epCRC, epOff, epRaw, 0,
+				)
+			},
+		},
+		{
+			name: "mismatched_embedded_episode_id",
+			build: func() []byte {
+				wrongID := validEntry
+				wrongID.EpisodeID = "spoofed_id"
+				rawIdx, _ := MarshalCanonJSON(wpackIndexDoc{
+					Schema:       PackSchemaV1,
+					Alignment:    64,
+					EpisodeCount: 1,
+					Episodes:     []PackEpisodeEntry{wrongID},
+				})
+				return buildCustomWPack(
+					t, rawIdx, "ep/spoofed_id", 0,
+					epOff, uint64(len(epRaw)), uint64(len(epRaw)), epCRC, epOff, epRaw, 0,
+				)
+			},
+		},
+		{
+			name: "non_canonical_pack_index_json",
+			build: func() []byte {
+				nonCanon := append(append([]byte(nil), validIdxJSON...), ' ', '\n')
+				return buildCustomWPack(
+					t, nonCanon, "ep/ep_000", 0,
+					epOff, uint64(len(epRaw)), uint64(len(epRaw)), epCRC, epOff, epRaw, 0,
+				)
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pPath := filepath.Join(dir, tc.name+".wpack")
+			if err := os.WriteFile(pPath, tc.build(), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			wp, err := OpenWPack(pPath)
+			if err != nil {
+				t.Fatalf("OpenWPack(%s): %v", tc.name, err)
+			}
+			defer wp.Close()
+			if errs := wp.Verify(); len(errs) == 0 {
+				t.Fatalf("%s: expected Verify() to fail closed, got 0 errors", tc.name)
+			}
+		})
+	}
+}
+
+func TestWPackUnpackHardeningDotfilesDotDotAndSymlinks(t *testing.T) {
+	dir := t.TempDir()
+	epPath, epIDHex := writeSampleEpisode(t, dir, "clean_ep", 4, 1.0)
+	epRaw, err := os.ReadFile(epPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	realDS := binary.LittleEndian.Uint64(epRaw[24:32])
+	epCRC := ComputeChecksum(epRaw)
+	const epOff uint64 = 4096
+
+	// 1. Reject hidden dotfiles (.wshard, .hidden), .. anywhere (ep..1), whitespace, and slashes.
+	for _, badID := range []string{
+		".wshard",
+		".hidden",
+		".",
+		"..",
+		"ep..1",
+		"../escape",
+		"sub/ep",
+		"..\\win",
+		"   ",
+	} {
+		rawIdx, err := MarshalCanonJSON(wpackIndexDoc{
+			Schema:       PackSchemaV1,
+			Alignment:    64,
+			EpisodeCount: 1,
+			Episodes: []PackEpisodeEntry{{
+				EpisodeID:   badID,
+				EnvID:       "pusht",
+				Offset:      epOff,
+				Size:        uint64(len(epRaw)),
+				HeaderBytes: realDS,
+				LengthT:     4,
+				Identity:    epIDHex,
+			}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		pBytes := buildCustomWPack(
+			t, rawIdx, "ep/"+badID, 0,
+			epOff, uint64(len(epRaw)), uint64(len(epRaw)), epCRC, epOff, epRaw, 0,
+		)
+		pPath := filepath.Join(dir, "bad_unpack.wpack")
+		if err := os.WriteFile(pPath, pBytes, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		wp, err := OpenWPack(pPath)
+		if err != nil {
+			t.Fatalf("OpenWPack(%q): %v", badID, err)
+		}
+		outSub := filepath.Join(dir, "unpack_bad")
+		err = wp.Unpack(outSub, nil, false)
+		wp.Close()
+		if err == nil {
+			t.Fatalf("expected Unpack to reject unsafe episode_id %q", badID)
+		}
+	}
+
+	// 2. Refuse overwriting a pre-existing symlink inside outputDir.
+	packPath := filepath.Join(dir, "ok.wpack")
+	if err := PackWShards(packPath, []string{epPath}, PackOptions{}); err != nil {
+		t.Fatalf("PackWShards: %v", err)
+	}
+	wp, err := OpenWPack(packPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wp.Close()
+
+	victimPath := filepath.Join(dir, "victim.txt")
+	if err := os.WriteFile(victimPath, []byte("keep-me"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outDir := filepath.Join(dir, "symlink_out")
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkTarget := filepath.Join(outDir, "clean_ep.wshard")
+	if err := os.Symlink(victimPath, linkTarget); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+
+	if err := wp.Unpack(outDir, nil, true); err == nil {
+		t.Fatal("expected Unpack to refuse overwriting symlink target in outputDir")
+	}
+	gotVictim, err := os.ReadFile(victimPath)
+	if err != nil || string(gotVictim) != "keep-me" {
+		t.Fatalf("victim file altered: %q (%v)", gotVictim, err)
+	}
+	fi, err := os.Lstat(linkTarget)
+	if err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("expected symlink %s to remain untouched, got %v / %v", linkTarget, fi, err)
 	}
 }

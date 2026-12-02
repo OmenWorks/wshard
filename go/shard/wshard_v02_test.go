@@ -592,3 +592,176 @@ func TestDerivedOverlaysVerifyMergeConflictAndSelectiveLanes(t *testing.T) {
 		t.Fatalf("expected ErrOverlayLink on uniform length mismatch, got %v", err)
 	}
 }
+
+func TestUniformOverlayLengthZeroParityAndMismatchRejection(t *testing.T) {
+	dir := t.TempDir()
+	srcPath := filepath.Join(dir, "src.wshard")
+	src := identityEpisode()
+	if err := CreateWShard(srcPath, src); err != nil {
+		t.Fatalf("CreateWShard(src): %v", err)
+	}
+	srcID, err := VerifyIdentity(srcPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Uniform overlay with ep.LengthT == 0 emits "length": 5 in meta/channels and roundtrips cleanly.
+	ovZeroPath := filepath.Join(dir, "ov_len0.wshard")
+	omenData := makeFloat32Data(5, 4, 1.5)
+	ovZero := &WShardEpisode{
+		ID:       src.ID,
+		EnvID:    src.EnvID,
+		LengthT:  0,
+		Timebase: WShardTimebase{Type: "ticks", TickHz: 30},
+		Omens: map[string]map[string]*WShardChannel{
+			"state": {
+				"m1": {Name: OmenBlockName("state", "m1"), DType: "f32", Shape: []int{4}, Data: omenData},
+			},
+		},
+		Overlay: &WShardOverlayMeta{
+			Schema:          OverlaySchemaV1,
+			ParentIdentity:  srcID,
+			ParentEpisodeID: src.ID,
+			OverlayKind:     "world_model",
+		},
+	}
+	if err := CreateOverlayWShard(ovZeroPath, ovZero); err != nil {
+		t.Fatalf("CreateOverlayWShard(LengthT=0): %v", err)
+	}
+	id1, err := VerifyIdentity(ovZeroPath)
+	if err != nil {
+		t.Fatalf("VerifyIdentity(ov_len0): %v", err)
+	}
+
+	sr, err := OpenShard(ovZeroPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chanRaw, err := sr.ReadEntryByName("meta/channels")
+	sr.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantChan := `{"channels":[{"dtype":"f32","id":"omen/state/m1","length":5,"shape":[4],"signal_block":"omen/state/m1"}]}`
+	if string(chanRaw) != wantChan {
+		t.Fatalf("meta/channels = %s, want %s", chanRaw, wantChan)
+	}
+
+	loaded, err := OpenWShard(ovZeroPath)
+	if err != nil {
+		t.Fatalf("OpenWShard(ov_len0): %v", err)
+	}
+	if loaded.Omens["state"]["m1"].Length != 5 {
+		t.Fatalf("loaded omen length = %d, want 5", loaded.Omens["state"]["m1"].Length)
+	}
+	resavedPath := filepath.Join(dir, "ov_len0_resaved.wshard")
+	if err := CreateOverlayWShard(resavedPath, loaded); err != nil {
+		t.Fatalf("resave ov_len0: %v", err)
+	}
+	id2, err := VerifyIdentity(resavedPath)
+	if err != nil || id2 != id1 {
+		t.Fatalf("resave identity = (%s, %v), want (%s, nil)", id2, err, id1)
+	}
+
+	// 2. Uniform overlay with positive ep.LengthT == 10 MUST reject channel with 5 steps (no TimestampsNS).
+	ovMismatch := *ovZero
+	ovMismatch.LengthT = 10
+	if err := CreateOverlayWShard(filepath.Join(dir, "ov_mismatch.wshard"), &ovMismatch); err == nil {
+		t.Fatal("expected CreateOverlayWShard to reject uniform channel length 5 != LengthT 10")
+	}
+}
+
+func TestCompressedVideoBlockRejectedEvenUnderSelectiveLanes(t *testing.T) {
+	dir := t.TempDir()
+	badVideoPath := filepath.Join(dir, "compressed_video.wshard")
+
+	stream, vidx := buildSyntheticVideo(4, 2)
+	idxBytes, err := EncodeVideoIndex(vidx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	metaWShard, _ := MarshalCanonJSON(map[string]any{
+		"endianness":     "little",
+		"format":         "W-SHARD",
+		"residual_edges": "pad",
+		"version":        "0.2",
+	})
+	metaEp, _ := MarshalCanonJSON(map[string]any{
+		"env_id":     "test",
+		"episode_id": "bad_vid",
+		"length_T":   4,
+		"timebase":   map[string]any{"dt_ns": 33333333, "tick_hz": 30, "type": "ticks"},
+	})
+	metaCh, _ := MarshalCanonJSON(map[string]any{
+		"channels": []any{
+			map[string]any{
+				"content_type": "video/h264",
+				"dtype":        "u8",
+				"id":           "cam",
+				"index_block":  "index/cam",
+				"length":       4,
+				"modality":     "video",
+				"shape":        []int{64, 64, 3},
+				"signal_block": "signal/cam",
+				"video": map[string]any{
+					"codec": "h264", "fps": 30, "gop_size": 2, "height": 64, "pix_fmt": "yuv420p", "width": 64,
+				},
+			},
+			map[string]any{
+				"dtype": "f32", "id": "ctrl", "shape": []int{2}, "signal_block": "action/ctrl",
+			},
+		},
+	})
+	actBytes := makeFloat32Data(4, 2, 0.5)
+
+	w, err := NewShardWriter(badVideoPath, ShardRoleWShard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.SetCompression(CompressZstd)
+	leaves := map[string]string{}
+	writeBlk := func(name string, payload []byte, compress bool, ct uint16) {
+		leaves[name] = leafHex(payload)
+		if err := w.writeEntryFull(name, payload, compress, CompressZstd, ct); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeBlk("meta/wshard", metaWShard, false, ContentTypeJSON)
+	writeBlk("meta/episode", metaEp, false, ContentTypeJSON)
+	writeBlk("meta/channels", metaCh, false, ContentTypeJSON)
+	// Force ZSTD compression on a ContentTypeVideo block by writing highly compressible bytes!
+	compStream := bytes.Repeat([]byte{0x42}, len(stream))
+	writeBlk("signal/cam", compStream, true, ContentTypeVideo)
+	writeBlk("index/cam", idxBytes, false, ContentTypeBlob)
+	writeBlk("action/ctrl", actBytes, true, ContentTypeUnknown)
+	ident, err := identityBlockBytes(leaves)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.writeEntryFull(IdentityBlock, ident, false, CompressNone, ContentTypeJSON); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Confirm the crafted entry actually has EntryFlagCompressed set on disk.
+	sr, err := OpenShard(badVideoPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	camIdx := sr.Lookup("signal/cam")
+	if camIdx < 0 || !sr.GetEntryInfo(camIdx).IsCompressed() {
+		sr.Close()
+		t.Fatal("expected crafted signal/cam block to be compressed on disk")
+	}
+	sr.Close()
+
+	// Both full OpenWShard AND selective OpenWShardWithOptions(Lanes=["action"]) MUST reject!
+	if _, err := OpenWShard(badVideoPath); err == nil {
+		t.Fatal("expected OpenWShard to reject compressed ContentTypeVideo block")
+	}
+	if _, err := OpenWShardWithOptions(badVideoPath, OpenWShardOptions{Lanes: []string{"action"}}); err == nil {
+		t.Fatal("expected selective OpenWShardWithOptions(action) to reject compressed ContentTypeVideo block")
+	}
+}
