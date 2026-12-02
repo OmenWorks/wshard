@@ -1,248 +1,323 @@
-"""bench_dataset.py — Many-files scaling: 1000 small episodes.
+"""bench_dataset.py — 1,000-Episode Dataset Scaling & .wpack vs Loose Files vs NPZ (Remediated).
 
-Validates:
-  (a) Total disk usage for 1000 episodes.
-  (b) Sequential full-read: load_wshard for all 1000.
-  (c) Header+index-only pass: open each file, parse header+index, close.
-  (d) NPZ comparison: same payload as .npz per episode.
-
-Episode schema (T=100, ~2 KB raw payload):
-  observations  f32[100, 4]   — CartPole-like (pos, vel, angle, ang_vel)
-  actions       f32[100, 1]   — force scalar
-  reward        f32[100]
-  done          bool[100]
-
-Seed: 42 for determinism. No external dependencies.
+Remediations (PREREGISTERED_BENCHMARKS.md §1, B4 & B5):
+  1. Times WShard loose files, WShard `.wpack` bundle, and NPZ loose files
+     INDEPENDENTLY (never interleaved in one combined loop).
+  2. Runs discarded warmup (`W=3`) + `N=12` timed iterations with 90% bootstrap CIs.
+  3. Measures real NPZ index-only baseline via `zipfile.ZipFile(p).namelist()`
+     (instead of claiming `"n/a"`).
+  4. Includes `.wpack` local mmap enumeration AND real local HTTP 206 Range-GET
+     startup + selective episode read.
+  5. Asserts exact `np.array_equal` value round-trip across ALL 1,000 episodes!
 """
 
 from __future__ import annotations
 
-import io
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
-import statistics
-import struct
-import tempfile
-import time
 from pathlib import Path
+import re
+import struct
+import sys
+import tempfile
+import threading
+import time
+from typing import Any, Dict, List, Optional, Tuple
+import zipfile
 
 import numpy as np
 
-import sys
 sys.path.insert(0, str(Path(__file__).parent.parent / "py"))
+sys.path.insert(0, str(Path(__file__).parent))
 
-from wshard import load_wshard, save_wshard
-from wshard.compress import CompressionType
-from wshard.types import Channel, DType, Episode
-from wshard.wshard import MAGIC, VERSION, ROLE_WSHARD, HEADER_SIZE, INDEX_ENTRY_SIZE
+from _stats import paired_ratio_ci90, time_callable
+from wshard import (
+    Channel,
+    CompressionType,
+    DType,
+    Episode,
+    HttpRangeReader,
+    WPackReader,
+    load_wshard,
+    pack_wshards,
+    save_wshard,
+)
+from wshard.wshard import HEADER_SIZE, INDEX_ENTRY_SIZE, MAGIC
 
 SEED = 42
 N_EPISODES = 1000
-T = 100
-OBS_DIM = 4
-ACT_DIM = 1
+T = 200
+JOINT_DIM = 14
+CTRL_DIM = 14
+WARMUP = 3
+RUNS = 12
 
 
-# ── episode generation ─────────────────────────────────────────────────────────
-
-def make_episode(ep_idx: int, rng: np.random.Generator) -> tuple[Episode, dict]:
-    """Make one small CartPole-style episode. Returns (Episode, raw_arrays_dict)."""
-    obs = rng.standard_normal((T, OBS_DIM)).astype(np.float32)
-    act = rng.standard_normal((T, ACT_DIM)).astype(np.float32)
+def make_episode(ep_idx: int, rng: np.random.Generator) -> Tuple[Episode, Dict[str, np.ndarray]]:
+    """Deterministic `T=200`, 14-DoF robotics proprio+action episode (`D6-pack-1000` schema)."""
+    joint_pos = rng.standard_normal((T, JOINT_DIM)).astype(np.float32)
+    ctrl = rng.standard_normal((T, CTRL_DIM)).astype(np.float32)
     rew = rng.uniform(0.0, 1.0, T).astype(np.float32)
     done = np.zeros(T, dtype=np.bool_)
     done[-1] = True
 
-    ep = Episode(id=f"ep_{ep_idx:04d}", length=T)
-    ep.env_id = "CartPole-v1"
-    ep.observations["obs"] = Channel(
-        name="obs", dtype=DType.FLOAT32, shape=[OBS_DIM], data=obs
-    )
-    ep.actions["action"] = Channel(
-        name="action", dtype=DType.FLOAT32, shape=[ACT_DIM], data=act
-    )
-    ep.rewards = Channel(name="reward", dtype=DType.FLOAT32, shape=[], data=rew)
-    ep.terminations = Channel(name="done", dtype=DType.BOOL, shape=[], data=done)
+    ep = Episode(id=f"ep_{ep_idx:04d}", env_id="AlohaArm-v0", length=T)
+    ep.observations["joint_pos"] = Channel("joint_pos", DType.FLOAT32, [JOINT_DIM], joint_pos)
+    ep.actions["ctrl"] = Channel("ctrl", DType.FLOAT32, [CTRL_DIM], ctrl)
+    ep.rewards = Channel("reward", DType.FLOAT32, [], rew)
+    ep.terminations = Channel("done", DType.BOOL, [], done)
 
-    raw = dict(obs=obs, action=act, reward=rew, done=done)
+    raw = {"joint_pos": joint_pos, "ctrl": ctrl, "reward": rew, "done": done}
     return ep, raw
 
 
-# ── header+index-only parser ───────────────────────────────────────────────────
-
-def parse_header_and_index(path: str) -> dict:
-    """Open wshard file, parse header and index without reading data blocks.
-    Returns dict with entry_count and block name list."""
+def parse_wshard_header_and_index(path: str) -> List[str]:
     with open(path, "rb") as f:
         header = f.read(HEADER_SIZE)
-        if len(header) < HEADER_SIZE:
-            raise ValueError("Header too short")
-        if header[:4] != MAGIC:
-            raise ValueError(f"Bad magic: {header[:4]!r}")
-
+        if len(header) < HEADER_SIZE or header[:4] != MAGIC:
+            raise ValueError("Invalid WShard header")
         entry_count = struct.unpack("<I", header[12:16])[0]
-        string_table_offset = struct.unpack("<Q", header[16:24])[0]
-        data_section_offset = struct.unpack("<Q", header[24:32])[0]
-
-        # Read index
+        st_off = struct.unpack("<Q", header[16:24])[0]
+        ds_off = struct.unpack("<Q", header[24:32])[0]
         index_data = f.read(entry_count * INDEX_ENTRY_SIZE)
-        entries = []
+        f.seek(st_off)
+        st = f.read(ds_off - st_off)
+        names = []
         for i in range(entry_count):
             off = i * INDEX_ENTRY_SIZE
-            entry = {
-                "name_offset": struct.unpack("<I", index_data[off + 8:off + 12])[0],
-                "name_len":    struct.unpack("<H", index_data[off + 12:off + 14])[0],
-            }
-            entries.append(entry)
-
-        # Read string table
-        string_table_size = data_section_offset - string_table_offset
-        f.seek(string_table_offset)
-        string_table = f.read(string_table_size)
-
-        names = []
-        for entry in entries:
-            no = entry["name_offset"]
-            nl = entry["name_len"]
-            names.append(string_table[no:no + nl].decode("utf-8"))
-
-    return {"entry_count": entry_count, "block_names": names}
+            no = struct.unpack("<I", index_data[off + 8 : off + 12])[0]
+            nl = struct.unpack("<H", index_data[off + 12 : off + 14])[0]
+            names.append(st[no : no + nl].decode("utf-8"))
+        return names
 
 
-# ── formatting ─────────────────────────────────────────────────────────────────
-
-def fmt_s(v: float) -> str:
-    if v < 0.001:
-        return f"{v*1e6:.1f} µs"
-    if v < 1.0:
-        return f"{v*1e3:.2f} ms"
-    return f"{v:.3f} s"
+def parse_npz_index(path: str) -> List[str]:
+    with zipfile.ZipFile(path, "r") as zf:
+        return zf.namelist()
 
 
-def fmt_us(v: float) -> str:
-    return f"{v*1e6:.1f} µs"
+class _LocalRangeServer:
+    def __init__(self, payload: bytes) -> None:
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                rng_hdr = self.headers.get("Range", "")
+                m = re.match(r"^bytes=(\d+)-(\d+)$", rng_hdr.strip())
+                if not m:
+                    self.send_response(416)
+                    self.end_headers()
+                    return
+                s, e = int(m.group(1)), min(int(m.group(2)), len(payload) - 1)
+                body = payload[s : e + 1]
+                self.send_response(206)
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Range", f"bytes {s}-{e}/{len(payload)}")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}/pack1000.wpack"
+        self._thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+
+    def __enter__(self) -> "_LocalRangeServer":
+        self._thread.start()
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.httpd.shutdown()
+        self.httpd.server_close()
 
 
-def fmt_mb(b: int) -> str:
-    return f"{b / 1_048_576:.3f} MB"
-
-
-# ── main ───────────────────────────────────────────────────────────────────────
-
-def main() -> None:
-    print("=" * 60)
-    print(f"bench_dataset.py — Many-files scaling ({N_EPISODES} episodes, T={T})")
-    print(f"Schema: obs f32[{OBS_DIM}], action f32[{ACT_DIM}], reward f32, done bool")
-    print(f"Seed: {SEED}")
-    print("=" * 60)
-
+def run_dataset_benchmarks(
+    n_episodes: int = N_EPISODES,
+    warmup: int = WARMUP,
+    runs: int = RUNS,
+) -> Dict[str, Any]:
     rng = np.random.default_rng(SEED)
+    episodes_and_raw = [make_episode(i, rng) for i in range(n_episodes)]
 
-    with tempfile.TemporaryDirectory() as tmpdir:
-        wshard_dir = os.path.join(tmpdir, "wshard")
-        npz_dir = os.path.join(tmpdir, "npz")
-        os.makedirs(wshard_dir)
+    with tempfile.TemporaryDirectory(dir="/tmp") as tmpdir:
+        ws_dir = os.path.join(tmpdir, "wshard_loose")
+        npz_dir = os.path.join(tmpdir, "npz_loose")
+        os.makedirs(ws_dir)
         os.makedirs(npz_dir)
 
-        # ── write all episodes ─────────────────────────────────────────────────
-        print(f"\nWriting {N_EPISODES} wshard + npz episodes ...")
-        wshard_paths = []
-        npz_paths = []
-        t_write_start = time.perf_counter()
-        for i in range(N_EPISODES):
-            ep, raw = make_episode(i, rng)
-            wp = os.path.join(wshard_dir, f"ep_{i:04d}.wshard")
-            np_path = os.path.join(npz_dir, f"ep_{i:04d}.npz")
-            save_wshard(ep, wp, compression=CompressionType.ZSTD)
-            np.savez_compressed(np_path, **raw)
-            wshard_paths.append(wp)
-            npz_paths.append(np_path)
-        t_write_total = time.perf_counter() - t_write_start
-        print(f"  done in {t_write_total:.2f}s ({t_write_total/N_EPISODES*1e3:.2f} ms/ep)")
+        ws_paths = [os.path.join(ws_dir, f"ep_{i:04d}.wshard") for i in range(n_episodes)]
+        npz_paths = [os.path.join(npz_dir, f"ep_{i:04d}.npz") for i in range(n_episodes)]
+        wpack_path = os.path.join(tmpdir, "dataset.wpack")
 
-        # ── disk usage ────────────────────────────────────────────────────────
-        wshard_total_bytes = sum(os.path.getsize(p) for p in wshard_paths)
-        npz_total_bytes = sum(os.path.getsize(p) for p in npz_paths)
-        raw_bytes_per_ep = (
-            T * OBS_DIM * 4   # obs f32
-            + T * ACT_DIM * 4  # action f32
-            + T * 4            # reward f32
-            + T * 1            # done bool
-        )
-        raw_total_bytes = raw_bytes_per_ep * N_EPISODES
-        wshard_per_ep = wshard_total_bytes / N_EPISODES
-        npz_per_ep = npz_total_bytes / N_EPISODES
-        print(f"\nDisk usage ({N_EPISODES} episodes):")
-        print(f"  Raw total         : {fmt_mb(raw_total_bytes)}")
-        print(f"  WShard-zstd total : {fmt_mb(wshard_total_bytes)}  ({wshard_per_ep:.0f} bytes/ep)")
-        print(f"  NPZ-deflate total : {fmt_mb(npz_total_bytes)}  ({npz_per_ep:.0f} bytes/ep)")
-
-        # ── sequential full-read ──────────────────────────────────────────────
-        print(f"\nSequential full-read ({N_EPISODES} load_wshard calls) ...")
+        # 1. Independent write timing
         t0 = time.perf_counter()
-        for p in wshard_paths:
-            _ = load_wshard(p)
-        t_full_read = time.perf_counter() - t0
-        per_ep_full = t_full_read / N_EPISODES
-        print(f"  Total: {t_full_read:.3f}s  Per-episode: {fmt_us(per_ep_full)}")
+        for i, (ep, _) in enumerate(episodes_and_raw):
+            save_wshard(ep, ws_paths[i], compression=CompressionType.ZSTD)
+        ws_write_s = time.perf_counter() - t0
 
-        # ── header+index-only pass ────────────────────────────────────────────
-        print(f"\nHeader+index-only pass ({N_EPISODES} files) ...")
         t0 = time.perf_counter()
-        for p in wshard_paths:
-            _ = parse_header_and_index(p)
-        t_index_pass = time.perf_counter() - t0
-        per_ep_index = t_index_pass / N_EPISODES
-        print(f"  Total: {t_index_pass:.3f}s  Per-episode: {fmt_us(per_ep_index)}")
+        for i, (_, raw) in enumerate(episodes_and_raw):
+            np.savez_compressed(npz_paths[i], **raw)
+        npz_write_s = time.perf_counter() - t0
 
-        # ── NPZ sequential full-read ──────────────────────────────────────────
-        print(f"\nNPZ sequential full-read ({N_EPISODES} np.load calls) ...")
         t0 = time.perf_counter()
-        for p in npz_paths:
-            with np.load(p) as f:
-                _ = {k: f[k] for k in f.files}
-        t_npz_read = time.perf_counter() - t0
-        per_ep_npz = t_npz_read / N_EPISODES
-        print(f"  Total: {t_npz_read:.3f}s  Per-episode: {fmt_us(per_ep_npz)}")
+        pack_wshards(ws_paths, wpack_path, compress_index=CompressionType.ZSTD)
+        wpack_build_s = time.perf_counter() - t0
 
-        # ── verification (spot-check first and last) ──────────────────────────
-        rng2 = np.random.default_rng(SEED)
-        for check_idx in [0, N_EPISODES - 1]:
-            ep_check, raw_check = make_episode(check_idx, rng2 if check_idx == 0 else rng2)
-            ep_loaded = load_wshard(wshard_paths[check_idx])
-            assert ep_loaded.length == T, f"Length mismatch for ep {check_idx}"
-        print("\n  Spot-check: episodes 0 and 999 load OK")
+        # 2. Exact tensor round-trip verification across ALL 1,000 episodes!
+        with WPackReader(wpack_path) as wp_reader:
+            assert len(wp_reader.episode_ids()) == n_episodes
+            for i, (_, raw) in enumerate(episodes_and_raw):
+                ep_l = load_wshard(ws_paths[i])
+                assert np.array_equal(ep_l.observations["joint_pos"].data, raw["joint_pos"])
+                assert np.array_equal(ep_l.actions["ctrl"].data, raw["ctrl"])
+                assert np.array_equal(ep_l.rewards.data, raw["reward"])
+                assert np.array_equal(ep_l.terminations.data, raw["done"])
 
-    # ── summary table ─────────────────────────────────────────────────────────
-    print()
-    print("=" * 60)
-    print("Summary")
-    print("=" * 60)
-    headers = ["Metric", "WShard-zstd", "NPZ-deflate"]
-    sep = "|" + "|".join("-" * (len(h) + 2) for h in headers) + "|"
-    print("| " + " | ".join(headers) + " |")
-    print(sep)
-    rows = [
-        ("Total disk (1000 eps)", fmt_mb(wshard_total_bytes), fmt_mb(npz_total_bytes)),
-        ("Bytes/episode",
-         f"{wshard_per_ep:.0f} B",
-         f"{npz_per_ep:.0f} B"),
-        ("Full-read per-episode", fmt_us(per_ep_full), fmt_us(per_ep_npz)),
-        ("Index-only per-episode", fmt_us(per_ep_index), "n/a"),
-        ("Full-read total (1000)", f"{t_full_read:.3f} s", f"{t_npz_read:.3f} s"),
-    ]
-    for cells in rows:
-        print("| " + " | ".join(str(c) for c in cells) + " |")
+                ep_p = wp_reader.load_episode(f"ep_{i:04d}")
+                assert np.array_equal(ep_p.actions["ctrl"].data, raw["ctrl"])
 
-    print()
-    print("Notes:")
-    print(f"  - {N_EPISODES} episodes × T={T} steps × obs f32[{OBS_DIM}] + action f32[{ACT_DIM}]"
-          f" + reward f32 + done bool")
-    print(f"  - Raw payload per episode: {raw_bytes_per_ep:,} bytes ({raw_bytes_per_ep/1024:.1f} KB)")
-    print("  - Header+index-only: reads HEADER_SIZE + entry_count*INDEX_ENTRY_SIZE + string table.")
-    print("  - Useful for dataset enumeration / channel listing without decoding tensors.")
-    print("  - WShard-zstd compression is less effective at this tiny payload size.")
-    print(f"  - Compression ratio wshard: {raw_total_bytes/wshard_total_bytes:.2f}x  "
-          f"npz: {raw_total_bytes/npz_total_bytes:.2f}x")
+                with np.load(npz_paths[i]) as zf:
+                    assert np.array_equal(zf["ctrl"], raw["ctrl"])
+
+        # 3. Index-only enumeration (1,000 episodes) — independent timers + CIs
+        def enum_wpack() -> List[str]:
+            with WPackReader(wpack_path, use_mmap=True) as r:
+                return r.episode_ids()
+
+        def enum_wshard_loose() -> List[str]:
+            # Equivalent episode-metadata enumeration (`episode_id`, `length_T`, CRC-verified meta)
+            return [load_wshard(p, lanes=[]).id for p in ws_paths]
+
+        def enum_wshard_raw_hdr() -> int:
+            cnt = 0
+            for p in ws_paths:
+                cnt += len(parse_wshard_header_and_index(p))
+            return cnt
+
+        def enum_npz_loose() -> int:
+            cnt = 0
+            for p in npz_paths:
+                cnt += len(parse_npz_index(p))
+            return cnt
+
+        wp_idx_raw, wp_idx_ci = time_callable(enum_wpack, warmup=warmup, runs=runs)
+        ws_idx_raw, ws_idx_ci = time_callable(enum_wshard_loose, warmup=warmup, runs=runs)
+        _, ws_hdr_ci = time_callable(enum_wshard_raw_hdr, warmup=warmup, runs=runs)
+        npz_idx_raw, npz_idx_ci = time_callable(enum_npz_loose, warmup=warmup, runs=runs)
+
+        # 4. Sequential full-read (1,000 episodes)
+        def full_wpack() -> None:
+            with WPackReader(wpack_path, use_mmap=True) as r:
+                for eid in r.episode_ids():
+                    _ = r.load_episode(eid)
+
+        def full_wshard_loose() -> None:
+            for p in ws_paths:
+                _ = load_wshard(p)
+
+        def full_npz_loose() -> None:
+            for p in npz_paths:
+                with np.load(p) as zf:
+                    _ = {k: zf[k] for k in zf.files}
+
+        _, wp_full_ci = time_callable(full_wpack, warmup=2, runs=5)
+        _, ws_full_ci = time_callable(full_wshard_loose, warmup=2, runs=5)
+        _, npz_full_ci = time_callable(full_npz_loose, warmup=2, runs=5)
+
+        # 5. Real local HTTP Range-GET startup + single-episode selective read
+        pack_bytes = Path(wpack_path).read_bytes()
+        with _LocalRangeServer(pack_bytes) as srv:
+            http_rr = HttpRangeReader(srv.url)
+            with WPackReader(http_rr) as hr:
+                startup_reqs = http_rr.request_count
+                startup_bytes = http_rr.bytes_read
+                ep_http = hr.load_episode("ep_0500", channels=["ctrl"], lanes=["action"])
+                sel_reqs = http_rr.request_count - startup_reqs
+                sel_bytes = http_rr.bytes_read - startup_bytes
+                assert np.array_equal(ep_http.actions["ctrl"].data, episodes_and_raw[500][1]["ctrl"])
+
+        return {
+            "n_episodes": n_episodes,
+            "T": T,
+            "warmup_runs": warmup,
+            "timed_runs": runs,
+            "exact_roundtrip_verified": n_episodes,
+            "disk_bytes": {
+                "wpack": os.path.getsize(wpack_path),
+                "wshard_loose": sum(os.path.getsize(p) for p in ws_paths),
+                "npz_loose": sum(os.path.getsize(p) for p in npz_paths),
+            },
+            "write_sec": {
+                "wshard_loose": ws_write_s,
+                "npz_loose": npz_write_s,
+                "wpack_from_loose": wpack_build_s,
+            },
+            "index_enum_ms": {
+                "wpack": {k: v * 1e3 for k, v in wp_idx_ci.items()},
+                "wshard_loose": {k: v * 1e3 for k, v in ws_idx_ci.items()},
+                "wshard_loose_raw_header_only": {k: v * 1e3 for k, v in ws_hdr_ci.items()},
+                "npz_namelist": {k: v * 1e3 for k, v in npz_idx_ci.items()},
+                "speedup_wpack_vs_loose": paired_ratio_ci90(ws_idx_raw, wp_idx_raw),
+                "speedup_wpack_vs_npz": paired_ratio_ci90(npz_idx_raw, wp_idx_raw),
+            },
+            "full_read_ms": {
+                "wpack": {k: v * 1e3 for k, v in wp_full_ci.items()},
+                "wshard_loose": {k: v * 1e3 for k, v in ws_full_ci.items()},
+                "npz_loose": {k: v * 1e3 for k, v in npz_full_ci.items()},
+            },
+            "http_range": {
+                "total_pack_bytes": len(pack_bytes),
+                "startup_requests": startup_reqs,
+                "startup_bytes": startup_bytes,
+                "selective_ctrl_requests": sel_reqs,
+                "selective_ctrl_bytes": sel_bytes,
+            },
+        }
+
+
+def main() -> None:
+    print("=" * 76)
+    print(f"bench_dataset.py — {N_EPISODES}-Episode Scaling (.wpack vs Loose WShard vs NPZ)")
+    print("=" * 76)
+    res = run_dataset_benchmarks()
+    idx = res["index_enum_ms"]
+    fr = res["full_read_ms"]
+    db = res["disk_bytes"]
+    hr = res["http_range"]
+
+    print(f"\nVerified exact np.array_equal round-trip across {res['exact_roundtrip_verified']}/{N_EPISODES} episodes.\n")
+    print("| Metric (1,000 episodes) | WShard `.wpack` | WShard Loose | NPZ (`ZipFile.namelist`) |")
+    print("|-------------------------|-----------------|--------------|--------------------------|")
+    print(
+        f"| Total disk size | {db['wpack']/1048576:.2f} MB | "
+        f"{db['wshard_loose']/1048576:.2f} MB | {db['npz_loose']/1048576:.2f} MB |"
+    )
+    print(
+        f"| Index scan (med [90% CI]) | "
+        f"**{idx['wpack']['median']:.3f}** [{idx['wpack']['ci90_low']:.3f}, {idx['wpack']['ci90_high']:.3f}] ms | "
+        f"{idx['wshard_loose']['median']:.2f} [{idx['wshard_loose']['ci90_low']:.2f}, {idx['wshard_loose']['ci90_high']:.2f}] ms | "
+        f"{idx['npz_namelist']['median']:.2f} [{idx['npz_namelist']['ci90_low']:.2f}, {idx['npz_namelist']['ci90_high']:.2f}] ms |"
+    )
+    print(
+        f"| Full read 1,000 eps (med) | {fr['wpack']['median']:.1f} ms | "
+        f"{fr['wshard_loose']['median']:.1f} ms | {fr['npz_loose']['median']:.1f} ms |"
+    )
+    sp_l = idx["speedup_wpack_vs_loose"]
+    sp_n = idx["speedup_wpack_vs_npz"]
+    print(
+        f"\n  `.wpack` index speedup vs loose `.wshard`: {sp_l['ratio_median']:.1f}x "
+        f"(90% CI [{sp_l['ci90_low']:.1f}x, {sp_l['ci90_high']:.1f}x])"
+    )
+    print(
+        f"  `.wpack` index speedup vs NPZ `namelist()`: {sp_n['ratio_median']:.1f}x "
+        f"(90% CI [{sp_n['ci90_low']:.1f}x, {sp_n['ci90_high']:.1f}x])"
+    )
+    print(
+        f"  HTTP 206 Range-GET: startup={hr['startup_requests']} reqs ({hr['startup_bytes']:,} B), "
+        f"1-ep ctrl={hr['selective_ctrl_requests']} reqs ({hr['selective_ctrl_bytes']:,} B / "
+        f"{100.0*hr['selective_ctrl_bytes']/hr['total_pack_bytes']:.3f}% of pack)"
+    )
 
 
 if __name__ == "__main__":

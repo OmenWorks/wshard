@@ -1,308 +1,347 @@
-"""bench_parquet.py — WShard vs Parquet (LeRobot-style flat encoding).
+"""bench_parquet.py — Fair Apples-to-Apples W-SHARD vs Parquet + MP4 (Remediated).
 
-Workload: same footprint as bench_python.py (T=1000, ~21 MB raw).
-  signal/joint_pos   f32[1000, 7]
-  signal/rgb         u8[1000, 84, 84, 3]  — vertical gradient + low-amp noise
-  action/ctrl        f32[1000, 7]
-  reward             f32[1000]
-  done               bool[1000]
-
-Parquet encoding: flat row-per-timestep table (LeRobot's actual schema shape).
-  Columns: joint_pos_0..6, ctrl_0..6, reward, done, rgb_bytes (binary blob per row).
-  Compression: zstd per column (parquet default).
-
-WShard encoding: wshard-none, wshard-zstd (for direct comparison).
-
-Soft dep: pyarrow. Script prints a skip message and exits gracefully if absent.
-
-Seed: 42. No pip installs.
+Remediations (PREREGISTERED_BENCHMARKS.md §1 & B5):
+  1. Eliminates `.to_pydict()` / `.to_pylist()` + `b"".join()` RGB distortion!
+  2. Matches RGB noise recipe (`rng.integers(0, 4) - 2`, ±2 LSB) across scripts.
+  3. Compares **(a)** low-dim state+action selective read: Parquet columnar
+     projection (`columns=[...]`, Arrow `.to_numpy()`) vs `load_wshard(channels=..., lanes=...)`,
+     returning identical NumPy `float32[T, D]` arrays on both paths.
+  4. Compares **(b)** realistic LeRobot v3 layout (Parquet state/action + MP4 H.264 `crf=23, gop=30`)
+     vs single-file sealed WShard-video (`ContentTypeVideo`, H.264 `crf=23, gop=30`)
+     with matched `fsync=True` AND `fsync=False` policies, warmup=3, runs=15, and 90% CIs.
 """
 
 from __future__ import annotations
 
+from fractions import Fraction
 import os
-import statistics
-import tempfile
-import time
 from pathlib import Path
+import sys
+import tempfile
+from typing import Any, Dict, Tuple
 
 import numpy as np
 
-import sys
 sys.path.insert(0, str(Path(__file__).parent.parent / "py"))
+sys.path.insert(0, str(Path(__file__).parent))
 
-SEED = 42
-T = 1000
-RUNS = 5
-
-
-# ── pyarrow soft-import ────────────────────────────────────────────────────────
+from _stats import (
+    bootstrap_ci90,
+    fsync_file_and_dir,
+    paired_ratio_ci90,
+    save_wshard_no_fsync,
+    time_callable,
+)
+from wshard import (
+    Channel,
+    CompressionType,
+    DType,
+    Episode,
+    decode_video_frames,
+    encode_video_channel,
+    load_wshard,
+    save_wshard,
+    verify_identity,
+)
 
 try:
     import pyarrow as pa
     import pyarrow.parquet as pq
+
     HAS_PARQUET = True
 except ImportError:
     HAS_PARQUET = False
 
+try:
+    import av
 
-# ── wshard imports ─────────────────────────────────────────────────────────────
+    HAS_AV = True
+except ImportError:
+    HAS_AV = False
 
-from wshard import load_wshard, save_wshard
-from wshard.compress import CompressionType
-from wshard.types import Channel, DType, Episode
+SEED = 42
+T = 1000
+WARMUP = 3
+RUNS = 15
 
 
-# ── data synthesis ─────────────────────────────────────────────────────────────
-
-def make_data() -> dict[str, np.ndarray]:
-    """Structured RGB (vertical gradient + noise) matching bench_python.py workload."""
+def make_uniform_workload(T_steps: int = T, H: int = 84, W: int = 84, D: int = 7) -> Dict[str, np.ndarray]:
+    """Structured RGB (±2 LSB gradient+motion) + float32 state/action."""
     rng = np.random.default_rng(SEED)
-    H, W, C = 84, 84, 3
-
-    # Smooth vertical gradient 0-255, replicated across T
-    gradient = np.linspace(0, 255, H, dtype=np.float32)   # [H]
-    rgb_base = np.broadcast_to(gradient[:, None, None], (H, W, C))   # [H,W,C]
-    rgb_base = np.broadcast_to(rgb_base[None], (T, H, W, C)).copy()  # [T,H,W,C]
-    noise = rng.integers(-10, 11, (T, H, W, C), dtype=np.int16).astype(np.float32)
-    rgb = np.clip(rgb_base + noise, 0, 255).astype(np.uint8)
-
+    rgb_rng = np.random.default_rng(SEED + 1)
+    base = np.linspace(0, 255, H, dtype=np.float32)[:, None, None]
+    base = np.broadcast_to(base, (H, W, 3)).copy()
+    noise = (rgb_rng.integers(0, 4, (T_steps, H, W, 3)) - 2).astype(np.int16)
+    rgb = (base[None] + noise).clip(0, 255).astype(np.uint8)
     return {
-        "joint_pos": rng.standard_normal((T, 7)).astype(np.float32),
-        "rgb":       rgb,
-        "ctrl":      rng.standard_normal((T, 7)).astype(np.float32),
-        "reward":    rng.standard_normal(T).astype(np.float32),
-        "done":      (rng.integers(0, 100, T) == 0),
+        "joint_pos": rng.standard_normal((T_steps, D)).astype(np.float32),
+        "rgb": rgb,
+        "ctrl": rng.standard_normal((T_steps, D)).astype(np.float32),
+        "reward": rng.standard_normal(T_steps).astype(np.float32),
+        "done": (rng.integers(0, 100, T_steps) == 0),
     }
 
 
-def raw_bytes(data: dict[str, np.ndarray]) -> int:
-    return sum(a.nbytes for a in data.values())
-
-
-def make_episode(data: dict[str, np.ndarray]) -> Episode:
-    ep = Episode(id="bench_parquet_ep", length=T)
-    ep.env_id = "BenchEnv-v0"
-    ep.observations["joint_pos"] = Channel(
-        name="joint_pos", dtype=DType.FLOAT32, shape=[7], data=data["joint_pos"]
-    )
-    ep.observations["rgb"] = Channel(
-        name="rgb", dtype=DType.UINT8, shape=[84, 84, 3], data=data["rgb"]
-    )
-    ep.actions["ctrl"] = Channel(
-        name="ctrl", dtype=DType.FLOAT32, shape=[7], data=data["ctrl"]
-    )
-    ep.rewards = Channel(name="reward", dtype=DType.FLOAT32, shape=[], data=data["reward"])
-    ep.terminations = Channel(name="done", dtype=DType.BOOL, shape=[], data=data["done"])
+def make_episode(data: Dict[str, np.ndarray], video_codec: str | None = None) -> Episode:
+    T_steps = data["joint_pos"].shape[0]
+    D = data["joint_pos"].shape[1]
+    H, W, _ = data["rgb"].shape[1:]
+    ep = Episode(id="bench_parquet_ep", env_id="BenchEnv-v0", length=T_steps)
+    ep.observations["joint_pos"] = Channel("joint_pos", DType.FLOAT32, [D], data["joint_pos"])
+    if video_codec is None:
+        ep.observations["rgb"] = Channel("rgb", DType.UINT8, [H, W, 3], data["rgb"])
+    else:
+        ep.observations["rgb"] = encode_video_channel(
+            "rgb", data["rgb"], codec=video_codec, fps=30.0, gop_size=30, crf=23
+        )
+    ep.actions["ctrl"] = Channel("ctrl", DType.FLOAT32, [D], data["ctrl"])
+    ep.rewards = Channel("reward", DType.FLOAT32, [], data["reward"])
+    ep.terminations = Channel("done", DType.BOOL, [], data["done"])
     return ep
 
 
-# ── parquet encoding/decoding ─────────────────────────────────────────────────
-
-def data_to_parquet_table(data: dict[str, np.ndarray]) -> pa.Table:
-    """Convert episode data to a flat Parquet table (LeRobot-style).
-    Each timestep is a row.  Multi-dim channels are column-expanded or binary.
-    """
-    columns = {}
-
-    # Expand joint_pos into 7 scalar columns
-    for i in range(7):
-        columns[f"joint_pos_{i}"] = data["joint_pos"][:, i]
-
-    # Expand ctrl into 7 scalar columns
-    for i in range(7):
-        columns[f"ctrl_{i}"] = data["ctrl"][:, i]
-
-    columns["reward"] = data["reward"]
-    columns["done"] = data["done"]
-
-    # RGB: serialize each frame as a binary blob (most natural for Parquet)
-    rgb_flat = data["rgb"].reshape(T, -1)  # [T, 84*84*3]
-    columns["rgb_bytes"] = pa.array(
-        [row.tobytes() for row in rgb_flat],
-        type=pa.large_binary(),
-    )
-
-    return pa.table(columns)
+def build_state_parquet_table(data: Dict[str, np.ndarray]) -> pa.Table:
+    """Build LeRobot-style scalar-column Parquet table (no pixels — pixels belong in MP4/video!)."""
+    D = data["joint_pos"].shape[1]
+    cols = {}
+    for i in range(D):
+        cols[f"joint_pos_{i}"] = pa.array(data["joint_pos"][:, i], type=pa.float32())
+    for i in range(D):
+        cols[f"ctrl_{i}"] = pa.array(data["ctrl"][:, i], type=pa.float32())
+    cols["reward"] = pa.array(data["reward"], type=pa.float32())
+    cols["done"] = pa.array(data["done"], type=pa.bool_())
+    return pa.table(cols)
 
 
-def parquet_table_to_arrays(table: pa.Table) -> dict[str, np.ndarray]:
-    """Round-trip: read flat Parquet table back to numpy arrays."""
-    joint_pos = np.stack(
-        [table.column(f"joint_pos_{i}").to_pylist() for i in range(7)], axis=1
-    ).astype(np.float32)
-    ctrl = np.stack(
-        [table.column(f"ctrl_{i}").to_pylist() for i in range(7)], axis=1
-    ).astype(np.float32)
-    reward = np.array(table.column("reward").to_pylist(), dtype=np.float32)
-    done = np.array(table.column("done").to_pylist(), dtype=np.bool_)
-    rgb_list = table.column("rgb_bytes").to_pylist()
-    rgb = np.frombuffer(b"".join(rgb_list), dtype=np.uint8).reshape(T, 84, 84, 3)
-    return dict(joint_pos=joint_pos, ctrl=ctrl, reward=reward, done=done, rgb=rgb)
+def read_parquet_state_action_numpy(pq_path: str, D: int) -> Tuple[np.ndarray, np.ndarray]:
+    """Fair Arrow -> NumPy columnar projection (ZERO `.to_pydict()` / `.to_pylist()`)."""
+    cols = [f"joint_pos_{i}" for i in range(D)] + [f"ctrl_{i}" for i in range(D)]
+    tbl = pq.read_table(pq_path, columns=cols)
+    jp = np.column_stack(
+        [tbl.column(i).to_numpy(zero_copy_only=False) for i in range(D)]
+    ).astype(np.float32, copy=False)
+    ct = np.column_stack(
+        [tbl.column(D + i).to_numpy(zero_copy_only=False) for i in range(D)]
+    ).astype(np.float32, copy=False)
+    return jp, ct
 
 
-# ── timing helpers ─────────────────────────────────────────────────────────────
-
-def median_min(fn, runs: int = RUNS) -> tuple[float, float]:
-    times = []
-    for _ in range(runs):
-        t0 = time.perf_counter()
-        fn()
-        times.append(time.perf_counter() - t0)
-    return statistics.median(times), min(times)
-
-
-def fmt_s(v: float) -> str:
-    if v < 0.001:
-        return f"{v*1e3:.2f} ms"
-    if v < 1.0:
-        return f"{v*1e3:.1f} ms"
-    return f"{v:.3f} s"
-
-
-def fmt_mb(b: int) -> str:
-    return f"{b / 1_048_576:.2f} MB"
-
-
-def fmt_ratio(raw: int, disk: int) -> str:
-    if disk == 0:
-        return "n/a"
-    return f"{raw / disk:.2f}x"
+def write_mp4_h264(frames: np.ndarray, mp4_path: str, fps: float = 30.0, crf: int = 23, gop: int = 30, do_fsync: bool = False) -> None:
+    """Write standard LeRobot-style MP4 H.264 video with identical x264 parameters."""
+    _, H, W, _ = frames.shape
+    container = av.open(mp4_path, mode="w")
+    stream = container.add_stream("libx264", rate=Fraction(fps).limit_denominator(10000))
+    stream.width = W
+    stream.height = H
+    stream.pix_fmt = "yuv420p"
+    stream.gop_size = gop
+    stream.max_b_frames = 0
+    stream.options = {
+        "crf": str(crf),
+        "preset": "veryfast",
+        "x264-params": f"keyint={gop}:min-keyint={gop}:scenecut=0:bframes=0",
+    }
+    for i in range(frames.shape[0]):
+        vf = av.VideoFrame.from_ndarray(frames[i], format="rgb24")
+        for pkt in stream.encode(vf):
+            container.mux(pkt)
+    for pkt in stream.encode(None):
+        container.mux(pkt)
+    container.close()
+    if do_fsync:
+        fsync_file_and_dir(mp4_path)
 
 
-# ── main ───────────────────────────────────────────────────────────────────────
+def decode_mp4_all(mp4_path: str) -> np.ndarray:
+    container = av.open(mp4_path, mode="r")
+    out = [f.to_ndarray(format="rgb24") for f in container.decode(video=0)]
+    container.close()
+    return np.stack(out, axis=0)
+
+
+def run_parquet_benchmarks(warmup: int = WARMUP, runs: int = RUNS) -> Dict[str, Any]:
+    if not HAS_PARQUET:
+        return {"status": "SKIP", "reason": "pyarrow not installed"}
+
+    data = make_uniform_workload(T_steps=T, H=84, W=84, D=7)
+    D = 7
+    ep_raw = make_episode(data, video_codec=None)
+    tbl_lean = build_state_parquet_table(data)
+
+    with tempfile.TemporaryDirectory(dir="/tmp") as tmpdir:
+        ws_zstd = os.path.join(tmpdir, "ep_zstd.wshard")
+        pq_lean = os.path.join(tmpdir, "state_lean.parquet")
+        save_wshard(ep_raw, ws_zstd, compression=CompressionType.ZSTD)
+        pq.write_table(tbl_lean, pq_lean, compression="zstd", use_dictionary=False)
+
+        # Verify exact value parity on selective state+action read
+        ep_sel = load_wshard(ws_zstd, channels=["joint_pos", "ctrl"], lanes=["signal", "action"])
+        jp_pq, ct_pq = read_parquet_state_action_numpy(pq_lean, D)
+        assert np.array_equal(ep_sel.observations["joint_pos"].data, data["joint_pos"])
+        assert np.array_equal(ep_sel.actions["ctrl"].data, data["ctrl"])
+        assert np.array_equal(jp_pq, data["joint_pos"])
+        assert np.array_equal(ct_pq, data["ctrl"])
+
+        # (a) Selective state+action read: WShard (from multimodal file) vs Parquet lean state-only
+        ws_sel_raw, ws_sel_ci = time_callable(
+            lambda: load_wshard(ws_zstd, channels=["joint_pos", "ctrl"], lanes=["signal", "action"]),
+            warmup=warmup,
+            runs=runs,
+        )
+        pq_sel_raw, pq_sel_ci = time_callable(
+            lambda: read_parquet_state_action_numpy(pq_lean, D),
+            warmup=warmup,
+            runs=runs,
+        )
+        ws_full_raw, ws_full_ci = time_callable(
+            lambda: load_wshard(ws_zstd),
+            warmup=warmup,
+            runs=runs,
+        )
+
+        sel_vs_pq = paired_ratio_ci90(ws_sel_raw, pq_sel_raw)
+        full_vs_sel = paired_ratio_ci90(ws_full_raw, ws_sel_raw)
+
+        video_cmp: Dict[str, Any] = {}
+        if HAS_AV:
+            # (b) LeRobot v3 Parquet+MP4 vs single-file WShard-video (matched fsync=True & fsync=False)
+            ws_vid_path = os.path.join(tmpdir, "ep_video.wshard")
+            mp4_path = os.path.join(tmpdir, "ep_rgb.mp4")
+            pq_meta_path = os.path.join(tmpdir, "ep_state.parquet")
+
+            def write_wshard_vid(do_fsync: bool) -> None:
+                ep_v = make_episode(data, video_codec="h264")
+                if do_fsync:
+                    save_wshard(ep_v, ws_vid_path, compression=CompressionType.ZSTD)
+                else:
+                    save_wshard_no_fsync(ep_v, ws_vid_path, compression=CompressionType.ZSTD)
+
+            def write_pq_mp4(do_fsync: bool) -> None:
+                pq.write_table(tbl_lean, pq_meta_path, compression="zstd", use_dictionary=False)
+                if do_fsync:
+                    fsync_file_and_dir(pq_meta_path)
+                write_mp4_h264(data["rgb"], mp4_path, fps=30.0, crf=23, gop=30, do_fsync=do_fsync)
+
+            def read_wshard_vid_full() -> np.ndarray:
+                ep_v = load_wshard(ws_vid_path)
+                return decode_video_frames(ep_v.observations["rgb"])
+
+            def read_pq_mp4_full() -> np.ndarray:
+                _ = read_parquet_state_action_numpy(pq_meta_path, D)
+                return decode_mp4_all(mp4_path)
+
+            _, w_ws_fsync_t = time_callable(lambda: write_wshard_vid(True), warmup=2, runs=7)
+            assert len(verify_identity(ws_vid_path)) == 64
+            ws_vid_bytes = os.path.getsize(ws_vid_path)
+
+            _, w_pq_fsync_t = time_callable(lambda: write_pq_mp4(True), warmup=2, runs=7)
+            pq_mp4_bytes = os.path.getsize(pq_meta_path) + os.path.getsize(mp4_path)
+
+            _, w_ws_nofsync_t = time_callable(lambda: write_wshard_vid(False), warmup=2, runs=7)
+            _, w_pq_nofsync_t = time_callable(lambda: write_pq_mp4(False), warmup=2, runs=7)
+
+            _, r_ws_vid = time_callable(read_wshard_vid_full, warmup=2, runs=7)
+            _, r_pq_vid = time_callable(read_pq_mp4_full, warmup=2, runs=7)
+
+            video_cmp = {
+                "wshard_video_bytes": ws_vid_bytes,
+                "parquet_plus_mp4_bytes": pq_mp4_bytes,
+                "parquet_only_bytes": os.path.getsize(pq_meta_path),
+                "mp4_only_bytes": os.path.getsize(mp4_path),
+                "size_ratio_vs_pq_mp4": ws_vid_bytes / pq_mp4_bytes,
+                "write_fsync_true_ms": {
+                    "wshard_video": {k: v * 1e3 for k, v in w_ws_fsync_t.items()},
+                    "parquet_mp4": {k: v * 1e3 for k, v in w_pq_fsync_t.items()},
+                },
+                "write_fsync_false_ms": {
+                    "wshard_video": {k: v * 1e3 for k, v in w_ws_nofsync_t.items()},
+                    "parquet_mp4": {k: v * 1e3 for k, v in w_pq_nofsync_t.items()},
+                },
+                "read_full_decode_ms": {
+                    "wshard_video": {k: v * 1e3 for k, v in r_ws_vid.items()},
+                    "parquet_mp4": {k: v * 1e3 for k, v in r_pq_vid.items()},
+                },
+            }
+
+        return {
+            "status": "OK",
+            "T": T,
+            "warmup_runs": warmup,
+            "timed_runs": runs,
+            "wshard_zstd_bytes": os.path.getsize(ws_zstd),
+            "parquet_lean_bytes": os.path.getsize(pq_lean),
+            "selective_state_action_ms": {
+                "wshard_selective": {k: v * 1e3 for k, v in ws_sel_ci.items()},
+                "parquet_arrow_numpy": {k: v * 1e3 for k, v in pq_sel_ci.items()},
+                "wshard_full_load": {k: v * 1e3 for k, v in ws_full_ci.items()},
+                "ratio_wshard_over_parquet": sel_vs_pq,
+                "speedup_vs_full_wshard": full_vs_sel,
+            },
+            "multimodal_video_vs_parquet_mp4": video_cmp,
+        }
+
 
 def main() -> None:
-    print("=" * 60)
-    print("bench_parquet.py — WShard vs Parquet (LeRobot-style flat)")
-    print(f"Seed: {SEED}, T={T}, runs={RUNS}")
-    print("=" * 60)
-
-    if not HAS_PARQUET:
-        print()
-        print("SKIP: pyarrow not installed. Install with: pip install pyarrow")
-        print("      Parquet comparison requires pyarrow >= 10.0.")
+    print("=" * 74)
+    print(f"bench_parquet.py — Fair W-SHARD vs Parquet + MP4 (T={T}, W={WARMUP}, N={RUNS})")
+    print("=" * 74)
+    res = run_parquet_benchmarks()
+    if res["status"] != "OK":
+        print(f"SKIP: {res['reason']}")
         return
 
-    data = make_data()
-    total_raw = raw_bytes(data)
-    ep = make_episode(data)
+    sel = res["selective_state_action_ms"]
+    ws_s = sel["wshard_selective"]
+    pq_s = sel["parquet_arrow_numpy"]
+    ws_f = sel["wshard_full_load"]
+    rat = sel["ratio_wshard_over_parquet"]
+    sp = sel["speedup_vs_full_wshard"]
 
-    print(f"\nWorkload: T={T}, raw payload = {fmt_mb(total_raw)}")
+    print("\n### (a) State+Action Selective Read (Arrow `.to_numpy()`, NO `.to_pydict()`)")
+    print("| Path | File Size | Median | 90% Bootstrap CI |")
+    print("|------|-----------|--------|------------------|")
+    print(
+        f"| WShard `lanes=['signal','action']` (from 10 MB multimodal file) | "
+        f"{res['wshard_zstd_bytes']/1048576:.2f} MB | {ws_s['median']:.3f} ms | "
+        f"[{ws_s['ci90_low']:.3f}, {ws_s['ci90_high']:.3f}] ms |"
+    )
+    print(
+        f"| Parquet `columns=[...]` + `.to_numpy()` (lean state-only file) | "
+        f"{res['parquet_lean_bytes']/1024:.1f} KB | {pq_s['median']:.3f} ms | "
+        f"[{pq_s['ci90_low']:.3f}, {pq_s['ci90_high']:.3f}] ms |"
+    )
+    print(
+        f"| WShard full episode load (incl. RGB) | "
+        f"{res['wshard_zstd_bytes']/1048576:.2f} MB | {ws_f['median']:.3f} ms | "
+        f"[{ws_f['ci90_low']:.3f}, {ws_f['ci90_high']:.3f}] ms |"
+    )
+    print(
+        f"\n  WShard / Parquet lean ratio: {rat['ratio_median']:.2f}x "
+        f"(90% CI [{rat['ci90_low']:.2f}x, {rat['ci90_high']:.2f}x])"
+    )
+    print(
+        f"  WShard selective speedup vs full load: {sp['ratio_median']:.2f}x "
+        f"(90% CI [{sp['ci90_low']:.2f}x, {sp['ci90_high']:.2f}x])"
+    )
 
-    results = []
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-
-        # ── WShard-none ────────────────────────────────────────────────────────
-        print("  [1/4] WShard-none ...")
-        p = os.path.join(tmpdir, "ep_none.wshard")
-        wm, wmin = median_min(lambda: save_wshard(ep, p, compression=CompressionType.NONE))
-        wsz = os.path.getsize(p)
-        rm, rmin = median_min(lambda: load_wshard(p))
-        results.append(dict(
-            config="wshard-none", write_med=wm, write_min=wmin,
-            read_med=rm, read_min=rmin, file_bytes=wsz, raw_bytes=total_raw,
-        ))
-
-        # ── WShard-zstd ────────────────────────────────────────────────────────
-        print("  [2/4] WShard-zstd ...")
-        p = os.path.join(tmpdir, "ep_zstd.wshard")
-        wm, wmin = median_min(lambda: save_wshard(ep, p, compression=CompressionType.ZSTD))
-        wsz = os.path.getsize(p)
-        rm, rmin = median_min(lambda: load_wshard(p))
-        results.append(dict(
-            config="wshard-zstd", write_med=wm, write_min=wmin,
-            read_med=rm, read_min=rmin, file_bytes=wsz, raw_bytes=total_raw,
-        ))
-
-        # ── Parquet-zstd (flat) ────────────────────────────────────────────────
-        print("  [3/4] Parquet-zstd (flat, LeRobot-style) ...")
-        pq_path = os.path.join(tmpdir, "ep.parquet")
-        table = data_to_parquet_table(data)
-
-        def parquet_write():
-            pq.write_table(
-                table,
-                pq_path,
-                compression="zstd",
-                use_dictionary=False,
-            )
-
-        def parquet_read():
-            t2 = pq.read_table(pq_path)
-            # Force materialisation of all columns
-            return t2.to_pydict()
-
-        wm_pq, wmin_pq = median_min(parquet_write)
-        pq_size = os.path.getsize(pq_path)
-        rm_pq, rmin_pq = median_min(parquet_read)
-        results.append(dict(
-            config="parquet-zstd", write_med=wm_pq, write_min=wmin_pq,
-            read_med=rm_pq, read_min=rmin_pq, file_bytes=pq_size, raw_bytes=total_raw,
-        ))
-
-        # ── Parquet-none (flat, uncompressed) ─────────────────────────────────
-        print("  [4/4] Parquet-none (flat, uncompressed) ...")
-        pq_nocomp_path = os.path.join(tmpdir, "ep_nocomp.parquet")
-
-        def parquet_write_none():
-            pq.write_table(
-                table,
-                pq_nocomp_path,
-                compression="none",
-                use_dictionary=False,
-            )
-
-        def parquet_read_none():
-            return pq.read_table(pq_nocomp_path).to_pydict()
-
-        wm_pqn, wmin_pqn = median_min(parquet_write_none)
-        pq_none_size = os.path.getsize(pq_nocomp_path)
-        rm_pqn, rmin_pqn = median_min(parquet_read_none)
-        results.append(dict(
-            config="parquet-none", write_med=wm_pqn, write_min=wmin_pqn,
-            read_med=rm_pqn, read_min=rmin_pqn, file_bytes=pq_none_size, raw_bytes=total_raw,
-        ))
-
-        # ── Parquet round-trip verification ───────────────────────────────────
-        pq.write_table(table, pq_path, compression="zstd", use_dictionary=False)
-        recovered = parquet_table_to_arrays(pq.read_table(pq_path))
-        assert np.array_equal(data["rgb"], recovered["rgb"]), "Parquet: rgb round-trip failed"
-        assert np.allclose(data["reward"], recovered["reward"]), "Parquet: reward mismatch"
-        print("  [Parquet] round-trip OK")
-
-    # ── table output ──────────────────────────────────────────────────────────
-    print()
-    headers = ["Config", "Write (med)", "Write (min)", "Read (med)", "Read (min)",
-               "File size", "Ratio"]
-    sep = "|" + "|".join("-" * (len(h) + 2) for h in headers) + "|"
-    print("| " + " | ".join(headers) + " |")
-    print(sep)
-    for r in results:
-        cells = [
-            r["config"],
-            fmt_s(r["write_med"]),
-            fmt_s(r["write_min"]),
-            fmt_s(r["read_med"]),
-            fmt_s(r["read_min"]),
-            fmt_mb(r["file_bytes"]),
-            fmt_ratio(r["raw_bytes"], r["file_bytes"]),
-        ]
-        print("| " + " | ".join(cells) + " |")
-
-    print()
-    print(f"> Raw payload: {fmt_mb(total_raw)}")
-    print(f"> T={T}, joint_pos f32[7] + rgb u8[84,84,3] (gradient+noise) + ctrl f32[7] + reward f32 + done bool")
-    print("> Parquet encoding: flat row-per-timestep; rgb stored as binary blob per row.")
-    print("> pyarrow", pa.__version__)
-
-    print()
-    print("Notes:")
-    print("  - Parquet is columnar/row-oriented, not natively tensor-shaped.")
-    print("  - RGB serialised as bytes blob — Parquet cannot natively store nd-arrays.")
-    print("  - wshard stores raw tensor bytes with optional per-block compression.")
-    print("  - Read time includes full column materialisation for Parquet.")
+    vc = res["multimodal_video_vs_parquet_mp4"]
+    if vc:
+        print("\n### (b) Single-File WShard-Video vs LeRobot-style Parquet + MP4 (`h264 crf=23, gop=30`)")
+        print("| Container | Size | Write (`fsync=True`) | Write (`fsync=False`) | Full Decode Read |")
+        print("|-----------|------|----------------------|-----------------------|------------------|")
+        print(
+            f"| WShard-Video (sealed 1-file) | {vc['wshard_video_bytes']/1024:.1f} KB | "
+            f"{vc['write_fsync_true_ms']['wshard_video']['median']:.2f} ms | "
+            f"{vc['write_fsync_false_ms']['wshard_video']['median']:.2f} ms | "
+            f"{vc['read_full_decode_ms']['wshard_video']['median']:.2f} ms |"
+        )
+        print(
+            f"| Parquet + MP4 (2-file unsealed) | {vc['parquet_plus_mp4_bytes']/1024:.1f} KB | "
+            f"{vc['write_fsync_true_ms']['parquet_mp4']['median']:.2f} ms | "
+            f"{vc['write_fsync_false_ms']['parquet_mp4']['median']:.2f} ms | "
+            f"{vc['read_full_decode_ms']['parquet_mp4']['median']:.2f} ms |"
+        )
+        print(f"  Single-file size ratio vs Parquet+MP4: {vc['size_ratio_vs_pq_mp4']:.4f}x")
 
 
 if __name__ == "__main__":
