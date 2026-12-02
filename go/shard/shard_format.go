@@ -166,6 +166,10 @@ const (
 	MaxStringTableSize = 100 * 1024 * 1024
 	// MaxEntryCount is the maximum number of entries
 	MaxEntryCount = 10_000_000
+	// MaxDataSectionOffset caps header + index + string table + alignment padding.
+	MaxDataSectionOffset uint64 = uint64(MaxIndexSize) + uint64(MaxStringTableSize) + 4096
+	// maxSpeculativeHeaderPrefetch caps unverified 1-RTT header_bytes prefetches (1 MiB).
+	maxSpeculativeHeaderPrefetch uint64 = 1 << 20
 )
 
 // ShardHeader represents the 64-byte v2 header.
@@ -1159,8 +1163,10 @@ func OpenShardRange(ra io.ReaderAt, size int64) (*ShardReader, error) {
 }
 
 // openShardFromRange opens a v2 shard from ra with exact byte length size.
-// If headerHint >= ShardHeaderSize, it reads [0, min(headerHint, size)) in a
-// single ReadAt call so embedded shards with known header_bytes require 1 RTT.
+// When headerHint > 0, it enforces 64 <= headerHint <= size, headerHint == header.DataSectionOffset,
+// and header.DataSectionOffset <= MaxDataSectionOffset. If headerHint <= 1 MiB, it reads
+// [0, headerHint) in 1 RTT; if headerHint > 1 MiB, it reads ONLY the 64-byte header first
+// to validate EntryCount, StringTableOffset, and DataSectionOffset before allocating.
 func openShardFromRange(ra io.ReaderAt, size int64, headerHint uint64) (*ShardReader, error) {
 	if ra == nil {
 		return nil, fmt.Errorf("%w: nil reader", ErrHeaderTooShort)
@@ -1168,20 +1174,21 @@ func openShardFromRange(ra io.ReaderAt, size int64, headerHint uint64) (*ShardRe
 	if size < ShardHeaderSize {
 		return nil, fmt.Errorf("%w: size %d < %d", ErrHeaderTooShort, size, ShardHeaderSize)
 	}
+	if headerHint > 0 {
+		if headerHint < ShardHeaderSize || headerHint > uint64(size) {
+			return nil, fmt.Errorf("%w: header_bytes %d out of range [%d, %d]",
+				ErrIndexCorrupt, headerHint, ShardHeaderSize, size)
+		}
+		if headerHint > MaxDataSectionOffset {
+			return nil, fmt.Errorf("%w: header_bytes %d exceeds limit %d",
+				ErrIndexCorrupt, headerHint, MaxDataSectionOffset)
+		}
+	}
 
 	var prefetched []byte
 	var headerBuf []byte
-	if headerHint >= ShardHeaderSize {
-		hint := headerHint
-		if hint > uint64(size) {
-			hint = uint64(size)
-		}
-		// Cap speculative prefetch to safe header+index+string-table ceiling.
-		const maxHint = uint64(ShardHeaderSize) + uint64(MaxIndexSize) + uint64(MaxStringTableSize)
-		if hint > maxHint {
-			hint = maxHint
-		}
-		hintInt, ok := uint64ToInt(hint)
+	if headerHint >= ShardHeaderSize && headerHint <= maxSpeculativeHeaderPrefetch {
+		hintInt, ok := uint64ToInt(headerHint)
 		if ok {
 			prefetched = make([]byte, hintInt)
 			if err := readFullAt(ra, prefetched, 0); err != nil {
@@ -1258,6 +1265,14 @@ func openShardFromRange(ra io.ReaderAt, size int64, headerHint uint64) (*ShardRe
 	if header.DataSectionOffset > header.TotalFileSize {
 		return nil, fmt.Errorf("%w: data section offset %d exceeds file size %d",
 			ErrIndexCorrupt, header.DataSectionOffset, header.TotalFileSize)
+	}
+	if header.DataSectionOffset > MaxDataSectionOffset {
+		return nil, fmt.Errorf("%w: data section offset %d exceeds limit %d",
+			ErrIndexCorrupt, header.DataSectionOffset, MaxDataSectionOffset)
+	}
+	if headerHint > 0 && header.DataSectionOffset != headerHint {
+		return nil, fmt.Errorf("%w: data section offset %d != expected header_bytes %d",
+			ErrIndexCorrupt, header.DataSectionOffset, headerHint)
 	}
 
 	stringTableSize := header.DataSectionOffset - header.StringTableOffset

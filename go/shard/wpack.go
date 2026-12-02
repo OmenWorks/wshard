@@ -10,6 +10,7 @@
 package shard
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"hash/crc32"
@@ -151,6 +152,12 @@ func PackWShards(outputPath string, inputPaths []string, opts PackOptions) error
 		if r.Header().Role != ShardRoleWShard {
 			_ = r.Close()
 			return fmt.Errorf("wpack: input %s has role %s (expected WShard)", inPath, r.Header().Role)
+		}
+		for i := 0; i < r.EntryCount(); i++ {
+			if info := r.GetEntryInfo(i); info != nil && info.ContentType() == ContentTypeVideo && info.IsCompressed() {
+				_ = r.Close()
+				return fmt.Errorf("wpack: input %s video block %s must be uncompressed", inPath, r.EntryName(i))
+			}
 		}
 
 		epRaw, err := r.ReadEntryByName("meta/episode")
@@ -502,6 +509,7 @@ type WPackReader struct {
 	rr           RangeReader
 	ownedFile    *os.File
 	header       *ShardHeader
+	rawPackIndex []byte
 	packIdentity string
 	entries      []PackEpisodeEntry
 	byID         map[string]int
@@ -693,7 +701,7 @@ func OpenWPackRange(rr RangeReader) (*WPackReader, error) {
 		if i > 0 && ep.Offset < prevEnd {
 			return nil, fmt.Errorf("wpack: episode %q offset %d overlaps previous episode end %d", ep.EpisodeID, ep.Offset, prevEnd)
 		}
-		if ep.HeaderBytes < ShardHeaderSize || ep.HeaderBytes > ep.Size {
+		if ep.HeaderBytes < ShardHeaderSize || ep.HeaderBytes > ep.Size || ep.HeaderBytes > MaxDataSectionOffset {
 			return nil, fmt.Errorf("wpack: episode %q header_bytes %d invalid for size %d", ep.EpisodeID, ep.HeaderBytes, ep.Size)
 		}
 		if ep.Identity != "" && !isLowerHex64(ep.Identity) {
@@ -706,6 +714,7 @@ func OpenWPackRange(rr RangeReader) (*WPackReader, error) {
 	return &WPackReader{
 		rr:           rr,
 		header:       hdr,
+		rawPackIndex: idxBytes,
 		packIdentity: leafHex(idxBytes),
 		entries:      doc.Episodes,
 		byID:         byID,
@@ -744,8 +753,25 @@ func (p *WPackReader) openEmbeddedShard(entry PackEpisodeEntry) (*ShardReader, e
 	if !ok {
 		return nil, fmt.Errorf("wpack: episode %q size exceeds int64", entry.EpisodeID)
 	}
+	if entry.HeaderBytes < ShardHeaderSize || entry.HeaderBytes > entry.Size || entry.HeaderBytes > MaxDataSectionOffset {
+		return nil, fmt.Errorf("%w: episode %q header_bytes %d invalid for size %d",
+			ErrIndexCorrupt, entry.EpisodeID, entry.HeaderBytes, entry.Size)
+	}
 	sr := io.NewSectionReader(p.rr, off, sz)
-	return openShardFromRange(sr, sz, entry.HeaderBytes)
+	inner, err := openShardFromRange(sr, sz, entry.HeaderBytes)
+	if err != nil {
+		return nil, err
+	}
+	if inner.Header().Role != ShardRoleWShard {
+		_ = inner.Close()
+		return nil, fmt.Errorf("wpack: episode %q inner role %s != WShard", entry.EpisodeID, inner.Header().Role)
+	}
+	if inner.Header().DataSectionOffset != entry.HeaderBytes {
+		_ = inner.Close()
+		return nil, fmt.Errorf("%w: episode %q inner DataSectionOffset %d != header_bytes %d",
+			ErrIndexCorrupt, entry.EpisodeID, inner.Header().DataSectionOffset, entry.HeaderBytes)
+	}
+	return inner, nil
 }
 
 // OpenEpisode loads episodeID from the bundle using minimal ReadAt sub-range reads:
@@ -833,7 +859,7 @@ func (p *WPackReader) ReadRawWShard(episodeID string) ([]byte, error) {
 }
 
 func safeUnpackFilename(outputDir, episodeID string) (string, error) {
-	if episodeID == "" || episodeID == "." || episodeID == ".." {
+	if episodeID == "" || strings.TrimSpace(episodeID) == "" || strings.HasPrefix(episodeID, ".") {
 		return "", fmt.Errorf("wpack: unsafe episode_id %q for unpack filename", episodeID)
 	}
 	if !utf8.ValidString(episodeID) ||
@@ -842,7 +868,7 @@ func safeUnpackFilename(outputDir, episodeID string) (string, error) {
 		return "", fmt.Errorf("wpack: unsafe episode_id %q contains path traversal or forbidden character", episodeID)
 	}
 	fileName := episodeID + ".wshard"
-	if filepath.Base(fileName) != fileName {
+	if filepath.Base(fileName) != fileName || strings.HasPrefix(fileName, ".") {
 		return "", fmt.Errorf("wpack: unsafe episode_id %q", episodeID)
 	}
 	absDir, err := filepath.Abs(outputDir)
@@ -855,6 +881,27 @@ func safeUnpackFilename(outputDir, episodeID string) (string, error) {
 		return "", fmt.Errorf("wpack: unpack destination for %q escapes outputDir", episodeID)
 	}
 	return dest, nil
+}
+
+func ensureSafeUnpackDest(realOutDir, dest string) error {
+	if fi, err := os.Lstat(dest); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("wpack: refusing to overwrite symlink during unpack: %s", dest)
+		}
+		if fi.IsDir() {
+			return fmt.Errorf("wpack: unpack destination is a directory: %s", dest)
+		}
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("wpack: lstat unpack destination %s: %w", dest, err)
+	}
+	realParent, err := filepath.EvalSymlinks(filepath.Dir(dest))
+	if err != nil {
+		return fmt.Errorf("wpack: resolve unpack parent dir: %w", err)
+	}
+	if realParent != realOutDir {
+		return fmt.Errorf("wpack: unpack destination %q escapes outputDir", dest)
+	}
+	return nil
 }
 
 // Unpack extracts selected episodes (or all episodes if episodeIDs is empty)
@@ -900,6 +947,19 @@ func (p *WPackReader) Unpack(outputDir string, episodeIDs []string, verify bool)
 	if err := os.MkdirAll(outputDir, 0o755); err != nil {
 		return fmt.Errorf("wpack: create outputDir %s: %w", outputDir, err)
 	}
+	absOutDir, err := filepath.Abs(outputDir)
+	if err != nil {
+		return err
+	}
+	realOutDir, err := filepath.EvalSymlinks(absOutDir)
+	if err != nil {
+		return fmt.Errorf("wpack: resolve outputDir %s: %w", outputDir, err)
+	}
+	for _, plan := range plans {
+		if err := ensureSafeUnpackDest(realOutDir, plan.dest); err != nil {
+			return err
+		}
+	}
 
 	copyBuf := make([]byte, wpackCopyBufSize)
 	for _, plan := range plans {
@@ -943,6 +1003,10 @@ func (p *WPackReader) Unpack(outputDir string, episodeIDs []string, verify bool)
 			_ = os.Remove(tmpPath)
 			return fmt.Errorf("wpack: close %s: %w", plan.entry.EpisodeID, err)
 		}
+		if err := ensureSafeUnpackDest(realOutDir, plan.dest); err != nil {
+			_ = os.Remove(tmpPath)
+			return err
+		}
 		if err := os.Rename(tmpPath, plan.dest); err != nil {
 			_ = os.Remove(tmpPath)
 			return fmt.Errorf("wpack: rename %s: %w", plan.entry.EpisodeID, err)
@@ -951,47 +1015,175 @@ func (p *WPackReader) Unpack(outputDir string, episodeIDs []string, verify bool)
 	return nil
 }
 
+func streamRangeCRC32C(rr RangeReader, offset, size uint64, copyBuf []byte) (uint32, error) {
+	off, ok := uint64ToInt64(offset)
+	if !ok {
+		return 0, fmt.Errorf("wpack: offset %d exceeds int64 range", offset)
+	}
+	sz, ok := uint64ToInt64(size)
+	if !ok {
+		return 0, fmt.Errorf("wpack: size %d exceeds int64 range", size)
+	}
+	sr := io.NewSectionReader(rr, off, sz)
+	h := crc32.New(crc32cTable)
+	n, err := io.CopyBuffer(h, sr, copyBuf)
+	if err != nil {
+		return 0, err
+	}
+	if n != sz {
+		return 0, fmt.Errorf("wpack: short read computing outer CRC32C (%d != %d)", n, sz)
+	}
+	return h.Sum32(), nil
+}
+
 func (p *WPackReader) verifyEpisodeEntry(entry PackEpisodeEntry) error {
+	if entry.Identity == "" || !isLowerHex64(entry.Identity) {
+		return fmt.Errorf("wpack: episode %q missing or invalid cryptographic identity in %s",
+			entry.EpisodeID, PackIndexBlock)
+	}
+
 	inner, err := p.openEmbeddedShard(entry)
 	if err != nil {
 		return fmt.Errorf("wpack: episode %q: %w", entry.EpisodeID, err)
 	}
 	defer inner.Close()
 
-	if entry.Identity != "" {
-		gotID, err := verifyIdentityReader(inner)
-		if err != nil {
-			return fmt.Errorf("wpack: episode %q identity verification failed: %w", entry.EpisodeID, err)
+	for i := 0; i < inner.EntryCount(); i++ {
+		if info := inner.GetEntryInfo(i); info != nil && info.ContentType() == ContentTypeVideo && info.IsCompressed() {
+			return fmt.Errorf("wpack: episode %q video block %s must be uncompressed", entry.EpisodeID, inner.EntryName(i))
 		}
-		if gotID != entry.Identity {
-			return fmt.Errorf("wpack: episode %q identity mismatch: got %s, pack_index recorded %s",
-				entry.EpisodeID, gotID, entry.Identity)
-		}
-		return nil
 	}
 
-	// Unsealed entry: if meta/identity exists, verify it; otherwise verify CRC32C of all inner blocks.
-	if inner.Lookup(IdentityBlock) >= 0 {
-		if _, err := verifyIdentityReader(inner); err != nil {
-			return fmt.Errorf("wpack: episode %q identity verification failed: %w", entry.EpisodeID, err)
-		}
-		return nil
+	epRaw, err := inner.ReadEntryByName("meta/episode")
+	if err != nil {
+		return fmt.Errorf("wpack: episode %q missing meta/episode: %w", entry.EpisodeID, err)
 	}
-	for i := 0; i < inner.EntryCount(); i++ {
-		if _, err := inner.ReadEntry(i); err != nil {
-			return fmt.Errorf("wpack: episode %q entry %d checksum failed: %w", entry.EpisodeID, i, err)
-		}
+	var epMeta wshardEpisodeMeta
+	if err := json.Unmarshal(epRaw, &epMeta); err != nil {
+		return fmt.Errorf("wpack: episode %q parse meta/episode: %w", entry.EpisodeID, err)
+	}
+	if gotEpID := epMeta.resolvedID(); gotEpID != entry.EpisodeID {
+		return fmt.Errorf("wpack: episode %q embedded meta/episode episode_id %q != pack_index episode_id %q",
+			entry.EpisodeID, gotEpID, entry.EpisodeID)
+	}
+
+	gotID, err := verifyIdentityReader(inner)
+	if err != nil {
+		return fmt.Errorf("wpack: episode %q identity verification failed: %w", entry.EpisodeID, err)
+	}
+	if gotID != entry.Identity {
+		return fmt.Errorf("wpack: episode %q identity mismatch: got %s, pack_index recorded %s",
+			entry.EpisodeID, gotID, entry.Identity)
 	}
 	return nil
 }
 
-// Verify checks every embedded episode in the bundle against its inner CRC32C
-// checksums, canonical meta/identity, and recorded pack_index identity.
+// Verify checks the outer .wpack Shard v2 container (Entry 0 + Entries 1..N
+// names, xxHash64, uncompressed flags, offsets/sizes, and outer CRC32C),
+// canonical meta/pack_index JSON + UTF-8 sort order, and every embedded
+// episode's inner header_bytes, meta/episode ID, CRC32C checksums, and
+// non-empty cryptographic meta/identity against pack_index.
 func (p *WPackReader) Verify() []error {
 	if p.closed {
 		return []error{ErrShardClosed}
 	}
 	var errs []error
+
+	canonIdx, err := MarshalCanonJSON(wpackIndexDoc{
+		Schema:       PackSchemaV1,
+		Alignment:    int(Align64),
+		EpisodeCount: len(p.entries),
+		Episodes:     p.entries,
+	})
+	if err != nil {
+		errs = append(errs, fmt.Errorf("wpack: %s canonical encode failed: %w", PackIndexBlock, err))
+	} else if !bytes.Equal(canonIdx, p.rawPackIndex) {
+		errs = append(errs, fmt.Errorf("wpack: %s payload is not canonical JSON", PackIndexBlock))
+	}
+
+	for i := 1; i < len(p.entries); i++ {
+		if p.entries[i-1].EpisodeID >= p.entries[i].EpisodeID {
+			errs = append(errs, fmt.Errorf("wpack: %s episode_ids not sorted by UTF-8 bytes at %q >= %q",
+				PackIndexBlock, p.entries[i-1].EpisodeID, p.entries[i].EpisodeID))
+		}
+	}
+
+	outer, err := OpenShardRange(p.rr, p.rr.Size())
+	if err != nil {
+		errs = append(errs, fmt.Errorf("wpack: outer shard validation failed: %w", err))
+	} else {
+		defer outer.Close()
+		hdr := outer.Header()
+		if hdr.Role != ShardRoleWPack {
+			errs = append(errs, fmt.Errorf("wpack: outer role %s != WPack", hdr.Role))
+		}
+		if hdr.Alignment != Align64 {
+			errs = append(errs, fmt.Errorf("wpack: outer alignment %d != 64", hdr.Alignment))
+		}
+		if hdr.Flags&ShardFlagHasChecksums == 0 {
+			errs = append(errs, fmt.Errorf("wpack: outer header missing ShardFlagHasChecksums"))
+		}
+		wantEntryCount := 1 + len(p.entries)
+		if outer.EntryCount() != wantEntryCount {
+			errs = append(errs, fmt.Errorf("wpack: outer entry_count %d != expected %d", outer.EntryCount(), wantEntryCount))
+		}
+		if outer.EntryCount() >= 1 {
+			if got0 := outer.EntryName(0); got0 != PackIndexBlock {
+				errs = append(errs, fmt.Errorf("wpack: outer Entry[0] name %q != %q", got0, PackIndexBlock))
+			}
+			if e0 := outer.GetEntryInfo(0); e0 != nil {
+				if e0.NameHash != xxHash64String(PackIndexBlock) {
+					errs = append(errs, fmt.Errorf("wpack: outer Entry[0] name_hash mismatch"))
+				}
+			}
+			if raw0, err := outer.ReadEntry(0); err != nil {
+				errs = append(errs, fmt.Errorf("wpack: outer Entry[0] read/checksum failed: %w", err))
+			} else if leafHex(raw0) != p.packIdentity {
+				errs = append(errs, fmt.Errorf("wpack: outer Entry[0] pack_identity mismatch"))
+			}
+		}
+
+		copyBuf := make([]byte, wpackCopyBufSize)
+		for i, entry := range p.entries {
+			oi := 1 + i
+			wantName := "ep/" + entry.EpisodeID
+			if oi >= outer.EntryCount() {
+				errs = append(errs, fmt.Errorf("wpack: episode %q missing outer index entry %q at slot %d",
+					entry.EpisodeID, wantName, oi))
+				continue
+			}
+			if gotName := outer.EntryName(oi); gotName != wantName {
+				errs = append(errs, fmt.Errorf("wpack: episode %q outer Entry[%d] name %q != %q",
+					entry.EpisodeID, oi, gotName, wantName))
+			}
+			oe := outer.GetEntryInfo(oi)
+			if oe == nil {
+				errs = append(errs, fmt.Errorf("wpack: episode %q missing outer Entry[%d] info", entry.EpisodeID, oi))
+				continue
+			}
+			if oe.NameHash != xxHash64String(wantName) {
+				errs = append(errs, fmt.Errorf("wpack: episode %q outer Entry[%d] name_hash 0x%016x != xxHash64(%q)",
+					entry.EpisodeID, oi, oe.NameHash, wantName))
+			}
+			if oe.IsCompressed() || oe.Flags != 0 {
+				errs = append(errs, fmt.Errorf("wpack: episode %q outer Entry[%d] (%s) must be uncompressed (flags=0x%04x)",
+					entry.EpisodeID, oi, wantName, oe.Flags))
+			}
+			if oe.DataOffset != entry.Offset || oe.DiskSize != entry.Size || oe.OrigSize != entry.Size {
+				errs = append(errs, fmt.Errorf("wpack: episode %q outer Entry[%d] span (offset=%d, disk=%d, orig=%d) != pack_index (offset=%d, size=%d)",
+					entry.EpisodeID, oi, oe.DataOffset, oe.DiskSize, oe.OrigSize, entry.Offset, entry.Size))
+			} else {
+				gotCRC, crcErr := streamRangeCRC32C(p.rr, entry.Offset, entry.Size, copyBuf)
+				if crcErr != nil {
+					errs = append(errs, fmt.Errorf("wpack: episode %q outer CRC32C read failed: %w", entry.EpisodeID, crcErr))
+				} else if gotCRC != oe.Checksum {
+					errs = append(errs, fmt.Errorf("wpack: episode %q outer CRC32C mismatch: expected 0x%08x, got 0x%08x",
+						entry.EpisodeID, oe.Checksum, gotCRC))
+				}
+			}
+		}
+	}
+
 	for _, entry := range p.entries {
 		if err := p.verifyEpisodeEntry(entry); err != nil {
 			errs = append(errs, err)

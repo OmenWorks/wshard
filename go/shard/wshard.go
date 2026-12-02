@@ -724,7 +724,7 @@ func prepareChannelWrite(id, signalBlock string, ch *WShardChannel, ep *WShardEp
 			return nil, fmt.Errorf("wshard: video channel %q length %d != VideoIndex frame count %d", signalBlock, ch.Length, frameCount)
 		}
 		if ch.TimestampsNS == nil {
-			if ep.Overlay == nil && frameCount != ep.LengthT {
+			if (ep.Overlay == nil || ep.LengthT > 0) && frameCount != ep.LengthT {
 				return nil, fmt.Errorf("wshard: uniform video channel %q length %d != episode length_T %d", signalBlock, frameCount, ep.LengthT)
 			}
 		} else {
@@ -795,15 +795,36 @@ func prepareChannelWrite(id, signalBlock string, ch *WShardChannel, ep *WShardEp
 			lengthVal := chLen
 			lengthPtr = &lengthVal
 		} else {
-			if ch.Length > 0 && ep.Overlay == nil && ch.Length != ep.LengthT {
-				return nil, fmt.Errorf("wshard: uniform channel %q length %d != episode length_T %d (set TimestampsNS for multi-rate)",
-					signalBlock, ch.Length, ep.LengthT)
-			}
-			if ep.Overlay == nil && ep.LengthT > 0 && ch.Modality != string(ModalityLanguage) && elemBytes > 0 && frameElems > 0 && len(ch.Data) > 0 {
-				wantBytes := ep.LengthT * frameElems * elemBytes
-				if len(ch.Data) != wantBytes {
-					return nil, fmt.Errorf("wshard: uniform channel %q data len %d != expected %d for length_T %d (set TimestampsNS for multi-rate)",
-						signalBlock, len(ch.Data), wantBytes, ep.LengthT)
+			if ep.Overlay != nil && ep.LengthT == 0 {
+				chLen := ch.Length
+				if ch.Modality != string(ModalityLanguage) && elemBytes > 0 && frameElems > 0 {
+					stepBytes := frameElems * elemBytes
+					if len(ch.Data)%stepBytes != 0 {
+						return nil, fmt.Errorf("wshard: uniform overlay channel %q data len %d not a multiple of step bytes %d",
+							signalBlock, len(ch.Data), stepBytes)
+					}
+					inferred := len(ch.Data) / stepBytes
+					if ch.Length > 0 && ch.Length != inferred {
+						return nil, fmt.Errorf("wshard: uniform overlay channel %q length %d != inferred data length %d",
+							signalBlock, ch.Length, inferred)
+					}
+					chLen = inferred
+				}
+				if chLen != ep.LengthT {
+					lengthVal := chLen
+					lengthPtr = &lengthVal
+				}
+			} else {
+				if ch.Length > 0 && ch.Length != ep.LengthT {
+					return nil, fmt.Errorf("wshard: uniform channel %q length %d != episode length_T %d (set TimestampsNS for multi-rate)",
+						signalBlock, ch.Length, ep.LengthT)
+				}
+				if ep.LengthT > 0 && ch.Modality != string(ModalityLanguage) && elemBytes > 0 && frameElems > 0 && len(ch.Data) > 0 {
+					wantBytes := ep.LengthT * frameElems * elemBytes
+					if len(ch.Data) != wantBytes {
+						return nil, fmt.Errorf("wshard: uniform channel %q data len %d != expected %d for length_T %d (set TimestampsNS for multi-rate)",
+							signalBlock, len(ch.Data), wantBytes, ep.LengthT)
+					}
 				}
 			}
 		}
@@ -1548,6 +1569,12 @@ func openWShardFromReader(r *ShardReader, laneSet, chanSet map[string]bool) (*WS
 		return nil, fmt.Errorf("wshard: expected role WShard (0x%02x), got %s (0x%02x)",
 			uint8(ShardRoleWShard), r.Header().Role, uint8(r.Header().Role))
 	}
+	// Enforce ROBOTICS_V02_SPEC.md §1.1 across all index entries (even under selective lane/channel filters).
+	for i := 0; i < r.EntryCount(); i++ {
+		if info := r.GetEntryInfo(i); info != nil && info.ContentType() == ContentTypeVideo && info.IsCompressed() {
+			return nil, fmt.Errorf("wshard: video block %s must be uncompressed", r.EntryName(i))
+		}
+	}
 
 	metaRaw, err := r.ReadEntryByName("meta/wshard")
 	if err != nil {
@@ -2169,7 +2196,7 @@ func readWShardChannel(
 		return fmt.Errorf("wshard: read %s: %w", fullName, ErrEntryNotFound)
 	}
 	entryInfo := r.GetEntryInfo(entryIdx)
-	isVideo := def.Video != nil || def.IndexBlock != "" || (entryInfo != nil && entryInfo.ContentType() == ContentTypeVideo)
+	isVideo := def.Video != nil || def.IndexBlock != "" || strings.HasPrefix(def.ContentType, "video/") || (entryInfo != nil && entryInfo.ContentType() == ContentTypeVideo)
 	if isVideo && entryInfo != nil && entryInfo.IsCompressed() {
 		return fmt.Errorf("wshard: video block %s must be uncompressed", fullName)
 	}
