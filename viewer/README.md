@@ -1,42 +1,26 @@
-# WShard Viewer
+# W-SHARD Robotics v0.2 Episode Inspector (`viewer/`)
 
-A lightweight browser-based structural viewer for `.wshard` episode files. Drop a file in to see its episode metadata and a full block inventory — no server required.
+Client-side browser episode inspector for **W-SHARD v0.1 & Robotics v0.2** `.wshard` files and derived overlay shards, powered directly by hardened `@wshard/core`.
 
-## How to build
+## Features
+
+- **Hardened `@wshard/core` Parser & Decompression**: Opens uncompressed, LZ4-compressed, and Zstandard-compressed (`@bokuweb/zstd-wasm`) metadata and tensor blocks with full Shard v2 bounds & CRC32C checks (including all LeRobot/PushT zstd episodes).
+- **Live Cryptographic Seal Verification**: Runs `verifyIdentity()` in the browser to validate every block's SHA-256 leaf digest and canonical `meta/identity` JSON (`VERIFIED` 64-hex vs `TAMPERED` vs `UNSEALED`), plus `meta/provenance` and `meta/overlay` parent-link inspection.
+- **Synchronized Camera & GOP Video Inspector**:
+  - Raw RGB (`u8[T,H,W,3]`) and Depth (`f32[T,H,W]`) tensor frames.
+  - Robotics v0.2 `ContentTypeVideo` (`0x0008`) + `WVID` v1 keyframe index: MJPEG via `ImageBitmap`, H.264/AV1 via WebCodecs `VideoDecoder` feeding minimal enclosing GOP slices (`getVideoGopPackets`), and a `WVID` GOP/packet HUD fallback when WebCodecs is unavailable.
+- **Synchronized Multi-Channel Plots & Event Swimlanes**:
+  - Canvas 2D curves synced with the timeline scrubber across uniform (`time/ticks`) and multi-rate asynchronous (`time/<lane>/<ch>`) channels.
+  - Continuous `signal/*`, `action/*`, `reward`, `done`/`truncation` markers, `omen/*` predictions overlaid on ground truth, `uncert/*` shaded confidence bands (`±std`), `residual/*/sign2nddiff` curvature ticks, and color-coded `event/*` (`wshard.event.v1`) subtask spans.
+
+## Build & Test
 
 ```bash
 cd viewer
 npm install
+npm run typecheck
 npm run build
+npm test
 ```
 
-This emits `dist/viewer.js` (single bundled ES module, ~30 KB).
-
-## How to run
-
-```bash
-npm run serve
-# then open http://localhost:5173
-```
-
-Or with Python:
-
-```bash
-python -m http.server 5173
-```
-
-## What you see
-
-- **Episode metadata**: `episode_id`, `env_id`, `length_T`, `action_space`, file size, block count, compression.
-- **Block inventory**: every block in the file with its namespace prefix, dtype and shape (from `meta/channels`), on-disk size, original size, and whether it is compressed. Click any column header to sort.
-
-## Deploying
-
-The viewer is 100% client-side. Copy `index.html` and `dist/viewer.js` to any static host (GitHub Pages, Netlify, Cloudflare Pages, a plain nginx `root`). No build-time configuration needed.
-
-## Limits
-
-- Maximum file size is limited by browser memory; recommend < 500 MB in practice.
-- Tensor data is never decoded — this is intentional. Only structural metadata is read.
-- zstd-compressed metadata blocks are not supported (rare in practice; metadata blocks are almost never compressed).
-- LZ4-compressed metadata blocks are supported.
+`npm run build` bundles `dist/viewer.js` (`--platform=browser --target=es2020`, zero Node builtins) alongside `dist/zstd.wasm` for static hosting (`npm run serve` → `http://localhost:5173`).

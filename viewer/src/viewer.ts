@@ -1,211 +1,1480 @@
 /**
- * WShard Viewer — minimal structural browser parser.
+ * W-SHARD Robotics v0.2 Synchronized Browser Episode Inspector UI.
  *
- * Does NOT use @wshard/core (Node-only fs dependency).
- * Implements just enough of the Shard v2 binary format to display
- * episode metadata and a block inventory without decoding tensor data.
- *
- * Format reference: docs/DEEP_DIVE.md · js/src/types.ts
+ * Uses `@wshard/core` via `./inspector.ts` for hardened Shard v2 parsing,
+ * Zstd WASM & LZ4 decompression, SHA-256 `verifyIdentity()` validation,
+ * WVID GOP-indexed video seeking, WebCodecs/MJPEG/RGB frame rendering,
+ * multi-rate Canvas 2D telemetry plots (signal, action, reward/done/truncation,
+ * omen + uncert confidence bands + sign2nddiff residual ticks), and event/* spans.
  */
 
-// ── Constants ────────────────────────────────────────────────────────────────
-const MAGIC = [0x53, 0x48, 0x52, 0x44]; // "SHRD"
-const HDR   = 64;  // header size
-const ESIZ  = 48;  // index entry size
-const COMP  = 0x0001; // BLOCK_FLAG_COMPRESSED
+import {
+  inspectEpisodeBuffer,
+  extractCameraRgbaFrame,
+  inspectVideoFrameGop,
+  getSnapshotAtStep,
+  sortBlockInventory,
+  resolveCausalSample,
+  formatBytes,
+  formatDurationNs,
+  CONTENT_TYPE_VIDEO,
+  type InspectedEpisode,
+  type InspectedPlotTrack,
+  type InspectedVideoFrameGop,
+  type BlockSortKey,
+  type StepChannelReadout,
+} from './inspector.js';
 
-// ── Binary parser ────────────────────────────────────────────────────────────
-interface Entry { name:string; flags:number; dataOffset:bigint; diskSize:bigint; origSize:bigint; compressed:boolean }
-interface Header { entryCount:number; strOff:number; datOff:number; comprDefault:number }
-interface EpMeta { episode_id?:string; env_id?:string; length_T?:number; action_space?:string }
-interface Chan   { id:string; dtype:string; shape:number[] }
+// ── Minimal WebCodecs Structural Interfaces (browser runtime feature-detected) ──
 
-function parseHeader(v: DataView): Header {
-  for (let i = 0; i < 4; i++)
-    if (v.getUint8(i) !== MAGIC[i]) throw new Error('Invalid magic — not a .wshard file');
-  if (v.getUint8(4) !== 0x02) throw new Error(`Unsupported Shard version 0x${v.getUint8(4).toString(16)}`);
-  if (v.getUint8(5) !== 0x05) throw new Error(`Not a W-SHARD file: role=0x${v.getUint8(5).toString(16)}`);
-  return {
-    entryCount:   v.getUint32(12, true),
-    strOff:       Number(v.getBigUint64(16, true)),
-    datOff:       Number(v.getBigUint64(24, true)),
-    comprDefault: v.getUint8(9),
+interface BrowserVideoFrame {
+  readonly codedWidth: number;
+  readonly codedHeight: number;
+  readonly timestamp: number;
+  close(): void;
+}
+
+interface BrowserVideoDecoderConfig {
+  codec: string;
+  codedWidth?: number;
+  codedHeight?: number;
+  description?: BufferSource;
+}
+
+interface BrowserVideoDecoderStatic {
+  new (init: {
+    output: (frame: BrowserVideoFrame) => void;
+    error: (err: Error) => void;
+  }): {
+    configure(config: BrowserVideoDecoderConfig): void;
+    decode(chunk: unknown): void;
+    flush(): Promise<void>;
+    close(): void;
+    readonly state: string;
   };
+  isConfigSupported(
+    config: BrowserVideoDecoderConfig
+  ): Promise<{ supported?: boolean }>;
 }
 
-function parseEntries(v: DataView, h: Header, ab: ArrayBuffer): Entry[] {
-  const dec = new TextDecoder();
-  const str = new Uint8Array(ab, h.strOff, h.datOff - h.strOff);
-  return Array.from({ length: h.entryCount }, (_, i) => {
-    const b = HDR + i * ESIZ;
-    const nOff = v.getUint32(b + 8, true), nLen = v.getUint16(b + 12, true);
-    const flags = v.getUint16(b + 14, true);
-    return {
-      name:       dec.decode(str.subarray(nOff, nOff + nLen)),
-      flags,
-      dataOffset: v.getBigUint64(b + 16, true),
-      diskSize:   v.getBigUint64(b + 24, true),
-      origSize:   v.getBigUint64(b + 32, true),
-      compressed: (flags & COMP) !== 0,
-    };
-  });
+interface BrowserEncodedVideoChunkStatic {
+  new (init: {
+    type: 'key' | 'delta';
+    timestamp: number;
+    data: BufferSource;
+  }): unknown;
 }
 
-function lz4Decompress(src: Uint8Array, dstSize: number): Uint8Array {
-  const dst = new Uint8Array(dstSize);
-  let sp = 0, dp = 0;
-  while (sp < src.length) {
-    const tok = src[sp++];
-    let lit = tok >> 4, ml = tok & 0xf;
-    if (lit === 15) { let s: number; do { s = src[sp++]; lit += s; } while (s === 255); }
-    dst.set(src.subarray(sp, sp + lit), dp); sp += lit; dp += lit;
-    if (sp >= src.length) break;
-    const off = src[sp] | (src[sp + 1] << 8); sp += 2;
-    if (!off) throw new Error('LZ4: zero offset');
-    let mlen = ml + 4;
-    if (ml === 15) { let s: number; do { s = src[sp++]; mlen += s; } while (s === 255); }
-    const ms = dp - off;
-    for (let k = 0; k < mlen; k++) dst[dp++] = dst[ms + k];
+// ── Color Palettes ───────────────────────────────────────────────────────────
+
+const SERIES_COLORS = [
+  '#2563eb', // blue
+  '#059669', // emerald
+  '#d97706', // amber
+  '#7c3aed', // violet
+  '#db2777', // pink
+  '#0891b2', // cyan
+];
+
+const EVENT_PALETTE: Array<{ bg: string; fg: string }> = [
+  { bg: '#dbeafe', fg: '#1e3a8a' },
+  { bg: '#dcfce7', fg: '#14532d' },
+  { bg: '#fef3c7', fg: '#78350f' },
+  { bg: '#fae8ff', fg: '#701a75' },
+  { bg: '#e0e7ff', fg: '#312e81' },
+  { bg: '#ffedd5', fg: '#7c2d12' },
+];
+
+function hashLabelColor(label: string): { bg: string; fg: string } {
+  let h = 0;
+  for (let i = 0; i < label.length; i++) {
+    h = (h * 31 + label.charCodeAt(i)) >>> 0;
   }
-  return dst.subarray(0, dp);
+  return EVENT_PALETTE[h % EVENT_PALETTE.length];
 }
 
-function readJson(ab: ArrayBuffer, e: Entry, comprDefault: number): unknown {
-  let bytes = new Uint8Array(ab, Number(e.dataOffset), Number(e.diskSize));
-  if (e.compressed && e.diskSize !== e.origSize) {
-    const isLz4 = (e.flags & 0x0004) !== 0 || comprDefault === 0x02;
-    if (!isLz4) throw new Error(`Block "${e.name}" is zstd-compressed (metadata blocks rarely are — unusual file).`);
-    bytes = lz4Decompress(bytes, Number(e.origSize));
+function esc(s: unknown): string {
+  return String(s ?? '—')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function fmtNum(v: number): string {
+  if (!Number.isFinite(v)) return String(v);
+  const abs = Math.abs(v);
+  if (abs === 0) return '0.000';
+  if (abs >= 1000 || abs < 0.001) return v.toExponential(2);
+  return v.toFixed(3);
+}
+
+// ── Viewer State ─────────────────────────────────────────────────────────────
+
+let currentEp: InspectedEpisode | null = null;
+let currentStep = 0;
+let selectedCameraId = '';
+let blockSortKey: BlockSortKey = 'index';
+let blockSortAsc = true;
+
+// Per-plot dimension filter: -1 means "All (up to first 4 dims)", >= 0 means single dim
+const plotDimSelection = new Map<string, number>();
+
+// Playback state
+let isPlaying = false;
+let rafId: number | null = null;
+let lastFrameWallMs = 0;
+let accumNs = 0;
+
+// Async camera render token to discard stale out-of-order decodes while scrubbing
+let cameraRenderToken = 0;
+
+// Cached plot DOM elements for O(1) playhead redraws
+interface PlotDomEntry {
+  track: InspectedPlotTrack;
+  canvas: HTMLCanvasElement;
+  readoutEl: HTMLElement;
+}
+let plotDomEntries: PlotDomEntry[] = [];
+let eventPlayheadEls: HTMLElement[] = [];
+let eventSpanDomEntries: Array<{
+  trackName: string;
+  spanIndex: number;
+  startNs: number;
+  endNs: number;
+  isPoint: boolean;
+  el: HTMLElement;
+}> = [];
+
+function el<T extends HTMLElement = HTMLElement>(id: string): T {
+  return document.getElementById(id) as T;
+}
+
+// ── Cryptographic & Metadata Panel ───────────────────────────────────────────
+
+function renderMetadataPanel(ep: InspectedEpisode): void {
+  const { summary } = ep;
+  const idInfo = summary.identity;
+
+  const bannerClass =
+    idInfo.status === 'VERIFIED'
+      ? 'verified'
+      : idInfo.status === 'TAMPERED'
+        ? 'tampered'
+        : 'unsealed';
+
+  const statusBadgeText =
+    idInfo.status === 'VERIFIED'
+      ? `✓ IDENTITY VERIFIED (SHA-256 · ${idInfo.leafCount} leaves)`
+      : idInfo.status === 'TAMPERED'
+        ? '✕ IDENTITY TAMPERED / CHECKSUM MISMATCH'
+        : '○ UNSEALED EPISODE (no meta/identity)';
+
+  const hashLine =
+    idInfo.status === 'VERIFIED' && idInfo.hex
+      ? idInfo.hex
+      : idInfo.status === 'TAMPERED'
+        ? `${idInfo.error ?? 'Verification error'}${idInfo.claimedHex ? ` (claimed: ${idInfo.claimedHex})` : ''}`
+        : idInfo.detail;
+
+  const tb = summary.timebase;
+  const hzStr =
+    tb.tickHz !== null
+      ? `${tb.tickHz} Hz`
+      : tb.effectiveHz !== null
+        ? `~${tb.effectiveHz} Hz`
+        : '—';
+  const dtStr = tb.dtNs !== null ? `${tb.dtNs.toLocaleString()} ns` : '—';
+
+  let overlayHtml = '';
+  if (summary.overlay) {
+    const ov = summary.overlay;
+    overlayHtml = `
+      <div class="meta-box">
+        <h3>Derived Overlay Link (meta/overlay)</h3>
+        <table class="kv-table"><tbody>
+          <tr><th>schema</th><td class="mono">${esc(ov.schema)}</td></tr>
+          <tr><th>overlay_kind</th><td><span class="badge badge-omen">${esc(ov.overlay_kind)}</span></td></tr>
+          <tr><th>parent_episode_id</th><td class="mono">${esc(ov.parent_episode_id)}</td></tr>
+          <tr><th>parent_identity</th><td class="mono" style="font-size:11px">${esc(ov.parent_identity)}</td></tr>
+          <tr><th>allow_override</th><td class="mono">${ov.allow_override ? 'true' : 'false'}</td></tr>
+        </tbody></table>
+      </div>`;
   }
-  return JSON.parse(new TextDecoder().decode(bytes));
+
+  let provenanceHtml = '';
+  if (summary.provenance) {
+    const pr = summary.provenance;
+    const srcPairs = Object.entries(pr.source ?? {})
+      .map(([k, v]) => `<span class="badge">${esc(k)}=${esc(v)}</span>`)
+      .join(' ');
+    provenanceHtml = `
+      <div class="meta-box">
+        <h3>Run Provenance (meta/provenance)</h3>
+        <table class="kv-table"><tbody>
+          <tr><th>run_id</th><td class="mono">${esc(pr.run_id || '—')}</td></tr>
+          <tr><th>epoch / seq</th><td class="mono">epoch ${pr.epoch} · seq ${pr.first_seq}..${pr.last_seq}</td></tr>
+          ${pr.prev_identity ? `<tr><th>prev_identity</th><td class="mono" style="font-size:11px">${esc(pr.prev_identity)}</td></tr>` : ''}
+          ${srcPairs ? `<tr><th>source</th><td style="display:flex;gap:4px;flex-wrap:wrap">${srcPairs}</td></tr>` : ''}
+        </tbody></table>
+      </div>`;
+  }
+
+  const section = el('meta-section');
+  section.innerHTML = `
+    <div class="card-header">
+      <h2>Cryptographic Seal &amp; Episode Metadata</h2>
+      <span class="badge">W-SHARD v${esc(summary.wshardVersion)}</span>
+    </div>
+    <div class="identity-banner ${bannerClass}">
+      <div class="identity-status-title">${esc(statusBadgeText)}</div>
+      <div class="identity-hash">${esc(hashLine)}</div>
+    </div>
+    <div class="meta-grid">
+      <div class="meta-box">
+        <h3>Episode &amp; Timebase</h3>
+        <table class="kv-table"><tbody>
+          <tr><th>episode_id</th><td class="mono">${esc(summary.episodeId)}</td></tr>
+          <tr><th>env_id</th><td class="mono">${esc(summary.envId || '—')}</td></tr>
+          <tr><th>version</th><td class="mono">${esc(summary.wshardVersion)} (${esc(summary.endianness)}-endian, edges=${esc(summary.residualEdges)})</td></tr>
+          <tr><th>length_T</th><td class="mono">${summary.lengthT} timesteps (${formatDurationNs(ep.timeline.durationNs)})</td></tr>
+          <tr><th>timebase</th><td class="mono">${esc(tb.type)} · ${esc(hzStr)} · dt=${esc(dtStr)}${ep.timeline.isMultiRate ? ' · <span class="badge badge-vid">multi-rate</span>' : ''}</td></tr>
+          ${tb.epochNsStr ? `<tr><th>epoch_ns_str</th><td class="mono">${esc(tb.epochNsStr)}</td></tr>` : ''}
+          ${summary.actionSpace ? `<tr><th>action_space</th><td class="mono">${esc(summary.actionSpace)}</td></tr>` : ''}
+        </tbody></table>
+      </div>
+      <div class="meta-box">
+        <h3>Shard v2 Container</h3>
+        <table class="kv-table"><tbody>
+          <tr><th>file size</th><td class="mono">${formatBytes(summary.fileSize)} (${summary.fileSize.toLocaleString()} B)</td></tr>
+          <tr><th>blocks</th><td class="mono">${summary.totalBlocks} total (${summary.compressedBlocks} compressed)</td></tr>
+          <tr><th>payload ratio</th><td class="mono">${formatBytes(summary.totalOrigBytes)} raw → ${formatBytes(summary.totalDiskBytes)} disk (${summary.overallCompressionRatio.toFixed(2)}×)</td></tr>
+          <tr><th>default codec</th><td class="mono">${esc(summary.header.compressionDefault)} · align=${summary.header.alignment}B</td></tr>
+          <tr><th>header flags</th><td class="mono">0x${summary.header.flags.toString(16).padStart(4, '0')} (${summary.header.hasChecksums ? 'CRC32C' : 'no-crc'}${summary.header.hasContentTypes ? ', ContentTypes' : ''})</td></tr>
+        </tbody></table>
+      </div>
+      ${overlayHtml}
+      ${provenanceHtml}
+    </div>
+  `;
+  section.classList.remove('hidden');
 }
 
-async function parseFile(ab: ArrayBuffer) {
-  const v = new DataView(ab);
-  const h = parseHeader(v);
-  const entries = parseEntries(v, h, ab);
-  const byName = new Map(entries.map(e => [e.name, e]));
-  const get = (k: string, label: string) => {
-    const e = byName.get(k); if (!e) throw new Error(`Missing required block: ${label}`);
-    return readJson(ab, e, h.comprDefault);
-  };
-  return {
-    header: h, entries, fileSize: ab.byteLength,
-    episode:  get('meta/episode',  'meta/episode')  as EpMeta,
-    channels: (get('meta/channels', 'meta/channels') as { channels: Chan[] }).channels,
-  };
-}
+// ── Block Inventory Table ────────────────────────────────────────────────────
 
-// ── Helpers ──────────────────────────────────────────────────────────────────
-const esc = (s: unknown) => String(s ?? '—').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
-const fmt = (n: number|bigint) => { const v = Number(n);
-  if (v < 1024) return `${v} B`; if (v < 1<<20) return `${(v/1024).toFixed(1)} KB`;
-  if (v < 1<<30) return `${(v/(1<<20)).toFixed(2)} MB`; return `${(v/(1<<30)).toFixed(2)} GB`; };
-const ns = (name: string) => { const i = name.indexOf('/'); return i < 0 ? '—' : name.slice(0, i); };
-const comprName = (c: number) => c === 1 ? 'zstd' : c === 2 ? 'lz4' : 'none';
-
-// ── State ────────────────────────────────────────────────────────────────────
-type SK = 'name'|'ns'|'dtype'|'shape'|'diskSize'|'origSize'|'compressed';
-let _entries: Entry[] = [], _chans: Chan[] = [], _sk: SK = 'name', _asc = true;
-
-// ── Render ───────────────────────────────────────────────────────────────────
-function el(id: string) { return document.getElementById(id)!; }
-
-function renderMeta(ep: EpMeta, entries: Entry[], fileSize: number, comprDefault: number) {
-  const compressed = entries.filter(e => e.compressed).length;
-  el('meta-section').innerHTML = `<h2>Episode Metadata</h2><table class="meta-table"><tbody>
-    <tr><th>episode_id</th><td class="mono">${esc(ep.episode_id)}</td></tr>
-    <tr><th>env_id</th><td class="mono">${esc(ep.env_id)}</td></tr>
-    <tr><th>length_T</th><td class="mono">${esc(ep.length_T)} timesteps</td></tr>
-    <tr><th>action_space</th><td class="mono">${esc(ep.action_space)}</td></tr>
-    <tr><th>file size</th><td class="mono">${fmt(fileSize)}</td></tr>
-    <tr><th>total blocks</th><td class="mono">${entries.length} (${compressed} compressed)</td></tr>
-    <tr><th>default compression</th><td class="mono">${comprName(comprDefault)}</td></tr>
-  </tbody></table>`;
-  el('meta-section').classList.remove('hidden');
-}
-
-function renderBlocks() {
-  const chanByShortId = new Map(_chans.map(c => [c.id, c]));
-  interface Row { name:string; ns:string; dtype:string; shape:string; diskSize:bigint; origSize:bigint; compressed:boolean }
-  const rows: Row[] = _entries.map(e => {
-    const short = e.name.includes('/') ? e.name.slice(e.name.lastIndexOf('/') + 1) : e.name;
-    const ch = chanByShortId.get(short) ?? chanByShortId.get(e.name);
-    return { name: e.name, ns: ns(e.name), dtype: ch?.dtype ?? '—',
-      shape: ch?.shape ? `[${ch.shape.join(', ')}]` : '—',
-      diskSize: e.diskSize, origSize: e.origSize, compressed: e.compressed };
-  });
-
-  rows.sort((a, b) => {
-    const k = _sk;
-    let cmp = k === 'diskSize' ? (a.diskSize < b.diskSize ? -1 : a.diskSize > b.diskSize ? 1 : 0)
-            : k === 'origSize' ? (a.origSize < b.origSize ? -1 : a.origSize > b.origSize ? 1 : 0)
-            : k === 'compressed' ? Number(a.compressed) - Number(b.compressed)
-            : String((a as Record<string,unknown>)[k]) < String((b as Record<string,unknown>)[k]) ? -1 : 1;
-    return _asc ? cmp : -cmp;
-  });
-
-  const cols: {key: SK; label: string}[] = [
-    {key:'name',label:'Block Name'},{key:'ns',label:'Namespace'},
-    {key:'dtype',label:'DType'},{key:'shape',label:'Shape'},
-    {key:'diskSize',label:'On-disk'},{key:'origSize',label:'Orig size'},{key:'compressed',label:'Compressed'},
+function renderBlockInventory(ep: InspectedEpisode): void {
+  const rows = sortBlockInventory(ep.blocks, blockSortKey, blockSortAsc);
+  const cols: Array<{ key: BlockSortKey; label: string }> = [
+    { key: 'index', label: '#' },
+    { key: 'name', label: 'Block Name' },
+    { key: 'namespace', label: 'Namespace' },
+    { key: 'codec', label: 'Codec' },
+    { key: 'contentTypeLabel', label: 'ContentType' },
+    { key: 'dtype', label: 'DType' },
+    { key: 'shape', label: 'Shape / Stream' },
+    { key: 'diskSize', label: 'Compressed' },
+    { key: 'origSize', label: 'Raw Size' },
+    { key: 'compressionRatio', label: 'Ratio' },
   ];
-  const ind = (k: SK) => k === _sk ? (_asc ? ' ▲' : ' ▼') : '';
-  const thead = cols.map(c => `<th data-key="${c.key}" class="sortable">${esc(c.label)}${ind(c.key)}</th>`).join('');
-  const tbody = rows.map((r, i) =>
-    `<tr${i%2?' class="alt"':''}>
-      <td class="mono name-cell">${esc(r.name)}</td>
-      <td class="mono ns-cell">${esc(r.ns)}</td>
-      <td class="mono">${esc(r.dtype)}</td>
-      <td class="mono">${esc(r.shape)}</td>
-      <td class="mono">${fmt(r.diskSize)}</td>
-      <td class="mono">${fmt(r.origSize)}</td>
-      <td>${r.compressed?'<span class="badge badge-yes">yes</span>':'<span class="badge">no</span>'}</td>
-    </tr>`).join('');
 
-  el('block-section').innerHTML =
-    `<h2>Block Inventory <span class="count">(${rows.length})</span></h2>
-     <div class="table-wrap"><table class="block-table">
-       <thead><tr>${thead}</tr></thead><tbody>${tbody}</tbody>
-     </table></div>`;
+  const arrow = (k: BlockSortKey) => (k === blockSortKey ? (blockSortAsc ? ' ▲' : ' ▼') : '');
+  const thead =
+    cols
+      .map(
+        (c) =>
+          `<th data-sort="${c.key}" class="sortable">${esc(c.label)}${arrow(c.key)}</th>`
+      )
+      .join('') + '<th>CRC32C</th>';
 
-  el('block-section').querySelectorAll<HTMLElement>('th[data-key]').forEach(th =>
+  const tbody = rows
+    .map((r) => {
+      const codecBadge =
+        r.codec === 'zstd'
+          ? '<span class="badge badge-zstd">zstd</span>'
+          : r.codec === 'lz4'
+            ? '<span class="badge badge-lz4">lz4</span>'
+            : '<span class="badge">none</span>';
+
+      const ctBadge =
+        r.contentTypeCode === CONTENT_TYPE_VIDEO
+          ? `<span class="badge badge-vid">${esc(r.contentTypeLabel)}</span>`
+          : `<span class="mono">${esc(r.contentTypeLabel)}</span>`;
+
+      const ratioText =
+        r.vsRawVideoRatio !== undefined
+          ? `${r.compressionRatio.toFixed(2)}× <span class="badge badge-vid" title="Encoded bitstream vs raw RGB HWC">${r.vsRawVideoRatio.toFixed(1)}× vs RGB</span>`
+          : `${r.compressionRatio.toFixed(2)}×`;
+
+      return `<tr>
+        <td class="mono ns-cell">${r.index}</td>
+        <td class="mono name-cell">${esc(r.name)}</td>
+        <td class="mono ns-cell">${esc(r.namespace)}</td>
+        <td>${codecBadge}</td>
+        <td>${ctBadge}</td>
+        <td class="mono">${esc(r.dtype)}</td>
+        <td class="mono">${esc(r.shape)}</td>
+        <td class="mono">${formatBytes(r.diskSize)}</td>
+        <td class="mono">${formatBytes(r.origSize)}</td>
+        <td class="mono">${ratioText}</td>
+        <td class="mono ns-cell">${esc(r.checksumHex)}</td>
+      </tr>`;
+    })
+    .join('');
+
+  const section = el('block-section');
+  section.innerHTML = `
+    <div class="card-header">
+      <h2>Block Inventory <span class="count">(${rows.length} blocks)</span></h2>
+      <span class="mono" style="color: var(--muted)">Click any column header to sort</span>
+    </div>
+    <div class="table-wrap">
+      <table class="block-table">
+        <thead><tr>${thead}</tr></thead>
+        <tbody>${tbody}</tbody>
+      </table>
+    </div>
+  `;
+
+  section.querySelectorAll<HTMLElement>('th[data-sort]').forEach((th) => {
     th.addEventListener('click', () => {
-      const k = th.dataset.key as SK;
-      _sk === k ? (_asc = !_asc) : (_sk = k, _asc = true);
-      renderBlocks();
-    }));
+      const k = th.dataset.sort as BlockSortKey;
+      if (blockSortKey === k) {
+        blockSortAsc = !blockSortAsc;
+      } else {
+        blockSortKey = k;
+        blockSortAsc = true;
+      }
+      if (currentEp) renderBlockInventory(currentEp);
+    });
+  });
 
-  el('block-section').classList.remove('hidden');
+  section.classList.remove('hidden');
 }
 
-// ── File handling ─────────────────────────────────────────────────────────────
-function showError(msg: string) { const e = el('error-box'); e.textContent = msg; e.classList.remove('hidden'); }
-function clearAll() { ['error-box','meta-section','block-section'].forEach(id => el(id).classList.add('hidden')); }
+// ── Event / Subtask Swimlanes ────────────────────────────────────────────────
 
-async function handleFile(file: File) {
-  clearAll();
-  el('drop-zone').classList.remove('drag-over');
-  el('drop-label').textContent = `Parsing ${file.name}…`;
+function stepFromFraction(ep: InspectedEpisode, frac: number): number {
+  const clampedFrac = Math.max(0, Math.min(1, frac));
+  if (ep.timeline.durationNs <= 0 || ep.timeline.totalSteps <= 1) {
+    return Math.round(clampedFrac * Math.max(0, ep.timeline.totalSteps - 1));
+  }
+  const targetNs = clampedFrac * ep.timeline.durationNs;
+  const resolved = resolveCausalSample(
+    ep.timeline.stepRelNs,
+    ep.timeline.totalSteps,
+    targetNs,
+    0,
+    ep.timeline.totalSteps
+  );
+  return resolved.index;
+}
+
+function attachScrubDrag(targetEl: HTMLElement, getFrac: (ev: MouseEvent) => number): void {
+  let dragging = false;
+  const update = (ev: MouseEvent) => {
+    if (!currentEp) return;
+    pausePlayback();
+    setPlayheadStep(stepFromFraction(currentEp, getFrac(ev)));
+  };
+  targetEl.addEventListener('mousedown', (ev) => {
+    dragging = true;
+    update(ev);
+  });
+  window.addEventListener('mousemove', (ev) => {
+    if (dragging) update(ev);
+  });
+  window.addEventListener('mouseup', () => {
+    dragging = false;
+  });
+}
+
+function setupEventTracks(ep: InspectedEpisode): void {
+  const section = el('events-section');
+  const container = el('events-container');
+  container.innerHTML = '';
+  eventPlayheadEls = [];
+  eventSpanDomEntries = [];
+
+  if (ep.eventTracks.length === 0) {
+    section.classList.add('hidden');
+    return;
+  }
+
+  el('events-count').textContent = `(${ep.eventTracks.length})`;
+
+  for (const track of ep.eventTracks) {
+    const row = document.createElement('div');
+    row.className = 'event-row';
+
+    const labelEl = document.createElement('div');
+    labelEl.className = 'event-track-label';
+    labelEl.textContent = track.blockName;
+    labelEl.title = track.blockName;
+
+    const bar = document.createElement('div');
+    bar.className = 'event-bar';
+
+    for (const seg of track.spans) {
+      const spanEl = document.createElement('div');
+      spanEl.className = 'event-span';
+      const col = hashLabelColor(seg.label);
+      spanEl.style.background = col.bg;
+      spanEl.style.color = col.fg;
+      const leftPct = seg.startFrac * 100;
+      const widthPct = Math.max(0.8, (seg.endFrac - seg.startFrac) * 100);
+      spanEl.style.left = `${leftPct.toFixed(3)}%`;
+      spanEl.style.width = `${widthPct.toFixed(3)}%`;
+      spanEl.textContent = seg.label;
+      const metaJson = Object.keys(seg.meta).length > 0 ? ` · meta=${JSON.stringify(seg.meta)}` : '';
+      spanEl.title = `${seg.label} [${formatDurationNs(seg.startNs)} → ${formatDurationNs(seg.endNs)}]${metaJson}`;
+      bar.appendChild(spanEl);
+
+      eventSpanDomEntries.push({
+        trackName: track.name,
+        spanIndex: seg.index,
+        startNs: seg.startNs,
+        endNs: seg.endNs,
+        isPoint: seg.isPoint,
+        el: spanEl,
+      });
+    }
+
+    const playhead = document.createElement('div');
+    playhead.className = 'event-playhead';
+    bar.appendChild(playhead);
+    eventPlayheadEls.push(playhead);
+
+    attachScrubDrag(bar, (ev) => {
+      const rect = bar.getBoundingClientRect();
+      return rect.width > 0 ? (ev.clientX - rect.left) / rect.width : 0;
+    });
+
+    row.appendChild(labelEl);
+    row.appendChild(bar);
+    container.appendChild(row);
+  }
+
+  section.classList.remove('hidden');
+}
+
+// ── Camera & Video Rendering (Raw RGB, Depth, MJPEG, WebCodecs H.264/AV1 + Fallback) ──
+
+function setupCameraSection(ep: InspectedEpisode): void {
+  const section = el('camera-section');
+  const select = el<HTMLSelectElement>('camera-select');
+  select.innerHTML = '';
+
+  if (ep.cameras.length === 0) {
+    selectedCameraId = '';
+    section.classList.add('hidden');
+    return;
+  }
+
+  el('camera-count').textContent = `(${ep.cameras.length})`;
+  for (const cam of ep.cameras) {
+    const opt = document.createElement('option');
+    opt.value = cam.id;
+    const kindTag =
+      cam.kind === 'video'
+        ? `${cam.videoSummary?.codec.toUpperCase() ?? 'VIDEO'} ${cam.width}×${cam.height}`
+        : `${cam.kind.toUpperCase()} ${cam.width}×${cam.height}`;
+    opt.textContent = `${cam.signalBlock} (${kindTag})`;
+    select.appendChild(opt);
+  }
+
+  selectedCameraId = ep.cameras[0].id;
+  select.value = selectedCameraId;
+  select.onchange = () => {
+    selectedCameraId = select.value;
+    if (currentEp) void renderCameraAtStep(currentEp, currentStep);
+  };
+
+  section.classList.remove('hidden');
+}
+
+async function tryDecodeVideoFrameWithWebCodecs(
+  gopInfo: InspectedVideoFrameGop,
+  canvas: HTMLCanvasElement
+): Promise<{ decoded: boolean; reason?: string }> {
+  const g = globalThis as unknown as {
+    VideoDecoder?: BrowserVideoDecoderStatic;
+    EncodedVideoChunk?: BrowserEncodedVideoChunkStatic;
+  };
+  if (!g.VideoDecoder || !g.EncodedVideoChunk) {
+    return { decoded: false, reason: 'WebCodecs VideoDecoder API not available in this browser context' };
+  }
+
+  const VideoDecoderCtor = g.VideoDecoder;
+  const EncodedVideoChunkCtor = g.EncodedVideoChunk;
+
+  let chosenConfig: BrowserVideoDecoderConfig | null = null;
+  for (const cand of gopInfo.webCodecsConfigs) {
+    try {
+      const cfg: BrowserVideoDecoderConfig = {
+        codec: cand.codec,
+        codedWidth: cand.codedWidth,
+        codedHeight: cand.codedHeight,
+      };
+      if (cand.description) {
+        const descCopy = new Uint8Array(cand.description.byteLength);
+        descCopy.set(cand.description);
+        cfg.description = descCopy;
+      }
+      const sup = await VideoDecoderCtor.isConfigSupported(cfg);
+      if (sup.supported) {
+        chosenConfig = cfg;
+        break;
+      }
+    } catch {
+      // Try next candidate
+    }
+  }
+
+  if (!chosenConfig) {
+    return { decoded: false, reason: `No supported WebCodecs config for ${gopInfo.codec}` };
+  }
+
+  const decodedFrames: BrowserVideoFrame[] = [];
+  let decodeErr: Error | null = null;
+
+  const decoder = new VideoDecoderCtor({
+    output: (frame) => {
+      decodedFrames.push(frame);
+    },
+    error: (err) => {
+      decodeErr = err;
+    },
+  });
+
   try {
-    const parsed = await parseFile(await file.arrayBuffer());
-    _entries = parsed.entries; _chans = parsed.channels; _sk = 'name'; _asc = true;
-    el('drop-label').textContent = `${file.name} · ${fmt(file.size)}`;
-    renderMeta(parsed.episode, parsed.entries, parsed.fileSize, parsed.header.comprDefault);
-    renderBlocks();
+    decoder.configure(chosenConfig);
+    for (const pkt of gopInfo.packets) {
+      const chunkBytes = new Uint8Array(pkt.data.byteLength);
+      chunkBytes.set(pkt.data);
+      const chunk = new EncodedVideoChunkCtor({
+        type: pkt.entry.isKeyframe ? 'key' : 'delta',
+        timestamp: Number(pkt.entry.ptsNs / 1000n),
+        data: chunkBytes,
+      });
+      decoder.decode(chunk);
+    }
+    await decoder.flush();
+
+    if (decodeErr || decodedFrames.length === 0) {
+      return {
+        decoded: false,
+        reason: decodeErr ? (decodeErr as Error).message : 'Decoder produced 0 frames',
+      };
+    }
+
+    const targetFrame = decodedFrames[decodedFrames.length - 1];
+    canvas.width = gopInfo.width || targetFrame.codedWidth || 320;
+    canvas.height = gopInfo.height || targetFrame.codedHeight || 240;
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      ctx.drawImage(targetFrame as unknown as CanvasImageSource, 0, 0, canvas.width, canvas.height);
+    }
+    return { decoded: true };
   } catch (err) {
-    el('drop-label').textContent = 'Drop a .wshard file here — or click to browse';
+    return { decoded: false, reason: err instanceof Error ? err.message : String(err) };
+  } finally {
+    for (const f of decodedFrames) {
+      try {
+        f.close();
+      } catch {
+        // Ignore already-closed frame
+      }
+    }
+    try {
+      if (decoder.state !== 'closed') decoder.close();
+    } catch {
+      // Ignore close error
+    }
+  }
+}
+
+function drawVideoPacketHudFallback(
+  canvas: HTMLCanvasElement,
+  gopInfo: InspectedVideoFrameGop,
+  fallbackReason: string
+): void {
+  canvas.width = 420;
+  canvas.height = 250;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+
+  ctx.fillStyle = '#0f172a';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  // Subtle grid lines
+  ctx.strokeStyle = '#1e293b';
+  ctx.lineWidth = 1;
+  for (let x = 0; x < canvas.width; x += 28) {
+    ctx.beginPath();
+    ctx.moveTo(x, 0);
+    ctx.lineTo(x, canvas.height);
+    ctx.stroke();
+  }
+  for (let y = 0; y < canvas.height; y += 28) {
+    ctx.beginPath();
+    ctx.moveTo(0, y);
+    ctx.lineTo(canvas.width, y);
+    ctx.stroke();
+  }
+
+  ctx.fillStyle = '#38bdf8';
+  ctx.font = 'bold 13px ui-monospace, monospace';
+  ctx.fillText(
+    `WVID GOP PACKET INSPECTOR · ${gopInfo.codec.toUpperCase()} ${gopInfo.width}×${gopInfo.height}`,
+    16,
+    30
+  );
+
+  ctx.fillStyle = gopInfo.isKeyframe ? '#4ade80' : '#fbbf24';
+  ctx.font = 'bold 12px ui-monospace, monospace';
+  ctx.fillText(
+    `Frame #${gopInfo.sourceFrameIdx} / ${gopInfo.frameCount - 1} [${gopInfo.isKeyframe ? 'IDR KEYFRAME' : 'DELTA P-FRAME'}]`,
+    16,
+    56
+  );
+
+  ctx.fillStyle = '#e2e8f0';
+  ctx.font = '11.5px ui-monospace, monospace';
+  ctx.fillText(
+    `Enclosing GOP : kf=#${gopInfo.gop.keyframeIdx} → #${gopInfo.gop.frameIdx} (${gopInfo.gop.packetCount} pkts)`,
+    16,
+    84
+  );
+  ctx.fillText(
+    `GOP Byte Span : offset=${gopInfo.gop.byteOffset} B, len=${gopInfo.gop.byteLen} B`,
+    16,
+    106
+  );
+  ctx.fillText(
+    `Target Packet : ${gopInfo.targetPacket.byteLength} B · PTS=${gopInfo.ptsNs.toString()} ns`,
+    16,
+    128
+  );
+  ctx.fillStyle = '#94a3b8';
+  ctx.fillText(`Bytes [0..15] : ${gopInfo.packetHeaderHex || '(empty)'}`, 16, 152);
+
+  // Visual GOP packet bar
+  const barX = 16;
+  const barY = 172;
+  const barW = canvas.width - 32;
+  const n = gopInfo.packets.length;
+  const gap = 3;
+  const cellW = Math.max(6, (barW - gap * (n - 1)) / Math.max(1, n));
+  for (let i = 0; i < n; i++) {
+    const p = gopInfo.packets[i];
+    const isTarget = i === n - 1;
+    ctx.fillStyle = p.entry.isKeyframe ? '#22c55e' : isTarget ? '#38bdf8' : '#475569';
+    ctx.fillRect(barX + i * (cellW + gap), barY, cellW, 24);
+  }
+
+  ctx.fillStyle = '#64748b';
+  ctx.font = '10.5px sans-serif';
+  ctx.fillText(`Fallback HUD (${fallbackReason.slice(0, 62)})`, 16, 224);
+}
+
+async function renderCameraAtStep(ep: InspectedEpisode, stepIdx: number): Promise<void> {
+  if (ep.cameras.length === 0 || !selectedCameraId) return;
+  const cam = ep.cameras.find((c) => c.id === selectedCameraId) ?? ep.cameras[0];
+  const token = ++cameraRenderToken;
+  const canvas = el<HTMLCanvasElement>('camera-canvas');
+  const telemetry = el('camera-telemetry');
+
+  if (cam.kind === 'raw_rgb' || cam.kind === 'depth') {
+    const frame = await extractCameraRgbaFrame(ep, cam.id, stepIdx);
+    if (token !== cameraRenderToken) return;
+
+    canvas.width = frame.width;
+    canvas.height = frame.height;
+    // Scale small tensors cleanly in viewport while preserving exact pixel buffer
+    const scale = Math.max(1, Math.min(6, Math.floor(288 / Math.max(frame.width, frame.height))));
+    canvas.style.width = `${frame.width * scale}px`;
+    canvas.style.height = `${frame.height * scale}px`;
+
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      const clamped = new Uint8ClampedArray(frame.rgba.length);
+      clamped.set(frame.rgba);
+      const imgData = new ImageData(clamped, frame.width, frame.height);
+      ctx.putImageData(imgData, 0, 0);
+    }
+
+    // Center pixel readout
+    const cx = Math.floor(frame.width / 2);
+    const cy = Math.floor(frame.height / 2);
+    const pOff = (cy * frame.width + cx) * 4;
+    const centerRgb = `rgb(${frame.rgba[pOff]}, ${frame.rgba[pOff + 1]}, ${frame.rgba[pOff + 2]})`;
+
+    telemetry.innerHTML = `
+      <h3>Tensor Camera Telemetry</h3>
+      <table class="kv-table"><tbody>
+        <tr><th>channel</th><td class="mono">${esc(cam.signalBlock)}</td></tr>
+        <tr><th>modality</th><td><span class="badge">${esc(cam.kind)}</span> · <span class="mono">${esc(cam.dtype)}</span></td></tr>
+        <tr><th>resolution</th><td class="mono">${frame.width} × ${frame.height} (${cam.channels} ch)</td></tr>
+        <tr><th>frame index</th><td class="mono">${frame.sourceFrameIdx} / ${Math.max(0, frame.frameCount - 1)}${frame.valid ? '' : ' <span class="badge badge-trunc">pre-start</span>'}</td></tr>
+        <tr><th>timestamp</th><td class="mono">${formatDurationNs(frame.relNs)}</td></tr>
+        <tr><th>center px</th><td class="mono">${esc(centerRgb)}</td></tr>
+      </tbody></table>
+    `;
+    return;
+  }
+
+  // v0.2 ContentTypeVideo (`mjpeg`, `h264`, `av1`)
+  const gopInfo = await inspectVideoFrameGop(ep, cam.id, stepIdx);
+  if (token !== cameraRenderToken) return;
+
+  canvas.style.width = '';
+  canvas.style.height = '';
+
+  const codecLower = gopInfo.codec.toLowerCase();
+  let decodeModeLabel = '';
+
+  if (codecLower === 'mjpeg' || codecLower === 'video/mjpeg') {
+    try {
+      const jpegCopy = new Uint8Array(gopInfo.targetPacket.byteLength);
+      jpegCopy.set(gopInfo.targetPacket);
+      const blob = new Blob([jpegCopy], { type: 'image/jpeg' });
+      const bmp = await createImageBitmap(blob);
+      if (token !== cameraRenderToken) {
+        bmp.close();
+        return;
+      }
+      canvas.width = gopInfo.width || bmp.width;
+      canvas.height = gopInfo.height || bmp.height;
+      const ctx = canvas.getContext('2d');
+      if (ctx) {
+        ctx.drawImage(bmp, 0, 0, canvas.width, canvas.height);
+      }
+      bmp.close();
+      decodeModeLabel = 'Browser ImageBitmap (MJPEG)';
+    } catch (err) {
+      drawVideoPacketHudFallback(
+        canvas,
+        gopInfo,
+        err instanceof Error ? err.message : 'MJPEG decode fallback'
+      );
+      decodeModeLabel = 'WVID Packet Inspector Fallback';
+    }
+  } else {
+    const wcRes = await tryDecodeVideoFrameWithWebCodecs(gopInfo, canvas);
+    if (token !== cameraRenderToken) return;
+    if (wcRes.decoded) {
+      decodeModeLabel = 'WebCodecs VideoDecoder (GOP Seek)';
+    } else {
+      drawVideoPacketHudFallback(canvas, gopInfo, wcRes.reason ?? 'WebCodecs unavailable');
+      decodeModeLabel = 'WVID Packet Inspector Fallback';
+    }
+  }
+
+  const vs = cam.videoSummary!;
+  telemetry.innerHTML = `
+    <h3>v0.2 Video &amp; WVID GOP Telemetry</h3>
+    <table class="kv-table"><tbody>
+      <tr><th>channel</th><td class="mono">${esc(cam.signalBlock)} + ${esc(cam.indexBlock)}</td></tr>
+      <tr><th>stream</th><td><span class="badge badge-vid">${esc(vs.codec.toUpperCase())}</span> · <span class="mono">${vs.width}×${vs.height} @ ${vs.fps} fps · ${esc(vs.pixFmt)}</span></td></tr>
+      <tr><th>GOP &amp; index</th><td class="mono">gop_size=${vs.gopSize} · ${vs.frameCount} frames (${vs.keyframeCount} keyframes)</td></tr>
+      <tr><th>vs raw RGB</th><td class="mono">${formatBytes(vs.bitstreamBytes)} stream vs ${formatBytes(vs.rawRgbEquivalentBytes)} RGB (${vs.vsRgbCompressionRatio.toFixed(1)}×)</td></tr>
+      <tr><th>current frame</th><td class="mono">#${gopInfo.sourceFrameIdx} · PTS=${gopInfo.ptsNs.toString()} ns ${gopInfo.isKeyframe ? '<span class="badge badge-kf">KEYFRAME</span>' : '<span class="badge">DELTA</span>'}</td></tr>
+      <tr><th>enclosing GOP</th><td class="mono">kf #${gopInfo.gop.keyframeIdx}..#${gopInfo.gop.frameIdx} (${gopInfo.gop.packetCount} pkts, +${gopInfo.gop.byteOffset}B, ${formatBytes(gopInfo.gop.byteLen)})</td></tr>
+      <tr><th>renderer</th><td class="mono">${esc(decodeModeLabel)}</td></tr>
+    </tbody></table>
+  `;
+}
+
+// ── Multi-Channel Synced Canvas 2D Time-Series Plots ─────────────────────────
+
+function getPlotVisibleDims(track: InspectedPlotTrack): number[] {
+  const sel = plotDimSelection.get(track.id) ?? -1;
+  if (sel >= 0 && sel < track.dims) {
+    return [sel];
+  }
+  const count = Math.min(4, track.dims);
+  const out: number[] = [];
+  for (let d = 0; d < count; d++) out.push(d);
+  return out;
+}
+
+function setupPlotCards(ep: InspectedEpisode): void {
+  const section = el('plots-section');
+  const container = el('plots-container');
+  container.innerHTML = '';
+  plotDomEntries = [];
+  plotDimSelection.clear();
+
+  if (ep.plots.length === 0) {
+    section.classList.add('hidden');
+    return;
+  }
+
+  el('plots-count').textContent = `(${ep.plots.length} tracks)`;
+
+  for (const track of ep.plots) {
+    const card = document.createElement('div');
+    card.className = 'plot-card';
+
+    const header = document.createElement('div');
+    header.className = 'plot-header';
+
+    const titleGroup = document.createElement('div');
+    titleGroup.className = 'plot-title-group';
+
+    const laneBadge =
+      track.lane === 'action'
+        ? '<span class="badge badge-lz4">action</span>'
+        : track.lane === 'omen'
+          ? '<span class="badge badge-omen">omen</span>'
+          : track.lane === 'control'
+            ? '<span class="badge badge-kf">control</span>'
+            : '<span class="badge badge-zstd">signal</span>';
+
+    const shapeLabel =
+      track.dims > 1 ? `${track.dtype}[${track.steps}, ${track.dims}]` : `${track.dtype}[${track.steps}]`;
+
+    let overlaysTags = '';
+    for (const om of track.omenOverlays) {
+      overlaysTags += ` <span class="badge badge-omen" title="${esc(om.blockName)}">omen:${esc(om.modelId)}</span>`;
+    }
+    for (const un of track.uncertOverlays) {
+      overlaysTags += ` <span class="badge" title="${esc(un.blockName)}">±${esc(un.uncertType)}</span>`;
+    }
+    if (track.residualOverlay) {
+      overlaysTags += ` <span class="badge" title="${esc(track.residualOverlay.blockName)}">sign2nddiff</span>`;
+    }
+    if (track.cumulativeReward !== undefined) {
+      overlaysTags += ` <span class="badge">∑r=${track.cumulativeReward.toFixed(2)}</span>`;
+    }
+
+    titleGroup.innerHTML = `${laneBadge} <strong class="mono">${esc(track.blockName)}</strong> <span class="mono ns-cell">${esc(shapeLabel)}</span>${overlaysTags}`;
+
+    if (track.dims > 1) {
+      const dimSel = document.createElement('select');
+      dimSel.className = 'select-sm';
+      const allOpt = document.createElement('option');
+      allOpt.value = '-1';
+      allOpt.textContent = track.dims <= 4 ? `All dims (0..${track.dims - 1})` : `Top 4 dims (0..3)`;
+      dimSel.appendChild(allOpt);
+      for (let d = 0; d < track.dims; d++) {
+        const opt = document.createElement('option');
+        opt.value = String(d);
+        opt.textContent = `dim ${d}`;
+        dimSel.appendChild(opt);
+      }
+      dimSel.onchange = () => {
+        plotDimSelection.set(track.id, Number(dimSel.value));
+        if (currentEp) drawAllPlotsAtStep(currentEp, currentStep);
+      };
+      titleGroup.appendChild(dimSel);
+    }
+
+    const readoutEl = document.createElement('div');
+    readoutEl.className = 'plot-readout';
+
+    header.appendChild(titleGroup);
+    header.appendChild(readoutEl);
+
+    const canvas = document.createElement('canvas');
+    canvas.className = 'plot-canvas';
+
+    attachScrubDrag(canvas, (ev) => {
+      const rect = canvas.getBoundingClientRect();
+      const padLeft = 48;
+      const padRight = 10;
+      const plotW = Math.max(1, rect.width - padLeft - padRight);
+      return (ev.clientX - rect.left - padLeft) / plotW;
+    });
+
+    card.appendChild(header);
+    card.appendChild(canvas);
+    container.appendChild(card);
+
+    plotDomEntries.push({ track, canvas, readoutEl });
+  }
+
+  section.classList.remove('hidden');
+}
+
+function drawSinglePlot(
+  ep: InspectedEpisode,
+  entry: PlotDomEntry,
+  stepIdx: number,
+  readout?: StepChannelReadout
+): void {
+  const { track, canvas, readoutEl } = entry;
+  const dpr = Math.max(1, window.devicePixelRatio || 1);
+  const cssW = canvas.clientWidth || 720;
+  const cssH = canvas.clientHeight || 118;
+  const targetW = Math.round(cssW * dpr);
+  const targetH = Math.round(cssH * dpr);
+  if (canvas.width !== targetW || canvas.height !== targetH) {
+    canvas.width = targetW;
+    canvas.height = targetH;
+  }
+
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+  ctx.save();
+  ctx.scale(dpr, dpr);
+  ctx.clearRect(0, 0, cssW, cssH);
+
+  const hasResStrip = track.residualOverlay !== null;
+  const padLeft = 48;
+  const padRight = 10;
+  const padTop = 8;
+  const padBottom = hasResStrip ? 20 : 10;
+  const plotW = Math.max(10, cssW - padLeft - padRight);
+  const plotH = Math.max(10, cssH - padTop - padBottom);
+
+  const visibleDims = getPlotVisibleDims(track);
+
+  // Compute y-bounds across visible dimensions (including omen ± uncert)
+  let yMin = Infinity;
+  let yMax = -Infinity;
+  for (const d of visibleDims) {
+    for (let t = 0; t < track.steps; t++) {
+      const v = track.values[t * track.dims + d];
+      if (Number.isFinite(v)) {
+        if (v < yMin) yMin = v;
+        if (v > yMax) yMax = v;
+      }
+    }
+    for (const om of track.omenOverlays) {
+      if (d >= om.dims) continue;
+      const un = track.uncertOverlays.find((u) => u.modelId === om.modelId);
+      for (let t = 0; t < om.steps; t++) {
+        const ov = om.values[t * om.dims + d];
+        if (!Number.isFinite(ov)) continue;
+        let band = 0;
+        if (un && t < un.steps) {
+          const ud = un.dims === om.dims ? d : 0;
+          const rawU = un.values[t * un.dims + ud];
+          if (Number.isFinite(rawU) && rawU > 0) {
+            band = un.uncertType === 'variance' ? Math.sqrt(rawU) : rawU;
+          }
+        }
+        if (ov - band < yMin) yMin = ov - band;
+        if (ov + band > yMax) yMax = ov + band;
+      }
+    }
+  }
+  if (!Number.isFinite(yMin) || !Number.isFinite(yMax)) {
+    yMin = -1;
+    yMax = 1;
+  }
+  if (Math.abs(yMax - yMin) < 1e-9) {
+    yMin -= 0.5;
+    yMax += 0.5;
+  } else {
+    const pad = (yMax - yMin) * 0.06;
+    yMin -= pad;
+    yMax += pad;
+  }
+
+  const xForSample = (sampleIdx: number, count: number, sampleRelNs: Float64Array | null): number => {
+    if (sampleRelNs && sampleRelNs.length === count && ep.timeline.durationNs > 0) {
+      return padLeft + (sampleRelNs[sampleIdx] / ep.timeline.durationNs) * plotW;
+    }
+    return padLeft + (count > 1 ? (sampleIdx / (count - 1)) * plotW : 0);
+  };
+  const yForVal = (v: number): number => {
+    const norm = (v - yMin) / (yMax - yMin);
+    return padTop + (1 - norm) * plotH;
+  };
+
+  // Horizontal grid + Y-axis labels
+  ctx.strokeStyle = '#f1f5f9';
+  ctx.lineWidth = 1;
+  for (const frac of [0, 0.5, 1]) {
+    const y = padTop + frac * plotH;
+    ctx.beginPath();
+    ctx.moveTo(padLeft, y);
+    ctx.lineTo(padLeft + plotW, y);
+    ctx.stroke();
+  }
+  if (yMin < 0 && yMax > 0) {
+    const y0 = yForVal(0);
+    ctx.strokeStyle = '#e2e8f0';
+    ctx.beginPath();
+    ctx.moveTo(padLeft, y0);
+    ctx.lineTo(padLeft + plotW, y0);
+    ctx.stroke();
+  }
+
+  ctx.fillStyle = '#64748b';
+  ctx.font = '10px ui-monospace, monospace';
+  ctx.textAlign = 'right';
+  ctx.fillText(fmtNum(yMax), padLeft - 5, padTop + 8);
+  ctx.fillText(fmtNum(yMin), padLeft - 5, padTop + plotH);
+
+  // 1. Shaded `uncert/*` confidence bands (`omen ± std`)
+  for (const om of track.omenOverlays) {
+    const un = track.uncertOverlays.find((u) => u.modelId === om.modelId);
+    if (!un || om.steps === 0) continue;
+    for (let di = 0; di < visibleDims.length; di++) {
+      const d = visibleDims[di];
+      if (d >= om.dims) continue;
+      const color = SERIES_COLORS[di % SERIES_COLORS.length];
+      ctx.fillStyle = `${color}24`;
+      ctx.beginPath();
+      for (let t = 0; t < om.steps; t++) {
+        const x = xForSample(t, om.steps, om.sampleRelNs);
+        const ov = om.values[t * om.dims + d];
+        const uIdx = Math.min(un.steps - 1, t);
+        const ud = un.dims === om.dims ? d : 0;
+        const rawU = un.values[uIdx * un.dims + ud];
+        const std = un.uncertType === 'variance' ? Math.sqrt(Math.max(0, rawU)) : Math.abs(rawU);
+        const y = yForVal(ov + std);
+        if (t === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      for (let t = om.steps - 1; t >= 0; t--) {
+        const x = xForSample(t, om.steps, om.sampleRelNs);
+        const ov = om.values[t * om.dims + d];
+        const uIdx = Math.min(un.steps - 1, t);
+        const ud = un.dims === om.dims ? d : 0;
+        const rawU = un.values[uIdx * un.dims + ud];
+        const std = un.uncertType === 'variance' ? Math.sqrt(Math.max(0, rawU)) : Math.abs(rawU);
+        ctx.lineTo(x, yForVal(ov - std));
+      }
+      ctx.closePath();
+      ctx.fill();
+    }
+  }
+
+  // 2. Ground-truth continuous curves (`signal/*`, `action/*`, `reward`)
+  if (track.lane !== 'omen' && track.steps > 0) {
+    for (let di = 0; di < visibleDims.length; di++) {
+      const d = visibleDims[di];
+      ctx.strokeStyle = SERIES_COLORS[di % SERIES_COLORS.length];
+      ctx.lineWidth = 1.6;
+      ctx.setLineDash([]);
+      ctx.beginPath();
+      let penDown = false;
+      for (let t = 0; t < track.steps; t++) {
+        const v = track.values[t * track.dims + d];
+        if (!Number.isFinite(v)) {
+          penDown = false;
+          continue;
+        }
+        const x = xForSample(t, track.steps, track.sampleRelNs);
+        const y = yForVal(v);
+        if (!penDown) {
+          ctx.moveTo(x, y);
+          penDown = true;
+        } else {
+          ctx.lineTo(x, y);
+        }
+      }
+      ctx.stroke();
+    }
+  }
+
+  // 3. Overlaid `omen/*` world-model prediction curves (dashed)
+  for (const om of track.omenOverlays) {
+    if (om.steps === 0) continue;
+    for (let di = 0; di < visibleDims.length; di++) {
+      const d = visibleDims[di];
+      if (d >= om.dims) continue;
+      ctx.strokeStyle =
+        track.lane === 'omen' ? SERIES_COLORS[di % SERIES_COLORS.length] : '#7c3aed';
+      ctx.lineWidth = 1.4;
+      ctx.setLineDash(track.lane === 'omen' ? [] : [5, 3]);
+      ctx.beginPath();
+      let penDown = false;
+      for (let t = 0; t < om.steps; t++) {
+        const v = om.values[t * om.dims + d];
+        if (!Number.isFinite(v)) {
+          penDown = false;
+          continue;
+        }
+        const x = xForSample(t, om.steps, om.sampleRelNs);
+        const y = yForVal(v);
+        if (!penDown) {
+          ctx.moveTo(x, y);
+          penDown = true;
+        } else {
+          ctx.lineTo(x, y);
+        }
+      }
+      ctx.stroke();
+    }
+    ctx.setLineDash([]);
+  }
+
+  // 4. `done` and `truncation` markers on Control track
+  if (track.doneIndices && track.doneIndices.length > 0) {
+    ctx.strokeStyle = '#dc2626';
+    ctx.lineWidth = 1.5;
+    ctx.setLineDash([3, 2]);
+    for (const dIdx of track.doneIndices) {
+      const x = xForSample(dIdx, track.steps, track.sampleRelNs);
+      ctx.beginPath();
+      ctx.moveTo(x, padTop);
+      ctx.lineTo(x, padTop + plotH);
+      ctx.stroke();
+    }
+    ctx.setLineDash([]);
+  }
+  if (track.truncationIndices && track.truncationIndices.length > 0) {
+    ctx.strokeStyle = '#d97706';
+    ctx.lineWidth = 1.5;
+    ctx.setLineDash([2, 2]);
+    for (const tIdx of track.truncationIndices) {
+      const x = xForSample(tIdx, track.steps, track.sampleRelNs);
+      ctx.beginPath();
+      ctx.moveTo(x, padTop);
+      ctx.lineTo(x, padTop + plotH);
+      ctx.stroke();
+    }
+    ctx.setLineDash([]);
+  }
+
+  // 5. `residual/<id>/sign2nddiff` curvature ticks along bottom strip
+  if (track.residualOverlay) {
+    const res = track.residualOverlay;
+    const focusDim = visibleDims[0] < res.dims ? visibleDims[0] : 0;
+    const stripMidY = cssH - 8;
+    ctx.strokeStyle = '#e2e8f0';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(padLeft, stripMidY);
+    ctx.lineTo(padLeft + plotW, stripMidY);
+    ctx.stroke();
+
+    for (let t = 0; t < res.steps; t++) {
+      const sign = res.signs[t * res.dims + focusDim];
+      const x = xForSample(t, res.steps, null);
+      ctx.strokeStyle = sign > 0 ? '#16a34a' : '#ea580c';
+      ctx.lineWidth = 1.3;
+      ctx.beginPath();
+      ctx.moveTo(x, stripMidY);
+      ctx.lineTo(x, sign > 0 ? stripMidY - 5 : stripMidY + 5);
+      ctx.stroke();
+    }
+  }
+
+  // 6. Synchronized vertical playhead cursor
+  const totalSteps = ep.timeline.totalSteps;
+  const playheadFrac =
+    ep.timeline.durationNs > 0
+      ? ep.timeline.stepRelNs[stepIdx] / ep.timeline.durationNs
+      : totalSteps > 1
+        ? stepIdx / (totalSteps - 1)
+        : 0;
+  const playX = padLeft + Math.max(0, Math.min(1, playheadFrac)) * plotW;
+
+  ctx.strokeStyle = '#dc2626';
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.moveTo(playX, 0);
+  ctx.lineTo(playX, cssH);
+  ctx.stroke();
+
+  ctx.restore();
+
+  // Live numeric readout at current playhead
+  if (readout) {
+    const valParts = visibleDims.map((d, di) => {
+      const col = SERIES_COLORS[di % SERIES_COLORS.length];
+      const val = readout.values[d];
+      return `<span style="color:${col};font-weight:600">d${d}=${fmtNum(val)}</span>`;
+    });
+
+    let extraHtml = '';
+    if (readout.omenValues && readout.omenValues.length > 0 && track.lane !== 'omen') {
+      const om0 = readout.omenValues[0];
+      const d0 = visibleDims[0];
+      if (d0 < om0.values.length) {
+        const bandStr =
+          om0.stdBand && d0 < om0.stdBand.length ? `±${fmtNum(om0.stdBand[d0])}` : '';
+        extraHtml += ` <span style="color:#7c3aed">ŷ${d0}=${fmtNum(om0.values[d0])}${bandStr}</span>`;
+      }
+    } else if (readout.omenValues && readout.omenValues.length > 0 && track.lane === 'omen') {
+      const om0 = readout.omenValues[0];
+      const d0 = visibleDims[0];
+      if (om0.stdBand && d0 < om0.stdBand.length) {
+        extraHtml += ` <span style="color:#64748b">±${fmtNum(om0.stdBand[d0])}</span>`;
+      }
+    }
+    if (readout.residualSigns && readout.residualSigns.length > 0) {
+      const rd = visibleDims[0] < readout.residualSigns.length ? visibleDims[0] : 0;
+      const rs = readout.residualSigns[rd];
+      extraHtml += ` <span class="badge">${rs > 0 ? 'Δ²:+1' : 'Δ²:-1'}</span>`;
+    }
+    if (readout.done) {
+      extraHtml += ' <span class="badge badge-done">DONE</span>';
+    }
+    if (readout.truncated) {
+      extraHtml += ' <span class="badge badge-trunc">TRUNC</span>';
+    }
+
+    readoutEl.innerHTML = `${valParts.join(' ')}${extraHtml}`;
+  }
+}
+
+function drawAllPlotsAtStep(ep: InspectedEpisode, stepIdx: number): void {
+  const snap = getSnapshotAtStep(ep, stepIdx);
+  const readoutByTrack = new Map(snap.readouts.map((r) => [r.trackId, r]));
+  for (const entry of plotDomEntries) {
+    drawSinglePlot(ep, entry, stepIdx, readoutByTrack.get(entry.track.id));
+  }
+}
+
+// ── Master Synchronized Playhead Update & Playback Loop ──────────────────────
+
+function setPlayheadStep(stepIdx: number): void {
+  if (!currentEp) return;
+  const maxStep = Math.max(0, currentEp.timeline.totalSteps - 1);
+  currentStep = Math.max(0, Math.min(maxStep, stepIdx));
+
+  const slider = el<HTMLInputElement>('timeline-slider');
+  slider.value = String(currentStep);
+
+  const snap = getSnapshotAtStep(currentEp, currentStep);
+  const readout = el('scrubber-readout');
+  const rawTsPart =
+    snap.rawTimestampNs !== null ? ` · ts=${snap.rawTimestampNs.toString()} ns` : '';
+  readout.innerHTML = `
+    <span><strong>t = ${snap.stepIdx}</strong> / ${maxStep}</span>
+    <span>+${formatDurationNs(snap.relNs)}${esc(rawTsPart)}</span>
+  `;
+
+  // Active event badges in scrubber bar + swimlane highlights
+  const liveEvBox = el('scrubber-events-live');
+  if (snap.activeEvents.length > 0) {
+    liveEvBox.innerHTML =
+      `<span class="mono ns-cell">Active events:</span>` +
+      snap.activeEvents
+        .map(({ trackName, segment }) => {
+          const col = hashLabelColor(segment.label);
+          return `<span class="badge" style="background:${col.bg};color:${col.fg}">${esc(trackName)}: ${esc(segment.label)}</span>`;
+        })
+        .join('');
+    liveEvBox.classList.remove('hidden');
+  } else {
+    liveEvBox.classList.add('hidden');
+  }
+
+  // Update event swimlane playhead cursors & active span highlights
+  const playFrac =
+    currentEp.timeline.durationNs > 0
+      ? snap.relNs / currentEp.timeline.durationNs
+      : maxStep > 0
+        ? currentStep / maxStep
+        : 0;
+  const pctStr = `${(Math.max(0, Math.min(1, playFrac)) * 100).toFixed(3)}%`;
+  for (const ph of eventPlayheadEls) {
+    ph.style.left = pctStr;
+  }
+  for (const sp of eventSpanDomEntries) {
+    const active = sp.isPoint
+      ? snap.relNs === sp.startNs
+      : snap.relNs >= sp.startNs && snap.relNs < sp.endNs;
+    sp.el.classList.toggle('active', active);
+  }
+
+  // Redraw plots & camera synchronously
+  const readoutByTrack = new Map(snap.readouts.map((r) => [r.trackId, r]));
+  for (const entry of plotDomEntries) {
+    drawSinglePlot(currentEp, entry, currentStep, readoutByTrack.get(entry.track.id));
+  }
+  void renderCameraAtStep(currentEp, currentStep);
+}
+
+function pausePlayback(): void {
+  isPlaying = false;
+  if (rafId !== null) {
+    cancelAnimationFrame(rafId);
+    rafId = null;
+  }
+  const btn = document.getElementById('btn-play');
+  if (btn) btn.textContent = '▶ Play';
+}
+
+function startPlayback(): void {
+  if (!currentEp || currentEp.timeline.totalSteps <= 1) return;
+  if (currentStep >= currentEp.timeline.totalSteps - 1) {
+    setPlayheadStep(0);
+  }
+  isPlaying = true;
+  lastFrameWallMs = performance.now();
+  accumNs = 0;
+  el('btn-play').textContent = '⏸ Pause';
+
+  const tick = (nowMs: number) => {
+    if (!isPlaying || !currentEp) return;
+    const dtMs = Math.min(100, Math.max(0, nowMs - lastFrameWallMs));
+    lastFrameWallMs = nowMs;
+
+    const speed = Number(el<HTMLSelectElement>('play-speed').value) || 1;
+    const stepDtNs =
+      currentEp.summary.timebase.dtNs ??
+      (currentEp.timeline.totalSteps > 1 && currentEp.timeline.durationNs > 0
+        ? currentEp.timeline.durationNs / (currentEp.timeline.totalSteps - 1)
+        : 33_333_333);
+
+    accumNs += dtMs * 1_000_000 * speed;
+    if (accumNs >= stepDtNs) {
+      const advance = Math.max(1, Math.floor(accumNs / stepDtNs));
+      accumNs %= stepDtNs;
+      const nextStep = currentStep + advance;
+      if (nextStep >= currentEp.timeline.totalSteps - 1) {
+        setPlayheadStep(currentEp.timeline.totalSteps - 1);
+        pausePlayback();
+        return;
+      }
+      setPlayheadStep(nextStep);
+    }
+
+    rafId = requestAnimationFrame(tick);
+  };
+
+  rafId = requestAnimationFrame(tick);
+}
+
+// ── File Loading & Initialization ────────────────────────────────────────────
+
+function showError(msg: string): void {
+  const box = el('error-box');
+  box.textContent = msg;
+  box.classList.remove('hidden');
+}
+
+function hideAllSections(): void {
+  for (const id of [
+    'error-box',
+    'meta-section',
+    'scrubber-section',
+    'camera-section',
+    'events-section',
+    'plots-section',
+    'block-section',
+  ]) {
+    el(id).classList.add('hidden');
+  }
+}
+
+async function handleFile(file: File): Promise<void> {
+  pausePlayback();
+  hideAllSections();
+  if (currentEp) {
+    await currentEp.close();
+    currentEp = null;
+  }
+
+  const zone = el('drop-zone');
+  zone.classList.remove('drag-over');
+  el('drop-label').textContent = `Inspecting ${file.name} (${formatBytes(file.size)})…`;
+
+  try {
+    const ab = await file.arrayBuffer();
+    const inspected = await inspectEpisodeBuffer(ab, { verifyIdentity: true });
+    currentEp = inspected;
+    currentStep = 0;
+    blockSortKey = 'index';
+    blockSortAsc = true;
+
+    zone.classList.add('compact');
+    el('drop-label').textContent = `${file.name} · ${formatBytes(file.size)} · drop another .wshard to switch`;
+
+    const slider = el<HTMLInputElement>('timeline-slider');
+    slider.min = '0';
+    slider.max = String(Math.max(0, inspected.timeline.totalSteps - 1));
+    slider.value = '0';
+    el('scrubber-section').classList.remove('hidden');
+
+    renderMetadataPanel(inspected);
+    setupCameraSection(inspected);
+    setupEventTracks(inspected);
+    setupPlotCards(inspected);
+    renderBlockInventory(inspected);
+    setPlayheadStep(0);
+  } catch (err) {
+    zone.classList.remove('compact');
+    el('drop-label').textContent =
+      'Drop a .wshard episode or overlay file here — or click to browse';
     showError(err instanceof Error ? err.message : String(err));
   }
 }
 
-// ── Init ─────────────────────────────────────────────────────────────────────
 document.addEventListener('DOMContentLoaded', () => {
-  const zone  = el('drop-zone');
-  const input = el('file-input') as HTMLInputElement;
-  zone.addEventListener('dragover',  e => { e.preventDefault(); zone.classList.add('drag-over'); });
+  const zone = el('drop-zone');
+  const input = el<HTMLInputElement>('file-input');
+
+  zone.addEventListener('dragover', (e) => {
+    e.preventDefault();
+    zone.classList.add('drag-over');
+  });
   zone.addEventListener('dragleave', () => zone.classList.remove('drag-over'));
-  zone.addEventListener('drop', e => { e.preventDefault(); const f = e.dataTransfer?.files[0]; if (f) handleFile(f); });
+  zone.addEventListener('drop', (e) => {
+    e.preventDefault();
+    const f = e.dataTransfer?.files[0];
+    if (f) void handleFile(f);
+  });
   zone.addEventListener('click', () => input.click());
-  input.addEventListener('change', () => { const f = input.files?.[0]; if (f) handleFile(f); });
+  input.addEventListener('change', () => {
+    const f = input.files?.[0];
+    if (f) void handleFile(f);
+  });
+
+  el<HTMLInputElement>('timeline-slider').addEventListener('input', (e) => {
+    pausePlayback();
+    setPlayheadStep(Number((e.target as HTMLInputElement).value));
+  });
+
+  el('btn-first').addEventListener('click', () => {
+    pausePlayback();
+    setPlayheadStep(0);
+  });
+  el('btn-prev').addEventListener('click', () => {
+    pausePlayback();
+    setPlayheadStep(currentStep - 1);
+  });
+  el('btn-play').addEventListener('click', () => {
+    if (isPlaying) pausePlayback();
+    else startPlayback();
+  });
+  el('btn-next').addEventListener('click', () => {
+    pausePlayback();
+    setPlayheadStep(currentStep + 1);
+  });
+  el('btn-last').addEventListener('click', () => {
+    if (!currentEp) return;
+    pausePlayback();
+    setPlayheadStep(currentEp.timeline.totalSteps - 1);
+  });
+
+  window.addEventListener('resize', () => {
+    if (currentEp) drawAllPlotsAtStep(currentEp, currentStep);
+  });
+
+  document.addEventListener('keydown', (e) => {
+    if (!currentEp) return;
+    const tag = (e.target as HTMLElement | null)?.tagName;
+    if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
+    if (e.code === 'Space') {
+      e.preventDefault();
+      if (isPlaying) pausePlayback();
+      else startPlayback();
+    } else if (e.code === 'ArrowLeft') {
+      e.preventDefault();
+      pausePlayback();
+      setPlayheadStep(currentStep - 1);
+    } else if (e.code === 'ArrowRight') {
+      e.preventDefault();
+      pausePlayback();
+      setPlayheadStep(currentStep + 1);
+    } else if (e.code === 'Home') {
+      e.preventDefault();
+      pausePlayback();
+      setPlayheadStep(0);
+    } else if (e.code === 'End') {
+      e.preventDefault();
+      pausePlayback();
+      setPlayheadStep(currentEp.timeline.totalSteps - 1);
+    }
+  });
 });
