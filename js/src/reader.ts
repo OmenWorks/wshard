@@ -22,8 +22,10 @@ import {
   toBufferView,
   toUint8Array,
   decodeUtf8Strict,
+  encodeUtf8,
   SHARD_HEADER_SIZE,
   SHARD_INDEX_ENTRY_SIZE,
+  SHARD_FLAG_HAS_CHECKSUMS,
   MAX_DECOMPRESS_SIZE,
   COMPRESS_ZSTD,
   CONTENT_TYPE_VIDEO,
@@ -38,6 +40,7 @@ import {
   BLOCK_TIME_TIMESTAMPS_NS,
   BLOCK_REWARD,
   BLOCK_DONE,
+  BLOCK_TRUNCATION,
   NS_EVENT,
   dtypeSize,
   parseHeader,
@@ -121,6 +124,104 @@ function validateSafeInteger(v: unknown, field: string): number {
     throw new Error(`Expected safe integer for ${field}, got ${String(v)}`);
   }
   return v;
+}
+
+function compareUtf8Bytes(a: Uint8Array, b: Uint8Array): number {
+  const minLen = Math.min(a.byteLength, b.byteLength);
+  for (let i = 0; i < minLen; i++) {
+    if (a[i] !== b[i]) {
+      return a[i] - b[i];
+    }
+  }
+  return a.byteLength - b.byteLength;
+}
+
+function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.byteLength !== b.byteLength) {
+    return false;
+  }
+  for (let i = 0; i < a.byteLength; i++) {
+    if (a[i] !== b[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Escape a string per glyph SPEC-CANON (with RFC 8785 §3.2.2.2 string escaping):
+ * short forms for `"`, `\`, `\b`, `\f`, `\n`, `\r`, `\t`, `\u00xx` for other C0
+ * controls, raw UTF-8 for all characters >= 0x20, rejecting lone surrogates.
+ */
+function quoteCanonString(s: string): string {
+  let out = '"';
+  for (let i = 0; i < s.length; i++) {
+    const code = s.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      if (i + 1 >= s.length) {
+        throw new Error('Invalid lone high surrogate in canonical JSON string');
+      }
+      const low = s.charCodeAt(i + 1);
+      if (low < 0xdc00 || low > 0xdfff) {
+        throw new Error('Invalid surrogate pair in canonical JSON string');
+      }
+      out += s.slice(i, i + 2);
+      i++;
+      continue;
+    }
+    if (code >= 0xdc00 && code <= 0xdfff) {
+      throw new Error('Invalid lone low surrogate in canonical JSON string');
+    }
+    switch (code) {
+      case 0x22:
+        out += '\\"';
+        break;
+      case 0x5c:
+        out += '\\\\';
+        break;
+      case 0x08:
+        out += '\\b';
+        break;
+      case 0x0c:
+        out += '\\f';
+        break;
+      case 0x0a:
+        out += '\\n';
+        break;
+      case 0x0d:
+        out += '\\r';
+        break;
+      case 0x09:
+        out += '\\t';
+        break;
+      default:
+        if (code < 0x20) {
+          out += '\\u' + code.toString(16).padStart(4, '0');
+        } else {
+          out += s[i];
+        }
+    }
+  }
+  out += '"';
+  return out;
+}
+
+/**
+ * Reconstruct canonical UTF-8 bytes for `meta/identity` (`{"entries":{...},"leaf":"sha256","v":1}`)
+ * with object keys sorted strictly by UTF-8 byte order (glyph SPEC-CANON).
+ */
+function canonicalizeIdentityMeta(entries: Record<string, string>): Buffer {
+  const keyed = Object.keys(entries).map((key) => ({
+    key,
+    utf8: encodeUtf8(key),
+  }));
+  keyed.sort((a, b) => compareUtf8Bytes(a.utf8, b.utf8));
+
+  const pairs = keyed.map(
+    ({ key }) => `${quoteCanonString(key)}:${quoteCanonString(entries[key])}`
+  );
+  const canonJson = `{"entries":{${pairs.join(',')}},"leaf":"sha256","v":1}`;
+  return encodeUtf8(canonJson);
 }
 
 function parseIdentityMeta(bytes: Uint8Array): IdentityMeta {
@@ -564,18 +665,6 @@ export class WShardReader {
         throw new Error(`Block "${entry.name}" dataOffset exceeds safe integer range`);
       }
 
-      // Memory exhaustion guards (SECURITY.md)
-      if (entry.origSize > maxDecompBig) {
-        throw new Error(
-          `Block "${entry.name}" origSize (${entry.origSize}) exceeds MAX_DECOMPRESS_SIZE (${MAX_DECOMPRESS_SIZE})`
-        );
-      }
-      if (entry.diskSize > maxDecompBig) {
-        throw new Error(
-          `Block "${entry.name}" diskSize (${entry.diskSize}) exceeds MAX_DECOMPRESS_SIZE (${MAX_DECOMPRESS_SIZE})`
-        );
-      }
-
       // Validate compression flags & uncompressed size invariant
       const codec = resolveEntryCompression(entry, this.compressionDefault);
       if (codec === 'none' && entry.diskSize !== entry.origSize) {
@@ -587,6 +676,22 @@ export class WShardReader {
         throw new Error(
           `Video block "${entry.name}" must be stored uncompressed (ContentTypeVideo)`
         );
+      }
+
+      // Memory exhaustion guards (SECURITY.md): enforce MAX_DECOMPRESS_SIZE on compressed
+      // blocks at index time, while allowing >1 GiB uncompressed blocks (e.g. ContentTypeVideo)
+      // to open cleanly for seek-only GOP reads (full-block readBlock() remains capped).
+      if (codec !== 'none') {
+        if (entry.origSize > maxDecompBig) {
+          throw new Error(
+            `Block "${entry.name}" origSize (${entry.origSize}) exceeds MAX_DECOMPRESS_SIZE (${MAX_DECOMPRESS_SIZE})`
+          );
+        }
+        if (entry.diskSize > maxDecompBig) {
+          throw new Error(
+            `Block "${entry.name}" diskSize (${entry.diskSize}) exceeds MAX_DECOMPRESS_SIZE (${MAX_DECOMPRESS_SIZE})`
+          );
+        }
       }
 
       if (entry.diskSize > 0n) {
@@ -883,6 +988,11 @@ export class WShardReader {
 
     const identBytes = await this.readBlock(BLOCK_META_IDENTITY);
     const identMeta = parseIdentityMeta(identBytes);
+    const expectedCanon = canonicalizeIdentityMeta(identMeta.entries);
+    if (!bytesEqual(identBytes, expectedCanon)) {
+      throw new Error('meta/identity is not canonical JSON');
+    }
+
     const actualLeaves: Record<string, string> = {};
 
     for (const entry of this.entries) {
@@ -893,7 +1003,10 @@ export class WShardReader {
 
     const allNames = Array.from(
       new Set([...Object.keys(identMeta.entries), ...Object.keys(actualLeaves)])
-    ).sort();
+    )
+      .map((name) => ({ name, utf8: encodeUtf8(name) }))
+      .sort((a, b) => compareUtf8Bytes(a.utf8, b.utf8))
+      .map((x) => x.name);
 
     for (const name of allNames) {
       if (identMeta.entries[name] !== actualLeaves[name]) {
@@ -923,6 +1036,7 @@ export class WShardReader {
 
     const rewards = this.hasBlock(BLOCK_REWARD) ? await this.getReward() : null;
     const terminations = this.hasBlock(BLOCK_DONE) ? await this.getDone() : null;
+    const truncations = this.hasBlock(BLOCK_TRUNCATION) ? await this.getTruncation() : null;
     const ticks = this.hasBlock(BLOCK_TIME_TICKS) ? await this.getTimeTicks() : null;
     const timestampsNs = this.hasBlock(BLOCK_TIME_TIMESTAMPS_NS)
       ? await this.getTimeTimestampsNs()
@@ -943,6 +1057,7 @@ export class WShardReader {
       events: { ...this._events },
       rewards,
       terminations,
+      truncations,
       ticks,
       timestampsNs,
     };
@@ -1005,13 +1120,17 @@ export class WShardReader {
       throw new Error(`Block not found: ${name}`);
     }
 
-    const diskSize = Number(entry.diskSize);
-    const origSize = Number(entry.origSize);
-    if (origSize > MAX_DECOMPRESS_SIZE) {
+    if (
+      entry.origSize > BigInt(MAX_DECOMPRESS_SIZE) ||
+      entry.diskSize > BigInt(MAX_DECOMPRESS_SIZE)
+    ) {
       throw new Error(
-        `Block "${name}" origSize ${origSize} exceeds MAX_DECOMPRESS_SIZE (${MAX_DECOMPRESS_SIZE})`
+        `Block "${name}" origSize ${entry.origSize} exceeds MAX_DECOMPRESS_SIZE (${MAX_DECOMPRESS_SIZE})`
       );
     }
+
+    const diskSize = Number(entry.diskSize);
+    const origSize = Number(entry.origSize);
 
     const rawData = this.readRawSlice(Number(entry.dataOffset), diskSize);
     const codec = resolveEntryCompression(entry, this.compressionDefault);
@@ -1024,7 +1143,9 @@ export class WShardReader {
       uncompressed = rawData;
     }
 
-    if (entry.checksum !== 0) {
+    const hasChecksumsFlag =
+      this.header !== null && (this.header.flags & SHARD_FLAG_HAS_CHECKSUMS) !== 0;
+    if (hasChecksumsFlag || entry.checksum !== 0) {
       const actual = crc32C(uncompressed);
       if (actual !== entry.checksum) {
         throw new Error(
@@ -1084,14 +1205,26 @@ export class WShardReader {
       );
     }
 
-    const totalLen = Number(entry.origSize);
-    if (byteOffset > totalLen || byteLen > totalLen - byteOffset) {
+    const totalLen = entry.origSize;
+    const reqOff = BigInt(byteOffset);
+    const reqLen = BigInt(byteLen);
+    if (reqOff > totalLen || reqLen > totalLen - reqOff) {
       throw new RangeError(
         `Video range [${byteOffset}, ${byteOffset + byteLen}) exceeds "${sigBlockName}" size ${totalLen}`
       );
     }
+    if (byteLen > MAX_DECOMPRESS_SIZE) {
+      throw new Error(
+        `Video range length ${byteLen} exceeds MAX_DECOMPRESS_SIZE (${MAX_DECOMPRESS_SIZE})`
+      );
+    }
 
-    return this.readRawSlice(Number(entry.dataOffset) + byteOffset, byteLen);
+    const absStart = entry.dataOffset + reqOff;
+    if (absStart > MAX_SAFE_BIGINT) {
+      throw new RangeError(`Video range offset ${absStart} exceeds safe integer range`);
+    }
+
+    return this.readRawSlice(Number(absStart), byteLen);
   }
 
   /**
@@ -1170,7 +1303,7 @@ export class WShardReader {
   }
 
   // ============================================================
-  // Control accessors (`reward` / `done`, plus optional variants)
+  // Control accessors (`reward` / `done` / `truncation`, plus optional variants)
   // ============================================================
 
   hasReward(): boolean {
@@ -1179,6 +1312,10 @@ export class WShardReader {
 
   hasDone(): boolean {
     return this.hasBlock(BLOCK_DONE);
+  }
+
+  hasTruncation(): boolean {
+    return this.hasBlock(BLOCK_TRUNCATION);
   }
 
   async getReward(): Promise<number[]> {
@@ -1203,6 +1340,18 @@ export class WShardReader {
       return null;
     }
     return this.getDone();
+  }
+
+  async getTruncation(): Promise<boolean[]> {
+    const data = await this.readBlock(BLOCK_TRUNCATION);
+    return decodeBool(data);
+  }
+
+  async getTruncationOrNull(): Promise<boolean[] | null> {
+    if (!this.hasBlock(BLOCK_TRUNCATION)) {
+      return null;
+    }
+    return this.getTruncation();
   }
 
   // ============================================================

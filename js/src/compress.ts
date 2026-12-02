@@ -65,6 +65,206 @@ export function hasZstdSupport(): boolean {
   return zstdModule !== null;
 }
 
+export const ZSTD_MAGIC = 0xfd2fb528;
+const ZSTD_MAX_BLOCK_SIZE = 128 * 1024; // 128 KiB per RFC 8878 §3.1.1.2
+
+/**
+ * Parsed RFC 8878 §3.1.1.1 Zstandard frame header & validated single-frame layout.
+ */
+export interface ZstdFrameHeader {
+  frameContentSize: bigint;
+  singleSegment: boolean;
+  contentChecksum: boolean;
+  dictionaryId: number;
+  windowSize: bigint;
+  headerSize: number;
+  frameByteLength: number;
+}
+
+/**
+ * Strict RFC 8878 §3.1.1.1–3.1.1.2 Zstandard single-frame parser.
+ *
+ * Validates magic `0xFD2FB528` (LE), `Frame_Header_Descriptor` (reserved bit == 0,
+ * `FCS_Field_Size`, `Single_Segment_Flag`, `Dictionary_ID_Flag`), requires explicit
+ * `Frame_Content_Size <= MAX_DECOMPRESS_SIZE`, bounds `Window_Size <= MAX_DECOMPRESS_SIZE`,
+ * and walks 3-byte block headers to reject truncated blocks, RLE/raw size overflows,
+ * and concatenated multi-frame / trailing-garbage inputs BEFORE invoking WASM.
+ */
+export function parseZstdFrameHeader(input: Uint8Array): ZstdFrameHeader {
+  const u8 = toUint8Array(input);
+  const len = u8.byteLength;
+  if (len < 5) {
+    throw new Error(`Zstd frame: input too short (${len} bytes < 5)`);
+  }
+
+  const magic = readU32LE(u8, 0);
+  if (magic !== ZSTD_MAGIC) {
+    throw new Error(
+      `Zstd frame: invalid magic 0x${magic.toString(16).padStart(8, '0')} (expected 0xfd2fb528)`
+    );
+  }
+
+  const fhd = u8[4];
+  if ((fhd & 0x08) !== 0) {
+    throw new Error(
+      `Zstd frame: reserved bit set in Frame_Header_Descriptor (0x${fhd.toString(16).padStart(2, '0')})`
+    );
+  }
+
+  const fcsFlag = (fhd >>> 6) & 0x03;
+  const singleSegment = ((fhd >>> 5) & 0x01) !== 0;
+  const contentChecksum = ((fhd >>> 2) & 0x01) !== 0;
+  const dictionaryIdFlag = fhd & 0x03;
+
+  let pos = 5;
+  let windowSize = 0n;
+
+  if (!singleSegment) {
+    if (pos >= len) {
+      throw new Error('Zstd frame: truncated Window_Descriptor');
+    }
+    const wd = u8[pos++];
+    const exponent = wd >>> 3;
+    const mantissa = wd & 0x07;
+    const windowBase = 1n << BigInt(10 + exponent);
+    windowSize = windowBase + (windowBase >> 3n) * BigInt(mantissa);
+    if (windowSize > BigInt(MAX_DECOMPRESS_SIZE)) {
+      throw new Error(
+        `Zstd frame: Window_Size (${windowSize}) exceeds MAX_DECOMPRESS_SIZE (${MAX_DECOMPRESS_SIZE})`
+      );
+    }
+  }
+
+  const didFieldSize =
+    dictionaryIdFlag === 0
+      ? 0
+      : dictionaryIdFlag === 1
+        ? 1
+        : dictionaryIdFlag === 2
+          ? 2
+          : 4;
+  if (pos + didFieldSize > len) {
+    throw new Error('Zstd frame: truncated Dictionary_ID');
+  }
+  let dictionaryId = 0;
+  if (didFieldSize === 1) {
+    dictionaryId = u8[pos];
+  } else if (didFieldSize === 2) {
+    dictionaryId = u8[pos] | (u8[pos + 1] << 8);
+  } else if (didFieldSize === 4) {
+    dictionaryId = readU32LE(u8, pos);
+  }
+  pos += didFieldSize;
+
+  const fcsFieldSize =
+    fcsFlag === 0
+      ? singleSegment
+        ? 1
+        : 0
+      : fcsFlag === 1
+        ? 2
+        : fcsFlag === 2
+          ? 4
+          : 8;
+  if (fcsFieldSize === 0) {
+    throw new Error(
+      'Zstd frame: missing Frame_Content_Size in header (unknown-size streaming frames are rejected)'
+    );
+  }
+  if (pos + fcsFieldSize > len) {
+    throw new Error('Zstd frame: truncated Frame_Content_Size');
+  }
+
+  let frameContentSize: bigint;
+  if (fcsFieldSize === 1) {
+    frameContentSize = BigInt(u8[pos]);
+  } else if (fcsFieldSize === 2) {
+    frameContentSize = BigInt(u8[pos] | (u8[pos + 1] << 8)) + 256n;
+  } else if (fcsFieldSize === 4) {
+    frameContentSize = BigInt(readU32LE(u8, pos));
+  } else {
+    frameContentSize = new DataView(u8.buffer, u8.byteOffset + pos, 8).getBigUint64(0, true);
+  }
+  pos += fcsFieldSize;
+
+  if (singleSegment) {
+    windowSize = frameContentSize;
+  }
+
+  if (frameContentSize > BigInt(MAX_DECOMPRESS_SIZE)) {
+    throw new Error(
+      `Zstd frame: Frame_Content_Size (${frameContentSize}) exceeds MAX_DECOMPRESS_SIZE (${MAX_DECOMPRESS_SIZE})`
+    );
+  }
+
+  const headerSize = pos;
+
+  // Walk RFC 8878 §3.1.1.2 3-byte block headers to verify exact single-frame termination
+  let rawOrRleOutBytes = 0n;
+  while (true) {
+    if (pos + 3 > len) {
+      throw new Error('Zstd frame: truncated block header');
+    }
+    const bh = u8[pos] | (u8[pos + 1] << 8) | (u8[pos + 2] << 16);
+    pos += 3;
+
+    const lastBlock = (bh & 0x01) !== 0;
+    const blockType = (bh >>> 1) & 0x03;
+    const blockSize = bh >>> 3;
+
+    if (blockType === 3) {
+      throw new Error('Zstd frame: invalid reserved block type 3');
+    }
+    if (blockSize > ZSTD_MAX_BLOCK_SIZE) {
+      throw new Error(
+        `Zstd frame: block size ${blockSize} exceeds 128 KiB maximum (${ZSTD_MAX_BLOCK_SIZE})`
+      );
+    }
+
+    const diskPayloadBytes = blockType === 1 ? 1 : blockSize;
+    if (pos + diskPayloadBytes > len) {
+      throw new Error('Zstd frame: truncated block payload');
+    }
+
+    if (blockType === 0 || blockType === 1) {
+      rawOrRleOutBytes += BigInt(blockSize);
+      if (rawOrRleOutBytes > frameContentSize) {
+        throw new Error(
+          `Zstd frame: uncompressed block size (${rawOrRleOutBytes}) exceeds Frame_Content_Size (${frameContentSize})`
+        );
+      }
+    }
+
+    pos += diskPayloadBytes;
+    if (lastBlock) {
+      break;
+    }
+  }
+
+  if (contentChecksum) {
+    if (pos + 4 > len) {
+      throw new Error('Zstd frame: truncated Content_Checksum');
+    }
+    pos += 4;
+  }
+
+  if (pos !== len) {
+    throw new Error(
+      `Zstd frame: concatenated multi-frame or trailing bytes after frame end (${pos} != ${len})`
+    );
+  }
+
+  return {
+    frameContentSize,
+    singleSegment,
+    contentChecksum,
+    dictionaryId,
+    windowSize,
+    headerSize,
+    frameByteLength: pos,
+  };
+}
+
 function validateDecompressSize(origSize: number, codec: string): void {
   if (!Number.isInteger(origSize) || origSize < 0 || origSize > MAX_DECOMPRESS_SIZE) {
     throw new Error(
@@ -190,9 +390,16 @@ export class Compressor {
       throw new Error(`Zstd decompress: empty input for expected origSize ${origSize}`);
     }
 
+    const u8 = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+    const frameHeader = parseZstdFrameHeader(u8);
+    if (frameHeader.frameContentSize !== BigInt(origSize)) {
+      throw new Error(
+        `Zstd frame content size mismatch: got ${frameHeader.frameContentSize}, expected ${origSize}`
+      );
+    }
+
     let decompressed: Uint8Array;
     try {
-      const u8 = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
       decompressed = zstdModule.decompress(u8);
     } catch (e) {
       throw new Error(`Failed to decompress zstd data: ${e}`);
@@ -320,6 +527,9 @@ export function shouldCompress(
 // ============================================================
 
 const LZ4_MIN_MATCH = 4;
+const LZ4_MIN_INPUT_SIZE = 16;
+const LZ4_MFLIMIT = 12;
+const LZ4_LAST_LITERALS = 8;
 const LZ4_MAX_MATCH_DISTANCE = 65535;
 const LZ4_HASH_LOG = 12;
 const LZ4_HASH_SIZE = 1 << LZ4_HASH_LOG;
@@ -340,34 +550,29 @@ function lz4Hash(data: Uint8Array, pos: number): number {
 }
 
 function lz4StoreLiterals(src: Uint8Array): Buffer {
-  const dst: number[] = [];
   const len = src.byteLength;
+  const extBytes = len >= 15 ? Math.floor((len - 15) / 255) + 1 : 0;
+  const out = allocBytes(1 + extBytes + len);
 
-  const token = Math.min(len, 15) << 4;
-  dst.push(token);
-
+  let pos = 0;
+  out[pos++] = Math.min(len, 15) << 4;
   if (len >= 15) {
     let remaining = len - 15;
     while (remaining >= 255) {
-      dst.push(255);
+      out[pos++] = 255;
       remaining -= 255;
     }
-    dst.push(remaining);
+    out[pos++] = remaining;
   }
-
-  for (let i = 0; i < len; i++) {
-    dst.push(src[i]);
-  }
-
-  const out = allocBytes(dst.length);
-  for (let i = 0; i < dst.length; i++) {
-    out[i] = dst[i];
-  }
+  out.set(src, pos);
   return out;
 }
 
 /**
- * LZ4 block compression matching Go's pierrec/lz4/v4 block format.
+ * LZ4 block compression matching Go's pierrec/lz4/v4 and C lz4.block format.
+ * Always emits a valid LZ4 block stream (using literal-only encoding when
+ * input is incompressible) so `lz4DecompressBlock(lz4CompressBlock(x), x.length)`
+ * roundtrips unconditionally.
  */
 export function lz4CompressBlock(srcInput: Uint8Array): Buffer {
   const src = toUint8Array(srcInput);
@@ -375,17 +580,19 @@ export function lz4CompressBlock(srcInput: Uint8Array): Buffer {
     return allocBytes(0);
   }
 
-  if (src.byteLength < LZ4_MIN_MATCH) {
+  if (src.byteLength < LZ4_MIN_INPUT_SIZE) {
     return lz4StoreLiterals(src);
   }
 
   const dst: number[] = [];
   const hashTable = new Int32Array(LZ4_HASH_SIZE).fill(-1);
 
+  const searchLimit = src.byteLength - LZ4_MFLIMIT;
+  const matchLimit = src.byteLength - LZ4_LAST_LITERALS;
   let srcPos = 0;
   let anchor = 0;
 
-  while (srcPos <= src.byteLength - LZ4_MIN_MATCH) {
+  while (srcPos <= searchLimit) {
     const h = lz4Hash(src, srcPos);
     const ref = hashTable[h];
     hashTable[h] = srcPos;
@@ -399,7 +606,7 @@ export function lz4CompressBlock(srcInput: Uint8Array): Buffer {
 
       let matchLen = LZ4_MIN_MATCH;
       while (
-        srcPos + matchLen < src.byteLength &&
+        srcPos + matchLen < matchLimit &&
         src[ref + matchLen] === src[srcPos + matchLen]
       ) {
         matchLen++;
@@ -442,6 +649,10 @@ export function lz4CompressBlock(srcInput: Uint8Array): Buffer {
     }
   }
 
+  if (anchor === 0) {
+    return lz4StoreLiterals(src);
+  }
+
   const literalLen = src.byteLength - anchor;
   if (literalLen > 0) {
     const token = Math.min(literalLen, 15) << 4;
@@ -461,8 +672,10 @@ export function lz4CompressBlock(srcInput: Uint8Array): Buffer {
     }
   }
 
-  if (dst.length >= src.byteLength) {
-    return toBufferView(src);
+  const literalOnlyLen =
+    1 + (src.byteLength >= 15 ? Math.floor((src.byteLength - 15) / 255) + 1 : 0) + src.byteLength;
+  if (dst.length > literalOnlyLen) {
+    return lz4StoreLiterals(src);
   }
 
   const out = allocBytes(dst.length);
@@ -496,8 +709,21 @@ export function lz4DecompressBlock(srcInput: Uint8Array, dstSize: number): Buffe
     throw new Error(`LZ4: empty input buffer for expected dstSize ${dstSize}`);
   }
 
-  const dst = allocBytes(dstSize);
   const srcLen = src.byteLength;
+  let dst = allocBytes(Math.min(dstSize, Math.max(srcLen * 8, 65536)));
+  const ensureDstCapacity = (needed: number): void => {
+    if (needed <= dst.byteLength) {
+      return;
+    }
+    let nextCap = dst.byteLength;
+    while (nextCap < needed) {
+      nextCap = Math.min(dstSize, nextCap * 2);
+    }
+    const grown = allocBytes(nextCap);
+    grown.set(dst.subarray(0, dstPos), 0);
+    dst = grown;
+  };
+
   let srcPos = 0;
   let dstPos = 0;
 
@@ -534,6 +760,7 @@ export function lz4DecompressBlock(srcInput: Uint8Array, dstSize: number): Buffe
     }
 
     if (literalLen > 0) {
+      ensureDstCapacity(dstPos + literalLen);
       dst.set(src.subarray(srcPos, srcPos + literalLen), dstPos);
       srcPos += literalLen;
       dstPos += literalLen;
@@ -577,6 +804,7 @@ export function lz4DecompressBlock(srcInput: Uint8Array, dstSize: number): Buffe
       );
     }
 
+    ensureDstCapacity(dstPos + actualMatchLen);
     const matchPos = dstPos - offset;
     // Byte-by-byte copy preserves overlapping RLE match semantics (offset < actualMatchLen)
     for (let i = 0; i < actualMatchLen; i++) {
