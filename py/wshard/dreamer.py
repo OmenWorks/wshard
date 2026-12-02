@@ -69,10 +69,9 @@ def load_dreamer(
     Returns:
         Episode with loaded data
     """
-    # Load NPZ
+    # Load NPZ (allow_pickle=False prevents arbitrary code execution on untrusted files)
     if isinstance(path_or_file, (str, Path)):
         path = Path(path_or_file)
-        npz = np.load(path, allow_pickle=True)
         if uuid is None:
             # Try to extract from filename: {timestamp}-{uuid}-{succ}-{length}.npz
             parts = path.stem.split("-")
@@ -80,9 +79,17 @@ def load_dreamer(
                 uuid = parts[1]
             else:
                 uuid = path.stem
+        npz_cm = np.load(path, allow_pickle=False)
     else:
-        npz = np.load(path_or_file, allow_pickle=True)
         uuid = uuid or "unknown"
+        npz_cm = np.load(path_or_file, allow_pickle=False)
+
+    with npz_cm as npz:
+        return _load_dreamer_npz(npz, uuid)
+
+
+def _load_dreamer_npz(npz, uuid: str) -> Episode:
+    """Parse an already-opened DreamerV3 NPZ archive into an Episode."""
 
     # Determine episode length
     length = 0

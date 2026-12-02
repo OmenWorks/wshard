@@ -141,15 +141,21 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         print(f"error: failed to load {path}: {exc}", file=sys.stderr)
         return 1
 
-    # Re-read raw data for on-disk block sizes.
+    # Re-read raw data for on-disk block sizes and complete block inventory.
     with open(path, "rb") as fh:
         raw = fh.read()
 
     try:
-        hdr = _read_header(raw)
-        entries = _read_index_entries(raw, hdr)
-        named_entries = _resolve_names(raw, hdr, entries)
-        # Build lookup: name -> entry
+        from wshard.wshard import (
+            HEADER_SIZE as _WS_HDR_SIZE,
+            INDEX_ENTRY_SIZE as _WS_ES,
+            _parse_and_validate_header,
+            _parse_and_validate_entries,
+        )
+        hdr = _parse_and_validate_header(raw[:_WS_HDR_SIZE], len(raw), expected_role=None)
+        idx_end = _WS_HDR_SIZE + hdr["entry_count"] * _WS_ES
+        st = raw[hdr["string_table_offset"] : hdr["data_section_offset"]]
+        named_entries = _parse_and_validate_entries(raw[_WS_HDR_SIZE:idx_end], st, hdr, len(raw))
         entry_by_name = {n: e for n, e in named_entries}
     except Exception:
         entry_by_name = {}
@@ -163,6 +169,14 @@ def cmd_inspect(args: argparse.Namespace) -> int:
     print(f"episode id : {ep.id!r}")
     print(f"env id     : {ep.env_id!r}")
     print(f"length     : {ep.length} timesteps")
+    if "meta/identity" in entry_by_name:
+        try:
+            from wshard import episode_identity
+            print(f"identity   : {episode_identity(path)}")
+        except Exception:
+            pass
+    if ep.provenance is not None:
+        print(f"provenance : run_id={ep.provenance.run_id!r} epoch={ep.provenance.epoch}")
     print()
 
     col_w = (44, 8, 24, 10, 12)
@@ -175,6 +189,8 @@ def cmd_inspect(args: argparse.Namespace) -> int:
     )
     print(header_row)
     print("-" * (sum(col_w) + 4 * 2))
+
+    printed: set[str] = set()
 
     def _entry_info(block_name: str):
         e = entry_by_name.get(block_name)
@@ -193,10 +209,8 @@ def cmd_inspect(args: argparse.Namespace) -> int:
             return ch.dtype.name.lower()
         return str(ch.dtype)
 
-    def _print_channel(block_prefix: str, name: str, ch) -> None:
-        full_block = f"{block_prefix}{name}"
-        dtype  = _fmt_dtype(ch)
-        shape  = _fmt_shape(ch)
+    def _print_row(full_block: str, dtype: str, shape: str) -> None:
+        printed.add(full_block)
         comp, disk = _entry_info(full_block)
         print(
             f"{full_block:{col_w[0]}s}"
@@ -205,6 +219,9 @@ def cmd_inspect(args: argparse.Namespace) -> int:
             f"  {comp:{col_w[3]}s}"
             f"  {disk:>{col_w[4]}s}"
         )
+
+    def _print_channel(block_prefix: str, name: str, ch) -> None:
+        _print_row(f"{block_prefix}{name}", _fmt_dtype(ch), _fmt_shape(ch))
 
     for name, ch in sorted(ep.observations.items()):
         _print_channel("signal/", name, ch)
@@ -215,22 +232,36 @@ def cmd_inspect(args: argparse.Namespace) -> int:
     if ep.terminations is not None:
         _print_channel("", "done", ep.terminations)
     if ep.truncations is not None:
-        _print_channel("", "truncations", ep.truncations)
+        _print_channel("", "truncation", ep.truncations)
 
-    # Print meta blocks that won't show up through channels
-    meta_blocks = sorted(n for n in entry_by_name if n.startswith("meta/") or n.startswith("time/"))
-    for block_name in meta_blocks:
-        e = entry_by_name[block_name]
-        is_comp = bool(e["flags"] & _BLOCK_FLAG_COMPRESSED)
-        comp = "yes" if is_comp else "no"
-        disk = f"{e['disk_size']:,}"
-        print(
-            f"{block_name:{col_w[0]}s}"
-            f"  {'(meta)':{col_w[1]}s}"
-            f"  {'':{col_w[2]}s}"
-            f"  {comp:{col_w[3]}s}"
-            f"  {disk:>{col_w[4]}s}"
-        )
+    # Prediction, uncertainty, and residual lanes
+    for ch_id in sorted(ep.omens):
+        for model_id in sorted(ep.omens[ch_id]):
+            _print_channel("", f"omen/{ch_id}/{model_id}", ep.omens[ch_id][model_id])
+    for ch_id in sorted(ep.uncerts):
+        for model_id in sorted(ep.uncerts[ch_id]):
+            for utype in sorted(ep.uncerts[ch_id][model_id]):
+                _print_channel(
+                    "",
+                    f"uncert/{ch_id}/{model_id}/{utype}",
+                    ep.uncerts[ch_id][model_id][utype],
+                )
+    for ch_id in sorted(ep.residuals):
+        res = ep.residuals[ch_id]
+        block_name = f"residual/{ch_id}/{res.type}"
+        _print_row(block_name, "bits", f"{len(res.data)}B")
+
+    # Time, event, meta, and any remaining blocks (index/*, meta/overlay, etc.)
+    for prefix, tag in (
+        ("time/", "(time)"),
+        ("event/", "(event)"),
+        ("meta/", "(meta)"),
+    ):
+        for block_name in sorted(n for n in entry_by_name if n.startswith(prefix) and n not in printed):
+            _print_row(block_name, tag, "")
+
+    for block_name in sorted(n for n in entry_by_name if n not in printed):
+        _print_row(block_name, "(blob)", "")
 
     return 0
 
@@ -240,6 +271,16 @@ def cmd_inspect(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 
 def cmd_verify(args: argparse.Namespace) -> int:
+    from wshard.wshard import (
+        HEADER_SIZE as _WS_HDR_SIZE,
+        INDEX_ENTRY_SIZE as _WS_ES,
+        _parse_and_validate_header,
+        _parse_and_validate_entries,
+        _resolve_block_compression,
+        _verify_identity_from_blocks,
+    )
+    from wshard.compress import decompress as _ws_decompress, MAX_DECOMPRESS_SIZE
+
     path = Path(args.path)
     if not path.exists():
         print(f"error: file not found: {path}", file=sys.stderr)
@@ -248,9 +289,9 @@ def cmd_verify(args: argparse.Namespace) -> int:
     with open(path, "rb") as fh:
         raw = fh.read()
 
-    # Parse header
+    # Parse & validate header against SECURITY.md limits
     try:
-        hdr = _read_header(raw)
+        hdr = _parse_and_validate_header(raw[:_WS_HDR_SIZE], len(raw), expected_role=None)
     except ValueError as exc:
         print(f"FAIL  header: {exc}", file=sys.stderr)
         return 1
@@ -259,58 +300,50 @@ def cmd_verify(args: argparse.Namespace) -> int:
           f"entries={hdr['entry_count']}  file={len(raw):,} bytes")
 
     try:
-        entries = _read_index_entries(raw, hdr)
-        named   = _resolve_names(raw, hdr, entries)
+        idx_end = _WS_HDR_SIZE + hdr["entry_count"] * _WS_ES
+        st = raw[hdr["string_table_offset"] : hdr["data_section_offset"]]
+        named = _parse_and_validate_entries(raw[_WS_HDR_SIZE:idx_end], st, hdr, len(raw))
     except Exception as exc:
         print(f"FAIL  index: {exc}", file=sys.stderr)
         return 1
 
-    # CRC32C is on the *uncompressed* (logical) block bytes.
-    # We must decompress to validate — or skip blocks with checksum==0.
-    # The existing reader (load_wshard) validates CRC during decompression,
-    # so delegate to it for the integrity path.  That means we need to
-    # decompress each block here too.
     import crc32c as _crc32c
 
-    # Lazy decompressors
-    def _decompress(block_data: bytes, e: dict) -> bytes:
-        flags    = e["flags"]
-        disk_sz  = e["disk_size"]
-        orig_sz  = int(e["orig_size"])
-
-        if not (flags & _BLOCK_FLAG_COMPRESSED) or disk_sz == orig_sz:
-            return block_data  # Uncompressed
-
-        if flags & _BLOCK_FLAG_LZ4:
-            import lz4.frame as _lz4f
-            return _lz4f.decompress(block_data)
-        else:
-            # ZSTD (default compressed path)
-            import zstandard as _zstd
-            ctx = _zstd.ZstdDecompressor()
-            return ctx.decompress(block_data, max_length=orig_sz)
-
+    compression_default = hdr["compression_default"]
     failures = 0
     checked  = 0
+    decoded_blocks: dict[str, bytes] = {}
+    need_identity = bool(getattr(args, "identity", False) or getattr(args, "expected", None))
 
     for name, e in named:
         off      = int(e["data_offset"])
         disk_sz  = int(e["disk_size"])
+        orig_sz  = int(e["orig_size"])
         checksum = e["checksum"]
 
         block_disk = raw[off : off + disk_sz]
 
-        # Decompress so we can hash the logical payload
+        # Decompress using flags (and header compression_default fallback)
         try:
-            logical = _decompress(block_disk, e)
+            comp_type = _resolve_block_compression(e["flags"], compression_default, name)
+            if comp_type is not None:
+                if orig_sz > MAX_DECOMPRESS_SIZE:
+                    raise ValueError(
+                        f"orig_size {orig_sz} exceeds MAX_DECOMPRESS_SIZE ({MAX_DECOMPRESS_SIZE})"
+                    )
+                logical = _ws_decompress(block_disk, orig_sz, comp_type)
+            else:
+                logical = block_disk
         except Exception as exc:
             print(f"FAIL  {name!r}: decompress error: {exc}")
             failures += 1
             checked  += 1
             continue
 
+        if need_identity:
+            decoded_blocks[name] = logical
+
         if checksum == 0:
-            # No checksum stored — skip CRC check but count it
             checked += 1
             continue
 
@@ -341,6 +374,20 @@ def cmd_verify(args: argparse.Namespace) -> int:
         else:
             failures += hash_failures
             print(f"STRICT FAIL  {hash_failures} name hash(es) invalid")
+
+    # --identity / --expected: cryptographic meta/identity verification
+    if need_identity:
+        if failures > 0 and len(decoded_blocks) != len(named):
+            print("IDENTITY FAIL  cannot verify identity after block decode errors", file=sys.stderr)
+            return 1
+        try:
+            verified_id = _verify_identity_from_blocks(
+                decoded_blocks, expected=getattr(args, "expected", None)
+            )
+            print(f"IDENTITY OK  {verified_id}")
+        except ValueError as exc:
+            print(f"IDENTITY FAIL  {exc}", file=sys.stderr)
+            failures += 1
 
     return 0 if failures == 0 else 1
 
@@ -464,30 +511,39 @@ def cmd_export(args: argparse.Namespace) -> int:
 _REQUIRED_DEPS = ["numpy", "crc32c", "xxhash", "zstandard", "lz4"]
 _OPTIONAL_DEPS = ["ml_dtypes", "h5py", "torch", "pyarrow"]
 
-# Mapping from install name -> importable name (where they differ)
-_IMPORT_NAME = {
-    "zstandard": "zstandard",
-    "lz4":       "lz4",
-    "xxhash":    "xxhash",
-    "crc32c":    "crc32c",
-    "ml_dtypes": "ml_dtypes",
+# Mapping from display name -> (distribution name, importable module name)
+_DEP_NAMES = {
+    "numpy":     ("numpy", "numpy"),
+    "crc32c":    ("crc32c", "crc32c"),
+    "xxhash":    ("xxhash", "xxhash"),
+    "zstandard": ("zstandard", "zstandard"),
+    "lz4":       ("lz4", "lz4.block"),
+    "ml_dtypes": ("ml-dtypes", "ml_dtypes"),
+    "h5py":      ("h5py", "h5py"),
+    "torch":     ("torch", "torch"),
+    "pyarrow":   ("pyarrow", "pyarrow"),
 }
 
 
 def _get_version(pkg: str) -> str | None:
-    """Return installed version string, or None if not importable."""
+    """Return installed version string only if the module is actually importable."""
+    dist_name, import_name = _DEP_NAMES.get(pkg, (pkg, pkg))
+    try:
+        mod = __import__(import_name, fromlist=["__name__"])
+    except ImportError:
+        return None
+    try:
+        from importlib.metadata import version
+        return version(dist_name)
+    except Exception:
+        pass
     try:
         from importlib.metadata import version
         return version(pkg)
     except Exception:
         pass
-    # Try import-based version attr
-    import_name = _IMPORT_NAME.get(pkg, pkg)
-    try:
-        mod = __import__(import_name)
-        return getattr(mod, "__version__", "installed (version unknown)")
-    except ImportError:
-        return None
+    top_mod = sys.modules.get(import_name.split(".")[0], mod)
+    return getattr(top_mod, "__version__", "installed (version unknown)")
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
@@ -592,6 +648,14 @@ def _build_parser() -> argparse.ArgumentParser:
     p_verify.add_argument(
         "--strict", action="store_true",
         help="Also re-hash all xxHash64 block-name entries against the stored index values",
+    )
+    p_verify.add_argument(
+        "--identity", action="store_true",
+        help="Also verify cryptographic meta/identity SHA-256 leaf map over all blocks",
+    )
+    p_verify.add_argument(
+        "--expected", metavar="<64hex>", default=None,
+        help="Verify meta/identity matches this expected 64-hex SHA-256 digest (implies --identity)",
     )
 
     # ---- convert ----

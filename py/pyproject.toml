@@ -30,7 +30,6 @@ dependencies = [
     "xxhash>=3.0",
     "zstandard>=0.21.0",
     "lz4>=4.0.0",
-    "glyph-py>=1.1.0",   # 1.0.1 has no canon_json: a fresh install ImportErrors
 ]
 
 [project.optional-dependencies]

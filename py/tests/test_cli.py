@@ -221,6 +221,127 @@ class TestVerify:
             f"stdout:\n{result.stdout}"
         )
 
+    @pytest.mark.parametrize("comp_name", ["ZSTD", "LZ4"])
+    def test_cli_verify_compressed_codecs(self, tmp_path, comp_name):
+        """wshard verify must verify ZSTD and LZ4 compressed files without error."""
+        from wshard.compress import CompressionType
+
+        comp = CompressionType[comp_name]
+        T = 64
+        ep = Episode(id=f"comp-{comp_name}", length=T, env_id="test-env")
+        ep.observations["state"] = Channel(
+            name="state",
+            dtype=DType.FLOAT32,
+            shape=[8],
+            data=np.zeros((T, 8), dtype=np.float32),
+        )
+        ep.rewards = Channel(
+            name="reward",
+            dtype=DType.FLOAT32,
+            shape=[],
+            data=np.arange(T, dtype=np.float32),
+        )
+        ep.terminations = Channel(
+            name="done",
+            dtype=DType.BOOL,
+            shape=[],
+            data=np.array([False] * (T - 1) + [True]),
+        )
+        path = tmp_path / f"{comp_name.lower()}.wshard"
+        save_wshard(ep, path, compression=comp)
+
+        result = _run("verify", str(path), "--strict", "--identity")
+        assert result.returncode == 0, (
+            f"verify failed on {comp_name}.\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+        )
+        assert "OK" in result.stdout
+        assert "IDENTITY OK" in result.stdout
+
+    def test_cli_verify_identity_and_expected(self, tmp_path):
+        """wshard verify --identity and --expected verify cryptographic identity and catch tamper."""
+        import struct
+        from wshard import episode_identity
+        from wshard.wshard import HEADER_SIZE, INDEX_ENTRY_SIZE, compute_crc32, _parse_index_entry
+
+        path = _make_episode(tmp_path)
+        ident = episode_identity(path)
+
+        # Matching --expected passes
+        ok = _run("verify", str(path), "--expected", ident)
+        assert ok.returncode == 0, ok.stdout + ok.stderr
+        assert f"IDENTITY OK  {ident}" in ok.stdout
+
+        # Wrong --expected exits non-zero
+        wrong = _run("verify", str(path), "--expected", "0" * 64)
+        assert wrong.returncode == 1
+        assert "IDENTITY FAIL" in wrong.stderr
+
+        # Forged block with recomputed CRC passes CRC verify but FAILS --identity!
+        buf = bytearray(path.read_bytes())
+        ec = struct.unpack_from("<I", buf, 12)[0]
+        st_off = struct.unpack_from("<Q", buf, 16)[0]
+        for i in range(ec):
+            off = HEADER_SIZE + i * INDEX_ENTRY_SIZE
+            e = _parse_index_entry(bytes(buf[off : off + INDEX_ENTRY_SIZE]))
+            name = buf[st_off + e["name_offset"] : st_off + e["name_offset"] + e["name_len"]].decode()
+            if name == "signal/state":
+                buf[e["data_offset"]] ^= 0xFF
+                block = bytes(buf[e["data_offset"] : e["data_offset"] + e["disk_size"]])
+                struct.pack_into("<I", buf, off + 40, compute_crc32(block))
+                break
+        path.write_bytes(bytes(buf))
+
+        crc_only = _run("verify", str(path))
+        assert crc_only.returncode == 0  # CRC alone cannot detect forged block
+        with_id = _run("verify", str(path), "--identity")
+        assert with_id.returncode == 1
+        assert "IDENTITY FAIL" in with_id.stderr
+
+    def test_cli_verify_real_pusht_wshard(self):
+        """Live verification of real zstd-compressed pusht episode (skipped if absent)."""
+        pusht = Path("/home/omen/wsrl-lab/pusht-wshard/wshard/episode_000000.wshard")
+        if not pusht.exists():
+            pytest.skip("real pusht-wshard file not present on host")
+        res = _run("verify", str(pusht), "--identity", "--strict")
+        assert res.returncode == 0, res.stdout + res.stderr
+        assert "OK" in res.stdout
+        assert "IDENTITY OK" in res.stdout
+
+    def test_cli_inspect_all_lanes(self, tmp_path):
+        """wshard inspect must display omen, uncert, residual, truncation, provenance, identity."""
+        from wshard import Provenance, Residual, pack_residual_bits
+
+        T = 16
+        ep = Episode(id="full-lanes", length=T, env_id="LaneEnv-v0")
+        ep.observations["state"] = Channel("state", DType.FLOAT32, [2], np.zeros((T, 2), dtype=np.float32))
+        ep.actions["ctrl"] = Channel("ctrl", DType.FLOAT32, [], np.zeros(T, dtype=np.float32))
+        ep.rewards = Channel("reward", DType.FLOAT32, [], np.ones(T, dtype=np.float32))
+        ep.terminations = Channel("done", DType.BOOL, [], np.zeros(T, dtype=np.bool_))
+        ep.truncations = Channel("truncation", DType.BOOL, [], np.zeros(T, dtype=np.bool_))
+        ep.omens["state"] = {"wm_v1": Channel("omen/state/wm_v1", DType.FLOAT32, [2], np.zeros((T, 2), dtype=np.float32))}
+        ep.uncerts["state"] = {"wm_v1": {"var": Channel("uncert/state/wm_v1/var", DType.FLOAT32, [2], np.ones((T, 2), dtype=np.float32))}}
+        ep.residuals["state"] = Residual("state", "sign2nddiff", pack_residual_bits(np.ones(T, dtype=np.int8)))
+        ep.provenance = Provenance(run_id="inspect-run", epoch=3)
+        p = tmp_path / "full.wshard"
+        save_wshard(ep, p)
+
+        res = _run("inspect", str(p))
+        assert res.returncode == 0, res.stderr
+        for expected_token in (
+            "signal/state",
+            "action/ctrl",
+            "reward",
+            "done",
+            "truncation",
+            "omen/state/wm_v1",
+            "uncert/state/wm_v1/var",
+            "residual/state/sign2nddiff",
+            "time/ticks",
+            "meta/provenance",
+            "meta/identity",
+        ):
+            assert expected_token in res.stdout, f"missing {expected_token!r} in:\n{res.stdout}"
+
 
 class TestConvert:
     def test_cli_convert_dreamer_to_wshard(self, tmp_path):

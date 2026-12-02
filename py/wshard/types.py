@@ -2,6 +2,7 @@
 W-SHARD Types - Core data structures for world model episodes.
 """
 
+import copy
 from enum import Enum
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Any
@@ -428,7 +429,20 @@ class Episode:
                 mask=v.mask,
             )
 
-        # Clone metadata (shallow)
-        ep.metadata = self.metadata.copy()
+        # Clone provenance (deep)
+        if self.provenance is not None:
+            ep.provenance = Provenance(
+                run_id=self.provenance.run_id,
+                epoch=self.provenance.epoch,
+                first_seq=self.provenance.first_seq,
+                last_seq=self.provenance.last_seq,
+                start_state=self.provenance.start_state,
+                end_state=self.provenance.end_state,
+                prev_identity=self.provenance.prev_identity,
+                source=dict(self.provenance.source),
+            )
+
+        # Clone metadata (deep)
+        ep.metadata = copy.deepcopy(self.metadata)
 
         return ep

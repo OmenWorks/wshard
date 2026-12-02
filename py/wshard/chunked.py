@@ -19,15 +19,30 @@ from pathlib import Path
 from typing import Iterator, List, Optional, Dict, Any
 
 import numpy as np
-from glyph import canon_json, from_json_loose
 
-from .types import Episode, Channel, DType
+from ._canonjson import canon_json, from_json_loose
+from .types import Episode, Channel, DType, Residual, Provenance
+from .residual import (
+    pack_residual_bits,
+    unpack_residual_bits,
+    pack_multidim_residual_bits,
+    unpack_multidim_residual_bits,
+    pack_multidim_residual_bitmask,
+    unpack_multidim_residual_bitmask,
+)
 from .wshard import (
     save_wshard,
     load_wshard,
     episode_identity,
     episode_provenance,
     verify_identity,
+    _read_blocks,
+    _episode_from_blocks,
+    _verify_identity_from_blocks,
+    _parse_and_validate_header,
+    _parse_and_validate_entries,
+    _decode_block_payload,
+    IDENTITY_BLOCK,
     MAGIC,
     VERSION,
     HEADER_SIZE,
@@ -165,11 +180,14 @@ class ChunkedEpisodeWriter:
         # Link this chunk to the previous one before writing: prev_identity is
         # inside meta/provenance, which meta/identity commits to, so it has to
         # be right at save time -- it cannot be patched in afterwards without
-        # invalidating the chunk's own identity. Only filled when the caller
-        # supplied provenance and left prev_identity empty.
+        # invalidating the chunk's own identity. Attach minimal provenance when
+        # none was supplied so every multi-chunk episode forms a verifiable chain.
         prov = episode_slice.provenance
-        if prov is not None and not prov.prev_identity and self._prev_identity:
-            episode_slice.provenance = replace(prov, prev_identity=self._prev_identity)
+        if self._prev_identity:
+            if prov is None:
+                episode_slice.provenance = Provenance(prev_identity=self._prev_identity)
+            elif not prov.prev_identity:
+                episode_slice.provenance = replace(prov, prev_identity=self._prev_identity)
 
         filename = self._chunk_filename(chunk_index)
         chunk_path = self.base_path / filename
@@ -265,8 +283,12 @@ class ChunkedEpisodeWriter:
                 chunk_ep.actions[name] = Channel(
                     name=ch.name,
                     dtype=ch.dtype,
-                    shape=ch.shape,
+                    shape=list(ch.shape),
                     data=ch.data[start_t:end_t].copy(),
+                    semantics=ch.semantics,
+                    modality=ch.modality,
+                    sampling_rate_hz=ch.sampling_rate_hz,
+                    content_type=ch.content_type,
                 )
 
             # Slice rewards
@@ -274,7 +296,7 @@ class ChunkedEpisodeWriter:
                 chunk_ep.rewards = Channel(
                     name=episode.rewards.name,
                     dtype=episode.rewards.dtype,
-                    shape=episode.rewards.shape,
+                    shape=list(episode.rewards.shape),
                     data=episode.rewards.data[start_t:end_t].copy(),
                 )
 
@@ -283,8 +305,55 @@ class ChunkedEpisodeWriter:
                 chunk_ep.terminations = Channel(
                     name=episode.terminations.name,
                     dtype=episode.terminations.dtype,
-                    shape=episode.terminations.shape,
+                    shape=list(episode.terminations.shape),
                     data=episode.terminations.data[start_t:end_t].copy(),
+                )
+
+            # Slice truncations
+            if episode.truncations is not None:
+                chunk_ep.truncations = Channel(
+                    name=episode.truncations.name,
+                    dtype=episode.truncations.dtype,
+                    shape=list(episode.truncations.shape),
+                    data=episode.truncations.data[start_t:end_t].copy(),
+                )
+
+            # Slice omens
+            for ch_id, models in episode.omens.items():
+                chunk_ep.omens[ch_id] = {}
+                for model_id, ch in models.items():
+                    chunk_ep.omens[ch_id][model_id] = Channel(
+                        name=ch.name,
+                        dtype=ch.dtype,
+                        shape=list(ch.shape),
+                        data=ch.data[start_t:end_t].copy(),
+                        semantics=ch.semantics,
+                        modality=ch.modality,
+                        sampling_rate_hz=ch.sampling_rate_hz,
+                        content_type=ch.content_type,
+                    )
+
+            # Slice uncerts
+            for ch_id, models in episode.uncerts.items():
+                chunk_ep.uncerts[ch_id] = {}
+                for model_id, types in models.items():
+                    chunk_ep.uncerts[ch_id][model_id] = {}
+                    for utype, ch in types.items():
+                        chunk_ep.uncerts[ch_id][model_id][utype] = Channel(
+                            name=ch.name,
+                            dtype=ch.dtype,
+                            shape=list(ch.shape),
+                            data=ch.data[start_t:end_t].copy(),
+                            semantics=ch.semantics,
+                            modality=ch.modality,
+                            sampling_rate_hz=ch.sampling_rate_hz,
+                            content_type=ch.content_type,
+                        )
+
+            # Slice residuals
+            for ch_id, res in episode.residuals.items():
+                chunk_ep.residuals[ch_id] = _slice_residual(
+                    res, episode, start_t, end_t
                 )
 
             paths.append(self.write_chunk(chunk_ep, ci))
@@ -328,77 +397,87 @@ class ChunkedEpisodeReader:
         self.manifest: Optional[ChunkManifest] = None
 
     def load_manifest(self) -> ChunkManifest:
-        """Load and parse the manifest shard."""
+        """Load and parse the manifest shard with full header, bounds, and CRC32C checks."""
         data = self.manifest_path.read_bytes()
+        file_size = len(data)
 
-        # Parse minimal shard v2 header to find manifest JSON block
-        if len(data) < HEADER_SIZE:
-            raise ValueError("Manifest file too short")
-        if data[:4] != MAGIC:
-            raise ValueError("Invalid manifest magic")
-        role = data[5]
-        if role != ROLE_MANIFEST:
-            raise ValueError(f"Not a manifest shard: role={role}")
-
-        entry_count = struct.unpack("<I", data[12:16])[0]
-        string_table_offset = struct.unpack("<Q", data[16:24])[0]
-        data_section_offset = struct.unpack("<Q", data[24:32])[0]
-
-        # Read the first (and only) data block
-        if entry_count < 1:
+        hdr = _parse_and_validate_header(
+            data[:HEADER_SIZE], file_size, expected_role=ROLE_MANIFEST
+        )
+        if hdr["entry_count"] < 1:
             raise ValueError("Manifest has no entries")
 
-        entry_offset = HEADER_SIZE
-        entry_data = data[entry_offset : entry_offset + INDEX_ENTRY_SIZE]
-        block_offset = struct.unpack("<Q", entry_data[16:24])[0]
-        block_size = struct.unpack("<Q", entry_data[24:32])[0]
+        idx_end = HEADER_SIZE + hdr["entry_count"] * INDEX_ENTRY_SIZE
+        st = data[hdr["string_table_offset"] : hdr["data_section_offset"]]
+        named = _parse_and_validate_entries(data[HEADER_SIZE:idx_end], st, hdr, file_size)
 
-        manifest_json = data[block_offset : block_offset + block_size]
+        name, entry = named[0]
+        block_offset = int(entry["data_offset"])
+        disk_size = int(entry["disk_size"])
+        manifest_json = _decode_block_payload(
+            data[block_offset : block_offset + disk_size],
+            entry,
+            name,
+            hdr["compression_default"],
+        )
         self.manifest = ChunkManifest.from_json(manifest_json)
         return self.manifest
 
-    def iter_chunks(self) -> Iterator[Episode]:
-        """Iterate over chunks, loading each lazily."""
+    def _resolve_chunk_path(self, uri: str) -> Path:
+        p = Path(uri)
+        if p.is_absolute() or ".." in p.parts:
+            raise ValueError(f"Unsafe chunk URI in manifest: {uri!r}")
+        return self.base_dir / p
+
+    def _load_chunk_entry(self, chunk_info: Dict[str, Any], verify: bool) -> Episode:
+        """Load one chunk entry, reading and verifying from disk in a single pass."""
+        chunk_path = self._resolve_chunk_path(chunk_info["uri"])
+        if not verify:
+            return load_wshard(chunk_path)
+
+        raw = chunk_path.read_bytes()
+        expected_identity = chunk_info.get("identity")
+        expected_sha = chunk_info.get("sha256")
+
+        if expected_identity:
+            blocks = _read_blocks(raw)
+            actual_identity = _verify_identity_from_blocks(blocks)
+            if actual_identity != expected_identity:
+                raise ValueError(
+                    f"identity mismatch for chunk {chunk_info['chunk_index']}: "
+                    f"expected {expected_identity}, got {actual_identity}"
+                )
+            return _episode_from_blocks(blocks)
+
+        if expected_sha:
+            actual_sha = hashlib.sha256(raw).hexdigest()
+            if actual_sha != expected_sha:
+                raise ValueError(
+                    f"SHA-256 mismatch for chunk {chunk_info['chunk_index']}: "
+                    f"expected {expected_sha}, got {actual_sha}"
+                )
+
+        blocks = _read_blocks(raw)
+        if IDENTITY_BLOCK in blocks:
+            _verify_identity_from_blocks(blocks)
+        return _episode_from_blocks(blocks)
+
+    def iter_chunks(self, verify: bool = True) -> Iterator[Episode]:
+        """Iterate over chunks, loading (and verifying) each in a single read."""
         if self.manifest is None:
             self.load_manifest()
 
         for chunk_info in sorted(self.manifest.chunks, key=lambda c: c["chunk_index"]):
-            uri = chunk_info["uri"]
-            chunk_path = self.base_dir / uri
-            ep = load_wshard(chunk_path)
+            yield self._load_chunk_entry(chunk_info, verify=verify)
 
-            # Prefer identity over the file hash: it proves every block matches
-            # what the chunk committed to, and unlike sha256-of-bytes it
-            # survives the chunk being rewritten with different compression or
-            # alignment. Only one of the two runs -- both walk the whole file.
-            expected_identity = chunk_info.get("identity")
-            expected_sha = chunk_info.get("sha256")
-            if expected_identity:
-                actual_identity = verify_identity(chunk_path)
-                if actual_identity != expected_identity:
-                    raise ValueError(
-                        f"identity mismatch for chunk {chunk_info['chunk_index']}: "
-                        f"expected {expected_identity}, got {actual_identity}"
-                    )
-            elif expected_sha:
-                actual_sha = hashlib.sha256(chunk_path.read_bytes()).hexdigest()
-                if actual_sha != expected_sha:
-                    raise ValueError(
-                        f"SHA-256 mismatch for chunk {chunk_info['chunk_index']}: "
-                        f"expected {expected_sha}, got {actual_sha}"
-                    )
-
-            yield ep
-
-    def load_chunk(self, chunk_index: int) -> Episode:
-        """Load a specific chunk by index."""
+    def load_chunk(self, chunk_index: int, verify: bool = True) -> Episode:
+        """Load a specific chunk by index (verifying identity by default)."""
         if self.manifest is None:
             self.load_manifest()
 
         for chunk_info in self.manifest.chunks:
             if chunk_info["chunk_index"] == chunk_index:
-                uri = chunk_info["uri"]
-                return load_wshard(self.base_dir / uri)
+                return self._load_chunk_entry(chunk_info, verify=verify)
 
         raise ValueError(f"Chunk {chunk_index} not found in manifest")
 
@@ -462,33 +541,120 @@ def validate_chunk_continuity(manifest: ChunkManifest) -> None:
         )
 
 
+def _slice_residual(
+    res: Residual, episode: Episode, start_t: int, end_t: int
+) -> Residual:
+    """Slice a Residual across [start_t, end_t) while preserving its packing layout."""
+    T = episode.length
+    raw = res.data
+    bytes_per_dim = (T + 7) // 8
+
+    # Infer channel dimensionality D if available
+    dim: Optional[int] = None
+    ch = episode.observations.get(res.channel_id)
+    if ch is not None:
+        dim = int(np.prod(ch.shape)) if ch.shape else 1
+
+    def _is_bitmask_layout(buf: bytes, d_count: int) -> bool:
+        if d_count <= 0 or len(buf) != d_count * (4 + bytes_per_dim):
+            return False
+        for idx in range(d_count):
+            seg_len = struct.unpack_from("<I", buf, idx * (4 + bytes_per_dim))[0]
+            if seg_len != bytes_per_dim:
+                return False
+        return True
+
+    sliced_data: bytes
+    if len(raw) == 0:
+        sliced_data = b""
+    elif len(raw) == bytes_per_dim and (dim is None or dim == 1):
+        arr = unpack_residual_bits(raw, T)
+        sliced_data = pack_residual_bits(arr[start_t:end_t])
+    elif dim is not None and _is_bitmask_layout(raw, dim):
+        arr2d = unpack_multidim_residual_bitmask(raw, T, dim)
+        sliced_data = pack_multidim_residual_bitmask(arr2d[start_t:end_t, :])
+    elif dim is not None and dim > 1 and len(raw) == dim * bytes_per_dim:
+        arr2d = unpack_multidim_residual_bits(raw, T, dim)
+        sliced_data = pack_multidim_residual_bits(arr2d[start_t:end_t, :])
+    elif (4 + bytes_per_dim) > 0 and len(raw) % (4 + bytes_per_dim) == 0 and _is_bitmask_layout(
+        raw, len(raw) // (4 + bytes_per_dim)
+    ):
+        inferred_d = len(raw) // (4 + bytes_per_dim)
+        arr2d = unpack_multidim_residual_bitmask(raw, T, inferred_d)
+        sliced_data = pack_multidim_residual_bitmask(arr2d[start_t:end_t, :])
+    elif bytes_per_dim > 0 and len(raw) % bytes_per_dim == 0:
+        inferred_d = len(raw) // bytes_per_dim
+        if inferred_d == 1:
+            arr = unpack_residual_bits(raw, T)
+            sliced_data = pack_residual_bits(arr[start_t:end_t])
+        else:
+            arr2d = unpack_multidim_residual_bits(raw, T, inferred_d)
+            sliced_data = pack_multidim_residual_bits(arr2d[start_t:end_t, :])
+    else:
+        sliced_data = raw
+
+    sliced_mask = res.mask[start_t:end_t] if (res.mask is not None and len(res.mask) == T) else res.mask
+    return Residual(
+        channel_id=res.channel_id,
+        type=res.type,
+        data=sliced_data,
+        scales=list(res.scales) if res.scales is not None else None,
+        mask=sliced_mask,
+    )
+
+
 def validate_chunk_chain(manifest: ChunkManifest, base_dir: str) -> None:
     """
-    Validate that each chunk links back to the one before it.
+    Cryptographically validate that every chunk is intact on disk and links
+    back to the exact verified identity of the chunk before it.
 
-    The link lives in each chunk's ``meta/provenance``, not in the manifest, so
-    this reads the chunk files. ``episode_provenance`` decodes no tensors, but
-    it still reads every chunk's bytes -- this is a verification pass, not
-    something to call per training step.
-
-    Chunks written without provenance are skipped: unchained is a valid state,
-    and a manifest of chunks that never claimed to form a chain is not broken.
+    ALWAYS computes ``verify_identity(chunk_path)`` on disk (never trusting
+    ``entry.get("identity")`` from the manifest) and FAILS CLOSED if:
+      - any chunk fails on-disk ``verify_identity`` (tampered payload/bit rot)
+      - the manifest's recorded ``identity`` disagrees with the verified on-disk identity
+      - any non-first chunk has ``meta/provenance`` missing (``None``)
+      - any non-first chunk's ``prev_identity`` does not equal the verified
+        identity of the preceding chunk.
 
     Raises:
-        ValueError: naming the first chunk whose ``prev_identity`` does not
-            match the identity of the preceding chunk.
+        ValueError: naming the first chunk that breaks verification or chain linkage.
     """
     prev_identity = ""
-    for entry in sorted(manifest.chunks, key=lambda c: c["chunk_index"]):
-        chunk_path = Path(base_dir) / entry["uri"]
+    base = Path(base_dir)
+    for i, entry in enumerate(
+        sorted(manifest.chunks, key=lambda c: c["chunk_index"])
+    ):
+        uri = entry["uri"]
+        p = Path(uri)
+        if p.is_absolute() or ".." in p.parts:
+            raise ValueError(f"Unsafe chunk URI in manifest: {uri!r}")
+        chunk_path = base / p
+
+        # Always verify full cryptographic identity on disk — never trust manifest.
+        actual_identity = verify_identity(chunk_path)
+
         prov = episode_provenance(chunk_path)
-        if prov is not None and prev_identity and prov.prev_identity != prev_identity:
+        if i > 0:
+            if prov is None:
+                raise ValueError(
+                    f"chunk {entry['chunk_index']} has no meta/provenance; "
+                    f"cannot verify chain link to {prev_identity}"
+                )
+            if prov.prev_identity != prev_identity:
+                raise ValueError(
+                    f"chunk {entry['chunk_index']} links to "
+                    f"{prov.prev_identity or '<nothing>'}, but the chunk before it "
+                    f"is {prev_identity}"
+                )
+
+        manifest_identity = entry.get("identity")
+        if manifest_identity and manifest_identity != actual_identity:
             raise ValueError(
-                f"chunk {entry['chunk_index']} links to "
-                f"{prov.prev_identity or '<nothing>'}, but the chunk before it "
-                f"is {prev_identity}"
+                f"chunk {entry['chunk_index']} identity mismatch: "
+                f"manifest claims {manifest_identity}, disk verified {actual_identity}"
             )
-        prev_identity = entry.get("identity") or episode_identity(chunk_path)
+
+        prev_identity = actual_identity
 
 
 def _write_manifest_shard(path: Path, manifest_json: bytes) -> None:

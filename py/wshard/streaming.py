@@ -59,6 +59,8 @@ from .compress import (
     compression_byte,
     should_compress,
     BLOCK_FLAG_COMPRESSED,
+    BLOCK_FLAG_ZSTD,
+    BLOCK_FLAG_LZ4,
 )
 
 # Header flag indicating streaming/incomplete file
@@ -150,10 +152,15 @@ class WShardStreamWriter:
         # Track written block positions for finalization
         self._block_positions: Dict[str, Dict[str, Any]] = {}
 
-        # Compressor
+        # Compressor and explicit per-block codec flag bit
         self._compressor = None
+        self._comp_type_flag = 0
         if compression != CompressionType.NONE:
             self._compressor = Compressor(compression, compression_level)
+            if compression == CompressionType.ZSTD:
+                self._comp_type_flag = BLOCK_FLAG_ZSTD
+            elif compression == CompressionType.LZ4:
+                self._comp_type_flag = BLOCK_FLAG_LZ4
 
     def begin_episode(
         self,
@@ -250,12 +257,13 @@ class WShardStreamWriter:
                 raise ValueError(f"Unknown channel: {name}")
             ch_def = self.channel_defs[name]
             expected_shape = ch_def.shape
-            if expected_shape and list(data.shape) != expected_shape:
+            arr = np.asarray(data)
+            if expected_shape and list(arr.shape) != expected_shape:
                 raise ValueError(
-                    f"Shape mismatch for {name}: expected {expected_shape}, got {list(data.shape)}"
+                    f"Shape mismatch for {name}: expected {expected_shape}, got {list(arr.shape)}"
                 )
             self._buffers[f"signal/{name}"].extend(
-                data.astype(ch_def.dtype.numpy_dtype).tobytes()
+                arr.astype(ch_def.dtype.numpy_dtype).tobytes()
             )
 
         # Validate and buffer actions
@@ -263,8 +271,14 @@ class WShardStreamWriter:
             if name not in self.channel_defs:
                 raise ValueError(f"Unknown action channel: {name}")
             ch_def = self.channel_defs[name]
+            expected_shape = ch_def.shape
+            arr = np.asarray(data)
+            if expected_shape and list(arr.shape) != expected_shape:
+                raise ValueError(
+                    f"Shape mismatch for action {name}: expected {expected_shape}, got {list(arr.shape)}"
+                )
             self._buffers[f"action/{name}"].extend(
-                data.astype(ch_def.dtype.numpy_dtype).tobytes()
+                arr.astype(ch_def.dtype.numpy_dtype).tobytes()
             )
 
         # Buffer reward and done
@@ -301,9 +315,28 @@ class WShardStreamWriter:
                 continue
 
             payload = bytes(buf)
+            disk_data = payload
+            flags = 0
+            if self._compressor and should_compress(block_name, payload):
+                compressed = self._compressor.compress(payload)
+                if len(compressed) < len(payload):
+                    disk_data = compressed
+                    flags = BLOCK_FLAG_COMPRESSED | self._comp_type_flag
+
+            # 32-byte align EVERY data block
+            pos = self._file.tell()
+            padding = (
+                DEFAULT_ALIGNMENT - (pos % DEFAULT_ALIGNMENT)
+            ) % DEFAULT_ALIGNMENT
+            if padding > 0:
+                self._file.write(b"\x00" * padding)
+                pos += padding
+
             self._block_positions[block_name] = {
-                "start_offset": self._file.tell(),
-                "total_written": len(payload),
+                "start_offset": pos,
+                "total_written": len(disk_data),
+                "orig_size": len(payload),
+                "flags": flags,
                 # Checksum the logical payload, matching the batch encoder and
                 # what the loader verifies after decompression.
                 "checksum": compute_crc32(payload),
@@ -311,7 +344,7 @@ class WShardStreamWriter:
                 # the next line and end_episode needs it to seal the file.
                 "sha256": hashlib.sha256(payload).hexdigest(),
             }
-            self._file.write(payload)
+            self._file.write(disk_data)
             buf.clear()
 
         self._file.flush()
@@ -327,7 +360,7 @@ class WShardStreamWriter:
             compressed = self._compressor.compress(block_data)
             if len(compressed) < len(block_data):
                 disk_data = compressed
-                flags = BLOCK_FLAG_COMPRESSED
+                flags = BLOCK_FLAG_COMPRESSED | self._comp_type_flag
 
         # Align
         padding = (DEFAULT_ALIGNMENT - (pos % DEFAULT_ALIGNMENT)) % DEFAULT_ALIGNMENT

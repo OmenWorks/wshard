@@ -75,20 +75,51 @@ def compression_byte(ct: CompressionType) -> int:
 
 def compression_from_byte(b: int) -> CompressionType:
     """Get compression type from header byte."""
-    if b == 1:
+    if b == 0:
+        return CompressionType.NONE
+    elif b == 1:
         return CompressionType.ZSTD
     elif b == 2:
         return CompressionType.LZ4
-    return CompressionType.NONE
+    raise ValueError(f"Unknown header compression_default byte: {b}")
 
 
 # Block flag bits (matching Go's EntryFlag* constants in shard_format.go)
 BLOCK_FLAG_COMPRESSED = 0x0001
 BLOCK_FLAG_ZSTD = 0x0002
 BLOCK_FLAG_LZ4 = 0x0004
+BLOCK_FLAG_CHUNKED = 0x0008
+KNOWN_BLOCK_FLAGS = (
+    BLOCK_FLAG_COMPRESSED | BLOCK_FLAG_ZSTD | BLOCK_FLAG_LZ4 | BLOCK_FLAG_CHUNKED
+)
 
-# Safety limit for LZ4 decompression output
+# Safety limits for decompression output (matching SECURITY.md & Go MaxDecompressSize)
+MAX_DECOMPRESS_SIZE = 1 << 30  # 1 GiB
 LZ4_MAX_DECOMPRESS_SIZE = 256 * 1024 * 1024  # 256 MB
+
+
+def _decompress_zstd(dctx, zstd, data: bytes, orig_size: int) -> bytes:
+    """Decompress a single ZSTD frame with strict pre-allocation size guards."""
+    if orig_size < 0 or orig_size > MAX_DECOMPRESS_SIZE:
+        raise ValueError(
+            f"ZSTD decompress: orig_size {orig_size} out of bounds "
+            f"[0, {MAX_DECOMPRESS_SIZE}]"
+        )
+    # Inspect frame header BEFORE allocating: python-zstandard ignores
+    # max_output_size when the frame header carries a content size!
+    fp = zstd.get_frame_parameters(data)
+    if fp.content_size != zstd.CONTENTSIZE_UNKNOWN:
+        if fp.content_size > MAX_DECOMPRESS_SIZE or fp.content_size > orig_size:
+            raise ValueError(
+                f"ZSTD decompress: frame content_size {fp.content_size} exceeds "
+                f"allowed limit ({min(orig_size, MAX_DECOMPRESS_SIZE)})"
+            )
+    out = dctx.decompress(data, max_output_size=max(orig_size, 1))
+    if len(out) > orig_size:
+        raise ValueError(
+            f"ZSTD decompress: output size {len(out)} exceeds declared orig_size {orig_size}"
+        )
+    return out
 
 
 def compress(
@@ -157,7 +188,7 @@ def decompress(data: bytes, orig_size: int, compression_type: CompressionType) -
     if compression_type == CompressionType.ZSTD:
         zstd = _get_zstd()
         dctx = zstd.ZstdDecompressor()
-        return dctx.decompress(data, max_output_size=orig_size)
+        return _decompress_zstd(dctx, zstd, data, orig_size)
 
     elif compression_type == CompressionType.LZ4:
         if orig_size <= 0 or orig_size > LZ4_MAX_DECOMPRESS_SIZE:
@@ -251,7 +282,7 @@ class Compressor:
             zstd = _get_zstd()
             if self._dctx is None:
                 self._dctx = zstd.ZstdDecompressor()
-            return self._dctx.decompress(data, max_output_size=orig_size)
+            return _decompress_zstd(self._dctx, zstd, data, orig_size)
 
         elif self.type == CompressionType.LZ4:
             if orig_size <= 0 or orig_size > LZ4_MAX_DECOMPRESS_SIZE:

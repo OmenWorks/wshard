@@ -68,7 +68,7 @@ known_64_hex = verify_identity(path)   # stands in for a value obtained out of b
 observations = np.random.randn(T, 4).astype(np.float32)
 actions = np.zeros((T, 1), dtype=np.int32)
 obs = np.random.randn(4).astype(np.float32)   # one timestep
-act = np.zeros(7, dtype=np.float32)
+act = np.zeros(2, dtype=np.float32)
 reward = 1.0
 done = False
 encoded_h264 = bytes([0, 0, 1, 9])   # stands in for a real encode

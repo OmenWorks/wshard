@@ -15,13 +15,15 @@ import io
 import json
 import os
 import struct
+import tempfile
 from pathlib import Path
-from typing import Union, BinaryIO, Dict, Any, Optional, List
+from typing import Union, BinaryIO, Dict, Any, Optional, List, Set, Tuple
 import numpy as np
 
 import crc32c
 import xxhash
-from glyph import canon_json, from_json_loose, is_canonical
+
+from ._canonjson import canon_json, from_json_loose, is_canonical
 
 from .types import (
     Episode,
@@ -43,6 +45,9 @@ from .compress import (
     BLOCK_FLAG_COMPRESSED,
     BLOCK_FLAG_ZSTD,
     BLOCK_FLAG_LZ4,
+    BLOCK_FLAG_CHUNKED,
+    KNOWN_BLOCK_FLAGS,
+    MAX_DECOMPRESS_SIZE,
     should_compress,
 )
 from .residual import (
@@ -73,6 +78,39 @@ INDEX_ENTRY_SIZE = 48
 # Default alignment
 DEFAULT_ALIGNMENT = 32
 
+# Header feature flags (matching FORMAT.md & go/shard/shard_format.go)
+SHARD_FLAG_HAS_SCHEMA = 0x0010
+SHARD_FLAG_HAS_CHECKSUMS = 0x0020
+SHARD_FLAG_STREAMING = 0x0040
+SHARD_FLAG_HAS_CONTENT_TYPES = 0x0080
+
+# Content types for entry[44:46] (lower 16 bits of reserved, LE uint16)
+CONTENT_TYPE_UNKNOWN = 0x0000
+CONTENT_TYPE_TENSOR = 0x0001
+CONTENT_TYPE_JSON = 0x0002
+CONTENT_TYPE_VIDEO = 0x0008
+CONTENT_TYPE_BLOB = 0x000A
+
+# Security limits (matching SECURITY.md & go/shard/shard_format.go)
+MAX_ENTRY_COUNT = 10_000_000
+MAX_INDEX_SIZE = 1 << 30  # 1 GiB
+MAX_STRING_TABLE_SIZE = 100 * 1024 * 1024  # 100 MiB
+
+# Closed canonical 9-lane set (ROBOTICS_V02_SPEC.md §3.2)
+CANONICAL_LANES = frozenset(
+    {
+        "signal",
+        "action",
+        "reward",
+        "done",
+        "omen",
+        "uncert",
+        "residual",
+        "event",
+        "time",
+    }
+)
+
 # Identity leaf map over every other block's uncompressed bytes (glyph
 # SPEC-CANON.md §4): {"v":1,"leaf":"sha256","entries":{name: hex}} as canonical
 # JSON, so sha256(block) == glyph.fingerprint(value). Written last by
@@ -90,32 +128,108 @@ IDENTITY_BLOCK = "meta/identity"
 PROVENANCE_BLOCK = "meta/provenance"
 
 
-def _channel_filter_keep(name: str, allowed: set) -> bool:
-    """Return True if ``name`` should be loaded under a ``channels=`` filter.
+def _validate_lanes(lanes: Optional[List[str]]) -> Optional[Set[str]]:
+    """Validate requested lanes against the closed 9-lane canonical set."""
+    if lanes is None:
+        return None
+    lane_set = set(lanes)
+    unknown = lane_set - CANONICAL_LANES
+    if unknown:
+        raise ValueError(
+            f"Unknown lane(s): {sorted(unknown)}. "
+            f"Valid lanes are: {sorted(CANONICAL_LANES)}"
+        )
+    return lane_set
 
-    Always-keep prefixes: ``meta/``, ``time/``, plus the standalone ``reward``
-    and ``done`` blocks. For ``signal/<id>`` and ``action/<id>``, keep only if
-    ``<id>`` is in ``allowed``. For ``residual/<id>/...``, keep only if ``<id>``
-    is in ``allowed``.
+
+def _block_filter_keep(
+    name: str,
+    channel_filter: Optional[Set[str]] = None,
+    lane_filter: Optional[Set[str]] = None,
+) -> bool:
+    """Return True if ``name`` passes both ``lane_filter`` and ``channel_filter``.
+
+    Implements ROBOTICS_V02_SPEC.md §3.2 intersection semantics:
+      - ``meta/*`` always loads.
+      - ``signal/<rem>`` and ``index/<rem>`` belong to lane ``"signal"``;
+        channel matches if ``<rem>`` or its first path segment is in ``channel_filter``.
+      - ``action/<rem>`` belongs to lane ``"action"``; same channel match rule.
+      - ``omen/<id>/...``, ``uncert/<id>/...``, ``residual/<id>/...`` belong to
+        their respective lanes; channel matches on first segment ``<id>``.
+      - ``event/<name>`` belongs to lane ``"event"``; channel matches on ``<name>``.
+      - ``time/<lane>/<rem>`` belongs to lane ``"time"``; channel matches on ``<rem>``
+        (or its first segment). Episode-level ``time/ticks`` / ``time/timestamps_ns``
+        load whenever ``"time"`` passes ``lane_filter``.
+      - ``reward`` belongs to lane ``"reward"``; ``done`` and ``truncation``
+        belong to lane ``"done"`` (controlled solely by ``lane_filter``).
     """
-    if name.startswith("meta/") or name.startswith("time/"):
+    if name.startswith("meta/"):
         return True
-    if name in ("reward", "done"):
+
+    if name.startswith("signal/") or name.startswith("index/"):
+        if lane_filter is not None and "signal" not in lane_filter:
+            return False
+        if channel_filter is not None:
+            rem = name.split("/", 1)[1]
+            return rem in channel_filter or rem.split("/", 1)[0] in channel_filter
         return True
-    # signal/<id> and action/<id> are one segment; omen/<id>/<model>,
-    # uncert/<id>/<model>/<type> and residual/<id>/... carry the channel id in
-    # the first segment and model/type after it. Comparing the whole remainder
-    # dropped every omen and uncert block under a channels= filter.
-    for lane in ("signal/", "action/", "omen/", "uncert/", "residual/"):
-        if name.startswith(lane):
-            return name[len(lane) :].split("/", 1)[0] in allowed
-    # Unknown prefix: keep to be safe.
-    return True
+
+    if name.startswith("action/"):
+        if lane_filter is not None and "action" not in lane_filter:
+            return False
+        if channel_filter is not None:
+            rem = name[7:]
+            return rem in channel_filter or rem.split("/", 1)[0] in channel_filter
+        return True
+
+    if name == "reward":
+        return lane_filter is None or "reward" in lane_filter
+
+    if name in ("done", "truncation"):
+        return lane_filter is None or "done" in lane_filter
+
+    for lane_name, prefix in (
+        ("omen", "omen/"),
+        ("uncert", "uncert/"),
+        ("residual", "residual/"),
+    ):
+        if name.startswith(prefix):
+            if lane_filter is not None and lane_name not in lane_filter:
+                return False
+            if channel_filter is not None:
+                return name[len(prefix) :].split("/", 1)[0] in channel_filter
+            return True
+
+    if name.startswith("event/"):
+        if lane_filter is not None and "event" not in lane_filter:
+            return False
+        if channel_filter is not None:
+            return name[6:] in channel_filter
+        return True
+
+    if name.startswith("time/"):
+        if lane_filter is not None and "time" not in lane_filter:
+            return False
+        if channel_filter is not None:
+            rest = name[5:]
+            if "/" in rest:
+                _, rem = rest.split("/", 1)
+                return rem in channel_filter or rem.split("/", 1)[0] in channel_filter
+        return True
+
+    # Unknown custom prefix: excluded under an explicit lane filter, kept otherwise.
+    return lane_filter is None
+
+
+def _channel_filter_keep(name: str, allowed: set) -> bool:
+    """Return True if ``name`` should be loaded under a ``channels=`` filter."""
+    return _block_filter_keep(name, channel_filter=allowed, lane_filter=None)
 
 
 def load_wshard(
     path_or_file: Union[str, Path, BinaryIO],
     channels: Optional[List[str]] = None,
+    lanes: Optional[List[str]] = None,
 ) -> Episode:
     """
     Load an episode from W-SHARD format.
@@ -123,21 +237,26 @@ def load_wshard(
     Args:
         path_or_file: File path or file-like object
         channels: Optional list of channel ids to load (e.g. ``["state", "ctrl"]``).
-            When set, only matching ``signal/<id>``, ``action/<id>``, and
-            ``residual/<id>/...`` blocks are decoded. Always-needed meta blocks
-            (``meta/wshard``, ``meta/episode``, ``meta/channels``), ``reward``,
-            ``done``, and ``time/*`` are always loaded. Channels not requested
-            are skipped — saves CPU on large files.
+        lanes: Optional list of canonical lane names to load (closed set of 9:
+            ``signal``, ``action``, ``reward``, ``done``, ``omen``, ``uncert``,
+            ``residual``, ``event``, ``time``). Unknown lane names raise ValueError.
+            Evaluated before seeking/reading/decompressing payload blocks.
 
     Returns:
         Episode with loaded data
     """
-    # Fast path: with a real file and a channel filter, stream just the
+    lane_filter = _validate_lanes(lanes)
+    channel_filter = set(channels) if channels is not None else None
+
+    # Fast path: with a real file and any lane/channel filter, stream just the
     # header + index + string table + the requested blocks instead of slurping
-    # the whole file. Saves real wall time on large files (50 MB → ~50 µs vs
-    # ~4 ms for a single-channel fetch).
-    if isinstance(path_or_file, (str, Path)) and channels is not None:
-        return _decode_wshard_streaming(str(path_or_file), set(channels))
+    # the whole file.
+    if isinstance(path_or_file, (str, Path)) and (
+        channel_filter is not None or lane_filter is not None
+    ):
+        return _decode_wshard_streaming(
+            str(path_or_file), channel_filter=channel_filter, lane_filter=lane_filter
+        )
 
     if isinstance(path_or_file, (str, Path)):
         with open(path_or_file, "rb") as f:
@@ -145,7 +264,7 @@ def load_wshard(
     else:
         data = path_or_file.read()
 
-    return _decode_wshard(data, channels=channels)
+    return _decode_wshard(data, channels=channels, lanes=lanes)
 
 
 def compute_crc32(data: bytes) -> int:
@@ -164,6 +283,9 @@ def save_wshard(
     """
     Save an episode to W-SHARD format.
 
+    On filesystem paths, writes atomically via a sibling temp file, fsyncs
+    before rename, and replaces the target path via ``os.replace``.
+
     Args:
         ep: Episode to save
         path_or_file: Output file path or file-like object
@@ -174,124 +296,312 @@ def save_wshard(
     data = _encode_wshard(ep, compression, compression_level)
 
     if isinstance(path_or_file, (str, Path)):
-        with open(path_or_file, "wb") as f:
-            f.write(data)
-            # On the disk before the handle closes, not left in the page cache.
-            # A crash otherwise leaves a full-length file carrying a valid header
-            # over short or zero data, and the index reports nothing wrong.
-            f.flush()
-            os.fsync(f.fileno())
+        target = Path(path_or_file)
+        tmp_path: Optional[Path] = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="wb",
+                dir=str(target.parent),
+                prefix=f".{target.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as f:
+                tmp_path = Path(f.name)
+                f.write(data)
+                # On the disk before the rename publishes the file.
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(str(tmp_path), str(target))
+            tmp_path = None
+            try:
+                dir_fd = os.open(str(target.parent), os.O_RDONLY)
+                try:
+                    os.fsync(dir_fd)
+                finally:
+                    os.close(dir_fd)
+            except OSError:
+                pass
+        finally:
+            if tmp_path is not None and tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
     else:
         # Caller owns the handle, so it owns the durability too.
         path_or_file.write(data)
 
 
-def _read_blocks(data: bytes, channels: Optional[List[str]] = None) -> Dict[str, bytes]:
-    """Read every block of W-SHARD binary data, uncompressed and CRC-verified.
-
-    When ``channels`` is provided, ``signal/<id>``, ``action/<id>``, and
-    ``residual/<id>/...`` blocks not in the allow-list are skipped. Meta blocks,
-    ``reward``, ``done``, and ``time/*`` always load.
-    """
-    channel_filter = set(channels) if channels is not None else None
-    if len(data) < HEADER_SIZE:
+def _parse_and_validate_header(
+    header: bytes,
+    file_size: int,
+    expected_role: Optional[int] = ROLE_WSHARD,
+) -> Dict[str, Any]:
+    """Parse and strictly validate a 64-byte Shard v2 header against SECURITY.md limits."""
+    if len(header) < HEADER_SIZE:
         raise ValueError("Data too short for W-SHARD header")
 
-    # Check magic
-    if data[:4] != MAGIC:
-        raise ValueError(f"Invalid W-SHARD magic: {data[:4]!r}")
+    if header[:4] != MAGIC:
+        raise ValueError(f"Invalid W-SHARD magic: {header[:4]!r}")
 
-    # Check version and role
-    version = data[4]
-    role = data[5]
+    version = header[4]
+    role = header[5]
     if version != VERSION:
         raise ValueError(f"Unsupported W-SHARD version: {version}")
-    if role != ROLE_WSHARD:
+    if expected_role is not None and role != expected_role:
         raise ValueError(f"Invalid W-SHARD role: {role}")
 
-    # Parse header
-    flags = struct.unpack("<H", data[6:8])[0]
-    alignment = data[8]
-    compression_default = compression_from_byte(data[9])
-    index_entry_size = struct.unpack("<H", data[10:12])[0]
-    entry_count = struct.unpack("<I", data[12:16])[0]
-    string_table_offset = struct.unpack("<Q", data[16:24])[0]
-    data_section_offset = struct.unpack("<Q", data[24:32])[0]
-    schema_offset = struct.unpack("<Q", data[32:40])[0]
-    total_file_size = struct.unpack("<Q", data[40:48])[0]
+    flags = struct.unpack_from("<H", header, 6)[0]
+    alignment = header[8]
+    compression_default = compression_from_byte(header[9])
+    index_entry_size = struct.unpack_from("<H", header, 10)[0]
+    entry_count = struct.unpack_from("<I", header, 12)[0]
+    string_table_offset = struct.unpack_from("<Q", header, 16)[0]
+    data_section_offset = struct.unpack_from("<Q", header, 24)[0]
+    schema_offset = struct.unpack_from("<Q", header, 32)[0]
+    total_file_size = struct.unpack_from("<Q", header, 40)[0]
 
-    # Parse index entries
-    index_start = HEADER_SIZE
-    entries = []
+    if index_entry_size != INDEX_ENTRY_SIZE:
+        raise ValueError(
+            f"Invalid index_entry_size: {index_entry_size} (expected {INDEX_ENTRY_SIZE})"
+        )
+    if entry_count > MAX_ENTRY_COUNT:
+        raise ValueError(
+            f"Entry count {entry_count} exceeds limit {MAX_ENTRY_COUNT}"
+        )
+
+    index_size = entry_count * index_entry_size
+    if index_size > MAX_INDEX_SIZE:
+        raise ValueError(
+            f"Index size {index_size} exceeds limit {MAX_INDEX_SIZE}"
+        )
+
+    index_end = HEADER_SIZE + index_size
+    if index_end > file_size:
+        raise ValueError(
+            f"Index section extends past EOF (need {index_end}, file size {file_size})"
+        )
+
+    if string_table_offset < index_end:
+        raise ValueError(
+            f"string_table_offset ({string_table_offset}) overlaps index (end={index_end})"
+        )
+    if string_table_offset > file_size:
+        raise ValueError(
+            f"string_table_offset ({string_table_offset}) exceeds file size ({file_size})"
+        )
+
+    if data_section_offset < string_table_offset:
+        raise ValueError(
+            f"data_section_offset ({data_section_offset}) < string_table_offset ({string_table_offset})"
+        )
+    if data_section_offset > file_size:
+        raise ValueError(
+            f"data_section_offset ({data_section_offset}) exceeds file size ({file_size})"
+        )
+
+    string_table_size = data_section_offset - string_table_offset
+    if string_table_size > MAX_STRING_TABLE_SIZE:
+        raise ValueError(
+            f"String table size {string_table_size} exceeds limit {MAX_STRING_TABLE_SIZE}"
+        )
+
+    if total_file_size > 0 and file_size < total_file_size:
+        raise ValueError(
+            f"File truncated: actual size {file_size} < header total_file_size {total_file_size}"
+        )
+
+    return {
+        "version": version,
+        "role": role,
+        "flags": flags,
+        "alignment": alignment,
+        "compression_default": compression_default,
+        "compression_default_byte": header[9],
+        "index_entry_size": index_entry_size,
+        "entry_count": entry_count,
+        "string_table_offset": string_table_offset,
+        "data_section_offset": data_section_offset,
+        "schema_offset": schema_offset,
+        "total_file_size": total_file_size,
+    }
+
+
+def _resolve_block_compression(
+    entry_flags: int,
+    compression_default: CompressionType,
+    name: str,
+) -> Optional[CompressionType]:
+    """Validate entry flags and resolve the block's compression codec (or None if uncompressed)."""
+    if entry_flags & ~KNOWN_BLOCK_FLAGS:
+        raise ValueError(
+            f"Unknown block flag bits 0x{entry_flags:04x} for block {name!r}"
+        )
+    has_zstd = bool(entry_flags & BLOCK_FLAG_ZSTD)
+    has_lz4 = bool(entry_flags & BLOCK_FLAG_LZ4)
+    if has_zstd and has_lz4:
+        raise ValueError(
+            f"Conflicting compression flags (ZSTD and LZ4 both set) for block {name!r}"
+        )
+    if not (entry_flags & BLOCK_FLAG_COMPRESSED):
+        return None
+    if has_lz4:
+        return CompressionType.LZ4
+    if has_zstd:
+        return CompressionType.ZSTD
+    if compression_default == CompressionType.NONE:
+        raise ValueError(
+            f"Block {name!r} marked compressed without codec flag and header compression_default is NONE"
+        )
+    return compression_default
+
+
+def _parse_and_validate_entries(
+    index_data: bytes,
+    string_table: bytes,
+    hdr: Dict[str, Any],
+    file_size: int,
+) -> List[Tuple[str, Dict[str, Any]]]:
+    """Parse all index entries and validate names, duplicates, bounds, and flags."""
+    entry_count = hdr["entry_count"]
+    expected_index_bytes = entry_count * INDEX_ENTRY_SIZE
+    if len(index_data) != expected_index_bytes:
+        raise ValueError(
+            f"Index data truncated: got {len(index_data)} bytes, expected {expected_index_bytes}"
+        )
+
+    data_section_offset = hdr["data_section_offset"]
+    compression_default = hdr["compression_default"]
+    st_len = len(string_table)
+    seen_names: Set[str] = set()
+    named_entries: List[Tuple[str, Dict[str, Any]]] = []
+
     for i in range(entry_count):
-        offset = index_start + i * index_entry_size
-        entry = _parse_index_entry(data[offset : offset + index_entry_size])
-        entries.append(entry)
+        off = i * INDEX_ENTRY_SIZE
+        entry = _parse_index_entry(index_data[off : off + INDEX_ENTRY_SIZE])
 
-    # Build string table (Go format: concatenated strings, indexed by offset)
-    # The string table contains names concatenated without length prefixes
-    # Each entry's name_offset and name_len point into this table
-    string_table_size = int(data_section_offset) - int(string_table_offset)
-    string_table = data[
-        int(string_table_offset) : int(string_table_offset) + string_table_size
-    ]
-
-    # Load blocks — per-block compression detection from entry flags
-    blocks = {}
-    for entry in entries:
         name_offset = entry["name_offset"]
         name_len = entry["name_len"]
-
-        # Extract name from string table
-        if name_offset + name_len <= len(string_table):
+        if name_offset > st_len or name_len > st_len - name_offset:
+            raise ValueError(
+                f"Entry {i} name span [{name_offset}, {name_offset + name_len}) "
+                f"exceeds string table length ({st_len})"
+            )
+        try:
             name = string_table[name_offset : name_offset + name_len].decode("utf-8")
-        else:
-            continue
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"Entry {i} name is not valid UTF-8: {exc}") from exc
 
-        # Skip blocks excluded by channel filter (saves decompression CPU).
-        if channel_filter is not None and not _channel_filter_keep(
-            name, channel_filter
-        ):
-            continue
+        if name in seen_names:
+            raise ValueError(f"Duplicate block name in index: {name!r}")
+        seen_names.add(name)
 
-        # Read block data (data_offset is absolute in Go format)
         block_offset = int(entry["data_offset"])
         disk_size = int(entry["disk_size"])
         orig_size = int(entry["orig_size"])
-        entry_flags = entry["flags"]
 
-        block_data = data[block_offset : block_offset + disk_size]
+        if block_offset < data_section_offset:
+            raise ValueError(
+                f"Block {name!r} data_offset ({block_offset}) < data_section_offset ({data_section_offset})"
+            )
+        if block_offset > file_size or disk_size > file_size - block_offset:
+            raise ValueError(
+                f"Block {name!r} extent [{block_offset}, {block_offset + disk_size}) "
+                f"exceeds file size ({file_size})"
+            )
 
-        # Decompress if needed — detect compression type per-block from flags
-        if (entry_flags & BLOCK_FLAG_COMPRESSED) and disk_size != orig_size:
-            if entry_flags & BLOCK_FLAG_LZ4:
-                block_comp_type = CompressionType.LZ4
-            elif entry_flags & BLOCK_FLAG_ZSTD:
-                block_comp_type = CompressionType.ZSTD
-            else:
-                # Fall back to header-level default
-                block_comp_type = compression_default
-            decompressor = Compressor(block_comp_type)
-            block_data = decompressor.decompress(block_data, orig_size)
+        comp_type = _resolve_block_compression(
+            entry["flags"], compression_default, name
+        )
+        if comp_type is not None and orig_size > MAX_DECOMPRESS_SIZE:
+            raise ValueError(
+                f"Block {name!r} orig_size ({orig_size}) exceeds MAX_DECOMPRESS_SIZE ({MAX_DECOMPRESS_SIZE})"
+            )
 
-        # Verify checksum on the logical block payload (uncompressed bytes)
-        checksum = entry["checksum"]
-        if checksum != 0:
-            actual = compute_crc32(block_data)
-            if actual != checksum:
-                raise ValueError(
-                    f"Checksum mismatch for {name}: "
-                    f"expected {checksum:08x}, got {actual:08x}"
-                )
+        named_entries.append((name, entry))
 
-        blocks[name] = block_data
+    return named_entries
+
+
+def _decode_block_payload(
+    block_data: bytes,
+    entry: Dict[str, Any],
+    name: str,
+    compression_default: CompressionType,
+) -> bytes:
+    """Decompress (if flagged) and CRC32C-verify a single block payload."""
+    orig_size = int(entry["orig_size"])
+    comp_type = _resolve_block_compression(entry["flags"], compression_default, name)
+    if comp_type is not None:
+        if orig_size > MAX_DECOMPRESS_SIZE:
+            raise ValueError(
+                f"Block {name!r} orig_size ({orig_size}) exceeds MAX_DECOMPRESS_SIZE ({MAX_DECOMPRESS_SIZE})"
+            )
+        block_data = Compressor(comp_type).decompress(block_data, orig_size)
+
+    checksum = entry["checksum"]
+    if checksum != 0:
+        actual = compute_crc32(block_data)
+        if actual != checksum:
+            raise ValueError(
+                f"Checksum mismatch for {name}: "
+                f"expected {checksum:08x}, got {actual:08x}"
+            )
+    return block_data
+
+
+def _read_blocks(
+    data: bytes,
+    channels: Optional[List[str]] = None,
+    lanes: Optional[List[str]] = None,
+    block_names: Optional[Set[str]] = None,
+) -> Dict[str, bytes]:
+    """Read blocks of W-SHARD binary data, uncompressed and CRC-verified.
+
+    When ``channels`` and/or ``lanes`` is provided, only blocks passing both
+    filters (plus ``meta/*``) are decoded. When ``block_names`` is provided,
+    only those exact block names are decoded.
+    """
+    lane_filter = _validate_lanes(lanes)
+    channel_filter = set(channels) if channels is not None else None
+    file_size = len(data)
+
+    hdr = _parse_and_validate_header(data[:HEADER_SIZE], file_size)
+    index_end = HEADER_SIZE + hdr["entry_count"] * INDEX_ENTRY_SIZE
+    index_data = data[HEADER_SIZE:index_end]
+    st_off = hdr["string_table_offset"]
+    ds_off = hdr["data_section_offset"]
+    string_table = data[st_off:ds_off]
+
+    named_entries = _parse_and_validate_entries(index_data, string_table, hdr, file_size)
+    compression_default = hdr["compression_default"]
+
+    blocks: Dict[str, bytes] = {}
+    for name, entry in named_entries:
+        if block_names is not None:
+            if name not in block_names:
+                continue
+        elif channel_filter is not None or lane_filter is not None:
+            if not _block_filter_keep(name, channel_filter, lane_filter):
+                continue
+
+        block_offset = int(entry["data_offset"])
+        disk_size = int(entry["disk_size"])
+        raw_block = data[block_offset : block_offset + disk_size]
+        blocks[name] = _decode_block_payload(
+            raw_block, entry, name, compression_default
+        )
 
     return blocks
 
 
-def _decode_wshard(data: bytes, channels: Optional[List[str]] = None) -> Episode:
-    """Decode W-SHARD binary data to Episode (channels filter: see _read_blocks)."""
-    return _episode_from_blocks(_read_blocks(data, channels))
+def _decode_wshard(
+    data: bytes,
+    channels: Optional[List[str]] = None,
+    lanes: Optional[List[str]] = None,
+) -> Episode:
+    """Decode W-SHARD binary data to Episode."""
+    return _episode_from_blocks(_read_blocks(data, channels=channels, lanes=lanes))
 
 
 # glyph SPEC-CANON.md §4 makes an integer past this an error rather than a
@@ -349,15 +659,13 @@ def _timebase_meta(tb: TimebaseSpec) -> Dict[str, Any]:
     Carries ``tick_hz`` as well as ``dt_ns``: both writers have to emit the same
     keys or the block hashes differently, and ``tick_hz`` is the lossless one of
     the pair -- 30 Hz round-trips through ``dt_ns`` as 30.0000003. Mirrors
-    ``episodeTimebaseMeta`` in go/shard/wshard.go, down to omitting ``tick_hz``
-    when it is unset.
+    ``episodeTimebaseMeta`` in go/shard/wshard.go, omitting ``tick_hz`` and
+    ``dt_ns`` when not ``ticks`` or ``tick_hz <= 0``.
     """
     meta: Dict[str, Any] = {"type": tb.type.value}
     if tb.type == TimebaseType.TICKS and tb.tick_hz > 0:
         meta["tick_hz"] = tb.tick_hz
         meta["dt_ns"] = round(1e9 / tb.tick_hz)
-    else:
-        meta["dt_ns"] = 33333333
     return meta
 
 
@@ -433,16 +741,66 @@ def _read_all(path_or_file: Union[str, Path, BinaryIO]) -> bytes:
     return path_or_file.read()
 
 
+def _read_single_block_streaming(
+    path: Union[str, Path], target_name: str
+) -> Optional[bytes]:
+    """Seek directly to a single block via the Shard v2 index without reading the file."""
+    with open(path, "rb") as fh:
+        file_size = os.fstat(fh.fileno()).st_size
+        header = fh.read(HEADER_SIZE)
+        hdr = _parse_and_validate_header(header, file_size)
+
+        index_size = hdr["entry_count"] * INDEX_ENTRY_SIZE
+        index_data = fh.read(index_size)
+
+        st_off = hdr["string_table_offset"]
+        st_size = hdr["data_section_offset"] - st_off
+        fh.seek(st_off)
+        string_table = fh.read(st_size)
+        if len(string_table) != st_size:
+            raise ValueError("String table truncated")
+
+        named_entries = _parse_and_validate_entries(
+            index_data, string_table, hdr, file_size
+        )
+
+        for name, entry in named_entries:
+            if name == target_name:
+                block_offset = int(entry["data_offset"])
+                disk_size = int(entry["disk_size"])
+                fh.seek(block_offset)
+                raw_block = fh.read(disk_size)
+                if len(raw_block) != disk_size:
+                    raise ValueError(
+                        f"Block {name!r} truncated: expected {disk_size} bytes, got {len(raw_block)}"
+                    )
+                return _decode_block_payload(
+                    raw_block, entry, name, hdr["compression_default"]
+                )
+    return None
+
+
+def _read_single_block(
+    path_or_file: Union[str, Path, BinaryIO], target_name: str
+) -> Optional[bytes]:
+    """Read a single named block, seeking directly on filesystem paths."""
+    if isinstance(path_or_file, (str, Path)):
+        return _read_single_block_streaming(path_or_file, target_name)
+    blocks = _read_blocks(_read_all(path_or_file), block_names={target_name})
+    return blocks.get(target_name)
+
+
 def episode_identity(path_or_file: Union[str, Path, BinaryIO]) -> str:
     """64-hex identity of a W-SHARD file: sha256 of its ``meta/identity`` block.
 
     Compression, alignment and index layout do not change it; any block's
-    content does. Trusts the block as written — use verify_identity to re-hash.
+    content does. Seeks directly to ``meta/identity`` on filesystem paths.
+    Trusts the block as written — use verify_identity to re-hash.
     """
-    blocks = _read_blocks(_read_all(path_or_file), channels=[])
-    if IDENTITY_BLOCK not in blocks:
+    ident = _read_single_block(path_or_file, IDENTITY_BLOCK)
+    if ident is None:
         raise ValueError("no meta/identity block (written before identity existed?)")
-    return hashlib.sha256(blocks[IDENTITY_BLOCK]).hexdigest()
+    return hashlib.sha256(ident).hexdigest()
 
 
 def episode_provenance(
@@ -450,14 +808,47 @@ def episode_provenance(
 ) -> Optional[Provenance]:
     """Read just the ``meta/provenance`` block, or None if the file has none.
 
-    Decodes no tensors, so walking a ``prev_identity`` chain is cheap in CPU.
-    Note it still reads the whole file's bytes, as ``episode_identity`` does;
-    Go's ``EpisodeProvenance`` seeks to the single entry instead.
+    Seeks directly to ``meta/provenance`` on filesystem paths without reading
+    the rest of the file, so walking a ``prev_identity`` chain over multi-GB
+    episodes is O(header + index + provenance block).
     """
-    blocks = _read_blocks(_read_all(path_or_file), channels=[])
-    if PROVENANCE_BLOCK not in blocks:
+    raw = _read_single_block(path_or_file, PROVENANCE_BLOCK)
+    if raw is None:
         return None
-    return _provenance_from_block(blocks[PROVENANCE_BLOCK])
+    return _provenance_from_block(raw)
+
+
+def _verify_identity_from_blocks(
+    blocks: Dict[str, bytes],
+    expected: Optional[str] = None,
+) -> str:
+    """Verify ``meta/identity`` against an already-decoded ``blocks`` dict."""
+    if expected is not None:
+        expected = expected.strip().lower()
+        if len(expected) != 64 or not all(c in "0123456789abcdef" for c in expected):
+            raise ValueError(f"expected must be 64 hex characters, got {expected!r}")
+    ident = blocks.get(IDENTITY_BLOCK)
+    if ident is None:
+        raise ValueError("no meta/identity block (written before identity existed?)")
+    if not is_canonical(ident):
+        raise ValueError("meta/identity is not canonical JSON")
+    parsed = json.loads(ident)
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("entries"), dict):
+        raise ValueError("meta/identity has invalid structure")
+    want = parsed["entries"]
+    got = _identity_leaves(blocks)
+    for name in sorted(set(want) | set(got)):
+        if want.get(name) != got.get(name):
+            raise ValueError(
+                f"identity mismatch at {name}: committed {want.get(name)}, file has {got.get(name)}"
+            )
+    identity = hashlib.sha256(ident).hexdigest()
+    if expected is not None and identity != expected:
+        raise ValueError(
+            f"identity is {identity}, expected {expected}: the file is "
+            f"internally consistent but is not the one that identity names"
+        )
+    return identity
 
 
 def verify_identity(
@@ -488,25 +879,7 @@ def verify_identity(
         if len(expected) != 64 or not all(c in "0123456789abcdef" for c in expected):
             raise ValueError(f"expected must be 64 hex characters, got {expected!r}")
     blocks = _read_blocks(_read_all(path_or_file))
-    ident = blocks.get(IDENTITY_BLOCK)
-    if ident is None:
-        raise ValueError("no meta/identity block (written before identity existed?)")
-    if not is_canonical(ident):
-        raise ValueError("meta/identity is not canonical JSON")
-    want = json.loads(ident)["entries"]
-    got = _identity_leaves(blocks)
-    for name in sorted(set(want) | set(got)):
-        if want.get(name) != got.get(name):
-            raise ValueError(
-                f"identity mismatch at {name}: committed {want.get(name)}, file has {got.get(name)}"
-            )
-    identity = hashlib.sha256(ident).hexdigest()
-    if expected is not None and identity != expected:
-        raise ValueError(
-            f"identity is {identity}, expected {expected}: the file is "
-            f"internally consistent but is not the one that identity names"
-        )
-    return identity
+    return _verify_identity_from_blocks(blocks, expected=expected)
 
 
 def _episode_from_blocks(blocks: Dict[str, bytes]) -> Episode:
@@ -611,6 +984,13 @@ def _episode_from_blocks(blocks: Dict[str, bytes]) -> Episode:
         ep.terminations.data = ep.terminations.data.astype(np.bool_)
         ep.terminations.dtype = DType.BOOL
 
+    if "truncation" in blocks:
+        ep.truncations = _parse_simple_tensor(
+            blocks["truncation"], "truncation", DType.UINT8
+        )
+        ep.truncations.data = ep.truncations.data.astype(np.bool_)
+        ep.truncations.dtype = DType.BOOL
+
     # Omen blocks: omen/{channel_id}/{model_id}. dtype/shape come from
     # meta/channels; a file whose writer declared neither falls back to raw
     # uint8 bytes rather than guessing a dtype.
@@ -687,73 +1067,53 @@ def _episode_from_blocks(blocks: Dict[str, bytes]) -> Episode:
     return ep
 
 
-def _decode_wshard_streaming(path: str, channel_filter: set) -> Episode:
+def _decode_wshard_streaming(
+    path: str,
+    channel_filter: Optional[Set[str]] = None,
+    lane_filter: Optional[Set[str]] = None,
+) -> Episode:
     """Stream-decode a wshard file, reading only header + index + string table
-    + the blocks selected by ``channel_filter``. Used by ``load_wshard`` when
-    a path and explicit channel filter are both supplied — saves wall time on
-    large files (50 MB → ~50 µs vs ~4 ms for a single-channel fetch).
+    + the blocks selected by ``channel_filter`` and ``lane_filter``.
+
+    Evaluates the lane and channel filters BEFORE seeking to ``data_offset``,
+    reading payload bytes, or decompressing.
     """
     with open(path, "rb") as fh:
+        file_size = os.fstat(fh.fileno()).st_size
         header = fh.read(HEADER_SIZE)
-        if len(header) < HEADER_SIZE:
-            raise ValueError("Data too short for W-SHARD header")
-        if header[:4] != MAGIC:
-            raise ValueError(f"Invalid W-SHARD magic: {header[:4]!r}")
-        if header[4] != VERSION:
-            raise ValueError(f"Unsupported W-SHARD version: {header[4]}")
-        if header[5] != ROLE_WSHARD:
-            raise ValueError(f"Invalid W-SHARD role: {header[5]}")
+        hdr = _parse_and_validate_header(header, file_size)
 
-        compression_default = compression_from_byte(header[9])
-        index_entry_size = struct.unpack("<H", header[10:12])[0]
-        entry_count = struct.unpack("<I", header[12:16])[0]
-        string_table_offset = struct.unpack("<Q", header[16:24])[0]
-        data_section_offset = struct.unpack("<Q", header[24:32])[0]
+        index_size = hdr["entry_count"] * INDEX_ENTRY_SIZE
+        index_data = fh.read(index_size)
 
-        index_data = fh.read(entry_count * index_entry_size)
+        st_off = hdr["string_table_offset"]
+        st_size = hdr["data_section_offset"] - st_off
+        fh.seek(st_off)
+        string_table = fh.read(st_size)
+        if len(string_table) != st_size:
+            raise ValueError("String table truncated")
 
-        string_table_size = data_section_offset - string_table_offset
-        fh.seek(string_table_offset)
-        string_table = fh.read(string_table_size)
+        named_entries = _parse_and_validate_entries(
+            index_data, string_table, hdr, file_size
+        )
+        compression_default = hdr["compression_default"]
 
         blocks: Dict[str, bytes] = {}
-        for i in range(entry_count):
-            raw = index_data[i * index_entry_size : (i + 1) * index_entry_size]
-            entry = _parse_index_entry(raw)
-            name_offset = entry["name_offset"]
-            name_len = entry["name_len"]
-            if name_offset + name_len > len(string_table):
-                continue
-            name = string_table[name_offset : name_offset + name_len].decode("utf-8")
-            if not _channel_filter_keep(name, channel_filter):
+        for name, entry in named_entries:
+            if not _block_filter_keep(name, channel_filter, lane_filter):
                 continue
 
-            fh.seek(int(entry["data_offset"]))
+            block_offset = int(entry["data_offset"])
             disk_size = int(entry["disk_size"])
-            orig_size = int(entry["orig_size"])
-            block_data = fh.read(disk_size)
-
-            entry_flags = entry["flags"]
-            if (entry_flags & BLOCK_FLAG_COMPRESSED) and disk_size != orig_size:
-                if entry_flags & BLOCK_FLAG_LZ4:
-                    block_comp_type = CompressionType.LZ4
-                elif entry_flags & BLOCK_FLAG_ZSTD:
-                    block_comp_type = CompressionType.ZSTD
-                else:
-                    block_comp_type = compression_default
-                block_data = Compressor(block_comp_type).decompress(
-                    block_data, orig_size
+            fh.seek(block_offset)
+            raw_block = fh.read(disk_size)
+            if len(raw_block) != disk_size:
+                raise ValueError(
+                    f"Block {name!r} truncated: expected {disk_size} bytes, got {len(raw_block)}"
                 )
-
-            checksum = entry["checksum"]
-            if checksum != 0:
-                actual = compute_crc32(block_data)
-                if actual != checksum:
-                    raise ValueError(
-                        f"Checksum mismatch for {name}: "
-                        f"expected {checksum:08x}, got {actual:08x}"
-                    )
-            blocks[name] = block_data
+            blocks[name] = _decode_block_payload(
+                raw_block, entry, name, compression_default
+            )
 
     return _episode_from_blocks(blocks)
 
@@ -762,6 +1122,7 @@ def _encode_wshard(
     ep: Episode,
     compression: CompressionType = CompressionType.NONE,
     compression_level: CompressionLevel = CompressionLevel.DEFAULT,
+    content_types: Optional[Dict[str, int]] = None,
 ) -> bytes:
     """Encode Episode to W-SHARD binary format."""
     # Build blocks
@@ -791,7 +1152,8 @@ def _encode_wshard(
     # Gap 1: Chunked episode fields (optional, backward compat)
     if ep.chunk_index is not None:
         meta_episode["chunk_index"] = ep.chunk_index
-        meta_episode["total_chunks"] = ep.total_chunks
+        if ep.total_chunks is not None:
+            meta_episode["total_chunks"] = ep.total_chunks
     if ep.timestep_range is not None:
         meta_episode["timestep_range"] = ep.timestep_range
     blocks["meta/episode"] = _meta_block(meta_episode)
@@ -859,6 +1221,10 @@ def _encode_wshard(
     # Done
     if ep.terminations:
         blocks["done"] = _encode_tensor(ep.terminations)
+
+    # Truncation (optional; omitted when None to preserve v0.1 identity parity)
+    if ep.truncations is not None:
+        blocks["truncation"] = _encode_tensor(ep.truncations)
 
     # Omen blocks (cached model predictions): omen/{channel_id}/{model_id}
     for ch_id, models in ep.omens.items():
@@ -963,12 +1329,19 @@ def _encode_wshard(
 
     total_size = current_offset
 
+    # Content types map (default 0 on v0.1; sets ShardFlagHasContentTypes when non-zero)
+    block_content_types: Dict[str, int] = dict(content_types) if content_types else {}
+    has_content_types = any(
+        block_content_types.get(name, 0) != 0 for name in sorted_names
+    )
+    header_flags = SHARD_FLAG_HAS_CONTENT_TYPES if has_content_types else 0
+
     # Build header
     header = bytearray(HEADER_SIZE)
     header[0:4] = MAGIC
     header[4] = VERSION
     header[5] = ROLE_WSHARD
-    struct.pack_into("<H", header, 6, 0)  # flags
+    struct.pack_into("<H", header, 6, header_flags)  # flags
     header[8] = DEFAULT_ALIGNMENT  # alignment
     header[9] = compression_byte(compression)  # compression
     struct.pack_into("<H", header, 10, INDEX_ENTRY_SIZE)
@@ -986,6 +1359,7 @@ def _encode_wshard(
         orig_size = orig_sizes[name]
         flags = block_flags[name]
         checksum = compute_crc32(blocks[name])
+        ct = int(block_content_types.get(name, 0)) & 0xFFFF
 
         entry = bytearray(INDEX_ENTRY_SIZE)
         # xxHash64 name hash, matching Go's xxhash.Sum64String()
@@ -998,6 +1372,7 @@ def _encode_wshard(
         struct.pack_into("<Q", entry, 24, disk_size)
         struct.pack_into("<Q", entry, 32, orig_size)
         struct.pack_into("<I", entry, 40, checksum)
+        struct.pack_into("<H", entry, 44, ct)
         index.extend(entry)
 
     # Assemble file
@@ -1021,7 +1396,11 @@ def _encode_wshard(
 
 
 def _parse_index_entry(data: bytes) -> Dict[str, Any]:
-    """Parse a single index entry."""
+    """Parse a single 48-byte index entry."""
+    if len(data) < INDEX_ENTRY_SIZE:
+        raise ValueError(
+            f"Index entry too short: got {len(data)} bytes, expected {INDEX_ENTRY_SIZE}"
+        )
     return {
         "name_hash": struct.unpack("<Q", data[0:8])[0],
         "name_offset": struct.unpack("<I", data[8:12])[0],
@@ -1031,6 +1410,8 @@ def _parse_index_entry(data: bytes) -> Dict[str, Any]:
         "disk_size": struct.unpack("<Q", data[24:32])[0],
         "orig_size": struct.unpack("<Q", data[32:40])[0],
         "checksum": struct.unpack("<I", data[40:44])[0],
+        "content_type": struct.unpack("<H", data[44:46])[0],
+        "reserved_hi": struct.unpack("<H", data[46:48])[0],
     }
 
 
@@ -1187,8 +1568,24 @@ def _parse_simple_tensor(
 
 
 def _encode_tensor(ch: Channel) -> bytes:
-    """Encode a channel to raw bytes."""
-    return ch.data.tobytes()
+    """Encode a channel to raw little-endian bytes, rejecting dtype mismatches."""
+    expected = ch.dtype.numpy_dtype
+    actual = ch.data.dtype
+    # Allow uint16 raw storage for bfloat16 regardless of whether ml_dtypes is installed
+    if ch.dtype == DType.BFLOAT16 and actual.newbyteorder("=") == np.dtype(np.uint16):
+        arr = np.ascontiguousarray(ch.data)
+        if arr.dtype.byteorder == ">":
+            arr = arr.astype("<u2")
+        return arr.tobytes()
+    if actual != expected and actual.newbyteorder("=") != expected.newbyteorder("="):
+        raise ValueError(
+            f"Channel '{ch.name}' dtype mismatch: declared {ch.dtype.value} "
+            f"({expected}), got {actual}"
+        )
+    arr = np.ascontiguousarray(ch.data)
+    if arr.dtype.itemsize > 1 and arr.dtype.byteorder == ">":
+        arr = arr.astype(arr.dtype.newbyteorder("<"))
+    return arr.tobytes()
 
 
 def decode_residuals(ep: Episode) -> None:
