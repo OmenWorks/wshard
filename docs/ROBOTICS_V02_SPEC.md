@@ -395,7 +395,7 @@ def align(
 - `np.ndarray` / `Sequence[int]`: converted to 1-D `np.int64`; validated monotonic non-decreasing (`M = len(target_ts) > 0`).
 - `"signal/<ch>"` / `"action/<ch>"` / bare `"<ch>"`: uses that channel's resolved timeline (`ch.timestamps_ns`, or video `pts_ns`, or episode timeline).
 - `"episode"`: uses `ep.timestamps_ns` if present, else `np.round(np.arange(ep.length) * (1e9 / ep.timebase.tick_hz)).astype(np.int64)`.
-- `"<rate>hz"` (case-insensitive, e.g. `"50hz"`, `"30.0hz"`): uniform grid from `t_start = max(min_ts_per_channel)`? No — `t_start = min_ts_across_selected_channels`, `t_end = max_ts_across_selected_channels`, step `dt = round(1e9 / rate)`, `np.arange(t_start, t_end + 1, dt, dtype=np.int64)`.
+- `"<rate>hz"` (case-insensitive, e.g. `"50hz"`, `"30.0hz"`): uniform grid from `t_start = min_ts_across_selected_channels`, `t_end = max_ts_across_selected_channels`, step `dt = round(1e9 / rate)`, `np.arange(t_start, t_end + 1, dt, dtype=np.int64)`.
 
 #### Source Timeline Resolution for Each Channel
 1. `ch.timestamps_ns` if present;
