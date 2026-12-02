@@ -1,0 +1,334 @@
+{
+  "git_sha": "915bbf0e5bfa8db393cb13394244d89e46fc2ec8",
+  "prereg_sha256": "0089637b1e6d62845766ef07a4d2b4b4b4653c9e2e4d192821fc55a0eb18d1a5",
+  "timestamp_utc": "2026-12-02T17:54:09Z",
+  "cpu_model": "AMD Ryzen 7 7700X 8-Core Processor",
+  "python_version": "3.12.15",
+  "go_version": "go version go1.25.5 X:nodwarf5 linux/amd64",
+  "package_versions": {
+    "numpy": "2.5.5",
+    "pyarrow": "26.0.1",
+    "av": "19.0.2",
+    "h5py": "3.16.0",
+    "mcap": "1.6.0",
+    "zstandard": "0.25.0",
+    "lz4": "4.4.5",
+    "PIL": "13.0.0",
+    "xxhash": "installed"
+  },
+  "seed": 42,
+  "suite": "B5",
+  "verdict": "PASS",
+  "gates": {
+    "state_action_selective_vs_parquet_arrow": {
+      "class": "Class 3",
+      "warmup_runs": 5,
+      "timed_runs": 30,
+      "wshard_selective_ms": {
+        "median": 0.13927347026765347,
+        "mean": 0.16834859270602465,
+        "min": 0.13006606604903936,
+        "max": 0.9974580025300384,
+        "p95": 0.16195416101254517,
+        "p99": 0.7581639126874513,
+        "ci90_low": 0.13526598922908306,
+        "ci90_high": 0.1413279678672552
+      },
+      "parquet_lean_arrow_ms": {
+        "median": 0.5795669858343899,
+        "mean": 0.5990421554694574,
+        "min": 0.5504820728674531,
+        "max": 0.8111860370263457,
+        "p95": 0.7254868978634472,
+        "p99": 0.8076555386651307,
+        "ci90_low": 0.5734400474466383,
+        "ci90_high": 0.5958579713478684
+      },
+      "wshard_full_load_ms": {
+        "median": 33.60301209613681,
+        "mean": 33.641188126057386,
+        "min": 33.439691993407905,
+        "max": 33.96535792853683,
+        "p95": 33.881808747537434,
+        "p99": 33.94864809233695,
+        "ci90_low": 33.526666928082705,
+        "ci90_high": 33.70923304464668
+      },
+      "ratio_wshard_over_parquet": {
+        "ratio_median": 0.24030607966246473,
+        "ci90_low": 0.23185397882650782,
+        "ci90_high": 0.2443083327429576
+      },
+      "speedup_vs_full_load": {
+        "ratio_median": 231.850364746573,
+        "ci90_low": 226.08177151976614,
+        "ci90_high": 239.45132539187026
+      },
+      "threshold": "WShard <= 1.5x of Parquet lean state-only read AND >= 1.5x faster than full-file read",
+      "verdict": "PASS"
+    },
+    "multimodal_d3_480p_storage_and_fsync": {
+      "class": "Class 3",
+      "warmup_runs": 1,
+      "timed_runs": 5,
+      "sizes_bytes": {
+        "wshard_video_h264": 466656,
+        "parquet_plus_mp4_h264": 466751,
+        "npz_deflate_raw": 196046389,
+        "hdf5_gzip4_raw": 154253266
+      },
+      "size_ratio_vs_parquet_mp4": 0.9997964653530469,
+      "smaller_than_npz_x": 420.1090074915998,
+      "smaller_than_hdf5_x": 330.5502682918467,
+      "write_fsync_true_ms": {
+        "wshard_video": {
+          "median": 277.95318502467126,
+          "mean": 276.52593760285527,
+          "min": 271.5660759713501,
+          "max": 279.7085769707337,
+          "p95": 279.480663780123,
+          "p99": 279.66299433261156,
+          "ci90_low": 271.5660759713501,
+          "ci90_high": 279.7085769707337
+        },
+        "parquet_mp4": {
+          "median": 245.12214504648,
+          "mean": 244.77154503110796,
+          "min": 240.04992400296032,
+          "max": 248.2212909962982,
+          "p95": 248.08354619890451,
+          "p99": 248.19374203681946,
+          "ci90_low": 240.04992400296032,
+          "ci90_high": 248.2212909962982
+        },
+        "npz_deflate_single": 5313.073955010623,
+        "hdf5_gzip4_single": 3689.3913039239123
+      },
+      "write_fsync_false_ms": {
+        "wshard_video": {
+          "median": 270.12998796999454,
+          "mean": 272.49548139516264,
+          "min": 262.30140996631235,
+          "max": 287.87868202198297,
+          "p95": 284.71300422679633,
+          "p99": 287.24554646294564,
+          "ci90_low": 262.30140996631235,
+          "ci90_high": 287.87868202198297
+        },
+        "parquet_mp4": {
+          "median": 241.85778596438468,
+          "mean": 244.1238386090845,
+          "min": 237.76266491040587,
+          "max": 258.3430780796334,
+          "p95": 255.51624547224495,
+          "p99": 257.7777115581557,
+          "ci90_low": 237.76266491040587,
+          "ci90_high": 258.3430780796334
+        },
+        "npz_deflate_single": 5183.662833063863,
+        "hdf5_gzip4_single": 3575.5435089813545
+      },
+      "threshold": "WShard-video size <= 1.05x Parquet+MP4 AND >= 4.0x smaller than NPZ/HDF5 raw tensors",
+      "verdict": "PASS"
+    },
+    "go_sealed_create_and_read_benchmarks": {
+      "class": "Class 1/3",
+      "verify_identity_test_passed": true,
+      "benchmarks_ns_per_op": {
+        "BenchmarkWriteNone": {
+          "samples": [
+            29786751.0,
+            29291442.0,
+            29233330.0
+          ],
+          "median": 29291442.0
+        },
+        "BenchmarkWriteZstd": {
+          "samples": [
+            172300436.0,
+            174184112.0,
+            176445822.0
+          ],
+          "median": 174184112.0
+        },
+        "BenchmarkWriteLz4": {
+          "samples": [
+            106344937.0,
+            105783408.0,
+            108836617.0
+          ],
+          "median": 106344937.0
+        },
+        "BenchmarkReadNone": {
+          "samples": [
+            5301597.0,
+            5539454.0,
+            4948253.0
+          ],
+          "median": 5301597.0
+        },
+        "BenchmarkReadZstd": {
+          "samples": [
+            51727288.0,
+            48849883.0,
+            51472186.0
+          ],
+          "median": 51472186.0
+        },
+        "BenchmarkReadLz4": {
+          "samples": [
+            11517378.0,
+            11288946.0,
+            11085881.0
+          ],
+          "median": 11288946.0
+        },
+        "BenchmarkOpenAndIndex": {
+          "samples": [
+            8171.0,
+            8380.0,
+            8107.0
+          ],
+          "median": 8171.0
+        },
+        "BenchmarkPartialReadCtrlTyped": {
+          "samples": [
+            31656.0,
+            31301.0,
+            30988.0
+          ],
+          "median": 31301.0
+        },
+        "BenchmarkPartialReadCtrl": {
+          "samples": [
+            12392.0,
+            12606.0,
+            12612.0
+          ],
+          "median": 12606.0
+        }
+      },
+      "read_none_vs_v01_delta_pct": 2.1315169416933433,
+      "threshold": "100% pass VerifyIdentity; BenchmarkReadNone regression <= +10% vs v0.1 (5.19 ms)",
+      "verdict": "PASS"
+    },
+    "streaming_writer_p99_us": {
+      "class": "Class 3",
+      "warmup_runs": 3,
+      "timed_runs": 10,
+      "step_p50_us": {
+        "median": 3.512,
+        "mean": 3.5188,
+        "min": 3.477,
+        "max": 3.597,
+        "p95": 3.57,
+        "p99": 3.5916,
+        "ci90_low": 3.501,
+        "ci90_high": 3.527
+      },
+      "step_p95_us": {
+        "median": 3.682,
+        "mean": 4.0820399999999974,
+        "min": 3.657,
+        "max": 5.681,
+        "p95": 5.383752499999996,
+        "p99": 5.6215505,
+        "ci90_low": 3.667,
+        "ci90_high": 4.298499999999993
+      },
+      "step_p99_us": {
+        "median": 6.262250000000005,
+        "mean": 6.340131000000003,
+        "min": 5.991,
+        "max": 6.843100000000002,
+        "p95": 6.748154500000002,
+        "p99": 6.824110900000003,
+        "ci90_low": 6.102,
+        "ci90_high": 6.5721000000000025
+      },
+      "raw_p99_samples_us": [
+        6.843100000000002,
+        6.262400000000008,
+        6.121210000000005,
+        6.5721000000000025,
+        6.563090000000002,
+        6.632110000000002,
+        6.262100000000002,
+        6.102,
+        6.052200000000004,
+        5.991
+      ],
+      "end_episode_ms": {
+        "median": 0.7853420102037489,
+        "mean": 0.7870267028920352,
+        "min": 0.7715409155935049,
+        "max": 0.8073680801317096,
+        "p95": 0.8051720215007663,
+        "p99": 0.8069288684055209,
+        "ci90_low": 0.7836930453777313,
+        "ci90_high": 0.7913879817351699
+      },
+      "stream_peak_mib": 0.9544334411621094,
+      "batch_peak_mib": 1.9838685989379883,
+      "identity_parity_with_batch": true,
+      "threshold": "Per-step write_timestep() p99 90% CI UB <= 100 us",
+      "verdict": "PASS"
+    },
+    "many_files_1000_index_scan_3way": {
+      "class": "Class 3",
+      "wpack_ms": {
+        "median": 2.7003809809684753,
+        "mean": 2.7316287625581026,
+        "min": 2.5169539730995893,
+        "max": 3.3110369695350528,
+        "p95": 3.035330784041434,
+        "p99": 3.255895732436329,
+        "ci90_low": 2.6208299677819014,
+        "ci90_high": 2.784299897029996
+      },
+      "wshard_loose_ms": {
+        "median": 48.423434025608,
+        "mean": 48.82832085713744,
+        "min": 46.74684000201523,
+        "max": 51.969875930808485,
+        "p95": 51.408813346642994,
+        "p99": 51.85766341397539,
+        "ci90_low": 47.249570954591036,
+        "ci90_high": 49.821179010905325
+      },
+      "npz_namelist_ms": {
+        "median": 19.41308402456343,
+        "mean": 19.452434397923447,
+        "min": 19.125789985992014,
+        "max": 19.9521939503029,
+        "p95": 19.82152283890173,
+        "p99": 19.926059728022665,
+        "ci90_low": 19.26602504681796,
+        "ci90_high": 19.537508953362703
+      },
+      "speedup_vs_loose": {
+        "ratio_median": 17.932074906053156,
+        "ci90_low": 17.231090902219552,
+        "ci90_high": 18.632129678230548
+      },
+      "speedup_vs_npz": {
+        "ratio_median": 7.189016720744732,
+        "ci90_low": 6.960396420045797,
+        "ci90_high": 7.436888763251486
+      },
+      "threshold": "Honest 3-way table with 90% CIs; .wpack strictly fastest",
+      "verdict": "PASS"
+    },
+    "verdict_gates_v2_floor_identical_control": {
+      "class": "Class 3",
+      "ratio_baseline_vs_self": {
+        "ratio_median": 1.007657493778832,
+        "ci90_low": 0.9907731725797232,
+        "ci90_high": 1.0287266466286649
+      },
+      "within_0_95_to_1_05": true,
+      "threshold": "Baseline vs self median ratio within [0.95, 1.05] (0 false regressions)",
+      "verdict": "PASS"
+    }
+  }
+}

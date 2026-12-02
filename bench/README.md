@@ -11,11 +11,17 @@ Per `/home/omen/wsrl-lab/PHASE2.md` and `PHASE3.md`:
 - On local NVMe SSD with small 96×96 episodes (`pusht`), PyTorch dataloading is **~0.7% of GPU step time** (`0.001 s` data vs `0.139 s` model update). W-SHARD does **not** claim fabricated GPU training-throughput speedups from local container decode speed.
 - What W-SHARD provides over multi-file or unsealed containers is **single-file cryptographic sealing (`meta/identity`)**, **short-GOP random-access video blocks (`ContentTypeVideo` + `WVID`)**, **causal leak-proof multi-rate alignment (`ep.align()`)**, **zero-duplication cryptographically-linked derived overlays (`meta/overlay` + `lanes=`)**, **`.wpack` 2-RTT HTTP/S3 Range-GET dataset bundles**, and **calibrated data-hygiene QA (`wshard qa`)**.
 
-## How to Run
+## How to Run (Memory-Capped Recommended)
 
 ```bash
 # Full Robotics v0.2 Preregistered Suite (B1-B7 -> emits JSON receipts under bench/receipts/)
-PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=py python bench/bench_robotics_v02.py
+# Wrapped in Linux cgroup v2 hard cap (3 GiB RAM, 512 MiB swap) + in-process RSS guard + NVMe scratch:
+systemd-run --user --scope -p MemoryMax=3G -p MemorySwapMax=512M \
+  env WSHARD_BENCH_SCRATCH=/tmp/wshard-bench-scratch \
+      WSHARD_BENCH_MAX_MEM_MB=2800 \
+      OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4 \
+      PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=py \
+      python bench/bench_robotics_v02.py
 
 # Fair Python Container Benchmark (WShard vs NPZ vs HDF5, matched fsync=True & fsync=False)
 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=py python bench/bench_python.py

@@ -1,0 +1,21 @@
+{
+  "wvid_fuzz_escapes_after_rec0_fix": 0,
+  "d3_gop30_seek_signal_bytes_over_gop_median": 1.0,
+  "d3_gop30_seek_total_bytes_over_header_index_gop_median": 1.0,
+  "drop_probe_zstd_on_h264": {
+    "raw_h264_bytes": 422549,
+    "zstd_h264_bytes": 413937,
+    "size_delta_pct": -2.038106823114006,
+    "compress_overhead_ms": 1.1493850033730268,
+    "decision": "DROPPED (uncompressed ContentTypeVideo mandatory)"
+  },
+  "drop_probe_long_gop250_vs_gop30": {
+    "gop30_file_bytes": 466656,
+    "gop250_file_bytes": 416768,
+    "size_delta_pct": -10.690530069258726,
+    "gop30_seek_median_ms": 2.2026789956726134,
+    "gop250_seek_median_ms": 11.722217488568276,
+    "seek_slowdown_x": 5.3218001858635615,
+    "decision": "DROPPED (short GOP=30 kept as robotics default)"
+  }
+}

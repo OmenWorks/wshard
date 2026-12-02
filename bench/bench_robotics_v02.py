@@ -19,6 +19,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from fractions import Fraction
+import gc
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
@@ -130,7 +131,33 @@ PUSHT_WSHARD_DIR = PUSHT_ROOT / "wshard"
 PUSHT_DERIVED_DIR = Path("/home/omen/wsrl-lab/pusht-derived")
 PREREG_PATH = BENCH_DIR / "PREREGISTERED_BENCHMARKS.md"
 RECEIPTS_DIR = BENCH_DIR / "receipts"
-SCRATCH_ROOT = Path("/tmp/wshard-bench-scratch")
+SCRATCH_ROOT = Path(os.environ.get("WSHARD_BENCH_SCRATCH", "/tmp/wshard-bench-scratch"))
+MAX_RSS_MB = float(os.environ.get("WSHARD_BENCH_MAX_MEM_MB", "2800"))
+
+
+def _current_rss_mb() -> float:
+    try:
+        for line in Path("/proc/self/status").read_text(encoding="utf-8").splitlines():
+            if line.startswith("VmRSS:"):
+                return int(line.split()[1]) / 1024.0
+    except OSError:
+        pass
+    return 0.0
+
+
+def _check_rss_cap(stage: str) -> None:
+    rss = _current_rss_mb()
+    if MAX_RSS_MB > 0 and rss > MAX_RSS_MB:
+        raise MemoryError(
+            f"Benchmark RSS cap exceeded at {stage}: {rss:.1f} MiB > {MAX_RSS_MB:.1f} MiB "
+            f"(set WSHARD_BENCH_MAX_MEM_MB or run inside systemd-run --user --scope -p MemoryMax=3G)"
+        )
+
+
+def _parse_entries_from_raw(raw: bytes, hdr: Dict[str, Any]) -> List[Tuple[str, Dict[str, Any]]]:
+    idx_end = HEADER_SIZE + hdr["entry_count"] * 48
+    st = raw[hdr["string_table_offset"] : hdr["data_section_offset"]]
+    return _parse_and_validate_entries(raw[HEADER_SIZE:idx_end], st, hdr, len(raw))
 
 
 # ===========================================================================
@@ -187,7 +214,7 @@ def compute_video_quality(
     ref_u8: np.ndarray,
     dec_u8: np.ndarray,
     *,
-    batch_size: int = 16,
+    batch_size: int = 2,
     compute_ci: bool = True,
 ) -> Dict[str, Any]:
     """Compute per-frame PSNR (dB), Wang-2004 8x8 SSIM, and pixel MAE (/255) in RAM-bounded batches."""
@@ -447,7 +474,7 @@ class _TelemetryRangeServer:
 
 def _go_env() -> Dict[str, str]:
     env = os.environ.copy()
-    env["GOCACHE"] = "/tmp/go-build-cache"
+    env.setdefault("GOCACHE", "/tmp/go-build-cache")
     env["GOTMPDIR"] = "/tmp"
     return env
 
@@ -478,10 +505,9 @@ def run_suite_b1(scratch: Path, shared: Dict[str, Any]) -> Dict[str, Any]:
     b1_dir.mkdir(parents=True, exist_ok=True)
     gates: Dict[str, Any] = {}
 
-    # 1. Generate D3-syn-480p & D4-syn-720p
-    print("  [B1] Generating D3-syn-480p (300x480x640x3) & D4-syn-720p (150x720x1280x3) ...")
+    # 1. Generate D3-syn-480p (generate D4-syn-720p lazily right before its gate to keep RSS low)
+    print("  [B1] Generating D3-syn-480p (300x480x640x3) ...")
     ep_d3_raw, d3_frames = generate_procedural_robotics_episode("d3_syn_480p", 300, 480, 640, seed=42, fps=30.0)
-    ep_d4_raw, d4_frames = generate_procedural_robotics_episode("d4_syn_720p", 150, 720, 1280, seed=43, fps=30.0)
     shared["ep_d3_raw"] = ep_d3_raw
     shared["d3_frames"] = d3_frames
 
@@ -492,10 +518,23 @@ def run_suite_b1(scratch: Path, shared: Dict[str, Any]) -> Dict[str, Any]:
     shared["d3_zstd_path"] = d3_zstd_path
     shared["d3_zstd_bytes"] = d3_zstd_bytes
 
+    def _ep_with_video(src_ep: Episode, vid_ch: Channel) -> Episode:
+        out = Episode(
+            id=src_ep.id,
+            env_id=src_ep.env_id,
+            length=src_ep.length,
+            timebase=src_ep.timebase,
+            observations={"joint_pos": src_ep.observations["joint_pos"], "cam_high": vid_ch},
+            actions=dict(src_ep.actions),
+            rewards=src_ep.rewards,
+            terminations=src_ep.terminations,
+        )
+        return out
+
     # Encode D3-syn-480p with H.264 (crf=23, gop=30), MJPEG (q=90), AV1 (crf=30, gop=30)
-    ep_d3_h264 = ep_d3_raw.clone()
-    ep_d3_h264.observations["cam_high"] = encode_video_channel(
-        "cam_high", d3_frames, codec="h264", fps=30.0, gop_size=30, crf=23
+    ep_d3_h264 = _ep_with_video(
+        ep_d3_raw,
+        encode_video_channel("cam_high", d3_frames, codec="h264", fps=30.0, gop_size=30, crf=23),
     )
     d3_h264_path = b1_dir / "d3_h264_crf23.wshard"
     save_wshard(ep_d3_h264, d3_h264_path, compression=CompressionType.ZSTD)
@@ -703,7 +742,9 @@ def run_suite_b1(scratch: Path, shared: Dict[str, Any]) -> Dict[str, Any]:
     }
 
     dec_d3_h264 = decode_video_frames(ep_d3_h264.observations["cam_high"])
-    q_d3_h264 = compute_video_quality(d3_frames, dec_d3_h264)
+    q_d3_h264 = compute_video_quality(d3_frames, dec_d3_h264, batch_size=2)
+    del dec_d3_h264
+    gc.collect()
     gates["d3_syn_480p_h264_crf23_quality"] = {
         "class": "Class 3",
         **q_d3_h264,
@@ -720,32 +761,42 @@ def run_suite_b1(scratch: Path, shared: Dict[str, Any]) -> Dict[str, Any]:
         ),
     }
 
-    # D4-syn-720p H.264 crf=23 & AV1 crf=30 on D3-syn-480p
+    # D4-syn-720p H.264 crf=23 (generated lazily and freed immediately after scoring)
+    print("  [B1] Generating & scoring D4-syn-720p (150x720x1280x3) ...")
+    ep_d4_raw, d4_frames = generate_procedural_robotics_episode("d4_syn_720p", 150, 720, 1280, seed=43, fps=30.0)
     ch_d4_h264 = encode_video_channel("cam_high", d4_frames, codec="h264", fps=30.0, gop_size=30, crf=23)
-    ep_d4_h264 = ep_d4_raw.clone()
-    ep_d4_h264.observations["cam_high"] = ch_d4_h264
+    ep_d4_h264 = _ep_with_video(ep_d4_raw, ch_d4_h264)
     d4_h264_path = b1_dir / "d4_h264_crf23.wshard"
     save_wshard(ep_d4_h264, d4_h264_path, compression=CompressionType.ZSTD)
-    q_d4_h264 = compute_video_quality(d4_frames, decode_video_frames(ch_d4_h264), batch_size=15)
+    d4_dec = decode_video_frames(ch_d4_h264)
+    q_d4_h264 = compute_video_quality(d4_frames, d4_dec, batch_size=1)
+    d4_raw_nbytes = int(d4_frames.nbytes)
+    del d4_dec, ep_d4_h264, ch_d4_h264, ep_d4_raw, d4_frames
+    gc.collect()
     gates["d4_syn_720p_h264_crf23"] = {
         "class": "Class 3",
-        "raw_mb": d4_frames.nbytes / 1_048_576.0,
+        "raw_mb": d4_raw_nbytes / 1_048_576.0,
         "h264_mb": d4_h264_path.stat().st_size / 1_048_576.0,
-        "ratio_vs_raw": d4_frames.nbytes / d4_h264_path.stat().st_size,
+        "ratio_vs_raw": d4_raw_nbytes / d4_h264_path.stat().st_size,
         "mean_psnr_db": q_d4_h264["mean_psnr_db"],
         "mean_ssim": q_d4_h264["mean_ssim"],
         "mean_mae_255": q_d4_h264["mean_mae_255"],
         "verdict": "PASS" if (q_d4_h264["mean_psnr_db"] >= 36.0 and q_d4_h264["mean_ssim"] >= 0.96) else "FAIL",
     }
 
-    # AV1 crf=30, gop=30 on D3-syn-480p (if encoder available)
+    # AV1 crf=30, gop=30 on D3-syn-480p (if encoder available; preset=8 low-mem threads)
     try:
-        ch_d3_av1 = encode_video_channel("cam_high", d3_frames, codec="av1", fps=30.0, gop_size=30, crf=30)
-        ep_d3_av1 = ep_d3_raw.clone()
-        ep_d3_av1.observations["cam_high"] = ch_d3_av1
+        ch_d3_av1 = encode_video_channel(
+            "cam_high", d3_frames, codec="av1", fps=30.0, gop_size=30, crf=30,
+            codec_options={"preset": "8", "svtav1-params": "lp=2"},
+        )
+        ep_d3_av1 = _ep_with_video(ep_d3_raw, ch_d3_av1)
         d3_av1_path = b1_dir / "d3_av1_crf30.wshard"
         save_wshard(ep_d3_av1, d3_av1_path, compression=CompressionType.ZSTD)
-        q_d3_av1 = compute_video_quality(d3_frames, decode_video_frames(ch_d3_av1))
+        d3_av1_dec = decode_video_frames(ch_d3_av1)
+        q_d3_av1 = compute_video_quality(d3_frames, d3_av1_dec)
+        del d3_av1_dec, ep_d3_av1, ch_d3_av1
+        gc.collect()
         gates["d3_syn_480p_av1_crf30"] = {
             "class": "Class 3",
             "av1_mb": d3_av1_path.stat().st_size / 1_048_576.0,
@@ -761,10 +812,14 @@ def run_suite_b1(scratch: Path, shared: Dict[str, Any]) -> Dict[str, Any]:
     ch_d3_mjpeg = encode_video_channel(
         "cam_high", d3_frames, codec="mjpeg", fps=30.0, gop_size=1, crf=18, codec_options={"quality": "90"}
     )
-    q_d3_mjpeg = compute_video_quality(d3_frames, decode_video_frames(ch_d3_mjpeg))
+    d3_mjpeg_dec = decode_video_frames(ch_d3_mjpeg)
+    q_d3_mjpeg = compute_video_quality(d3_frames, d3_mjpeg_dec, batch_size=2)
+    d3_mjpeg_mb = ch_d3_mjpeg.data.nbytes / 1_048_576.0
+    del d3_mjpeg_dec, ch_d3_mjpeg
+    gc.collect()
     gates["d3_syn_480p_mjpeg_q90_quality"] = {
         "class": "Class 3",
-        "mjpeg_mb": ch_d3_mjpeg.data.nbytes / 1_048_576.0,
+        "mjpeg_mb": d3_mjpeg_mb,
         "mean_psnr_db": q_d3_mjpeg["mean_psnr_db"],
         "psnr_ci90": q_d3_mjpeg["psnr_ci90"],
         "mean_ssim": q_d3_mjpeg["mean_ssim"],
@@ -800,8 +855,7 @@ def run_suite_b1(scratch: Path, shared: Dict[str, Any]) -> Dict[str, Any]:
         _ = read_video_frames(fr, "cam_high", [int(f_idx)])
         b_read = fr.bytes_read
         fr.close()
-        k_idx, e_idx, b_start = v_idx.enclosing_gop(int(f_idx))
-        gop_bytes = (v_idx.entries[e_idx - 1].byte_offset + v_idx.entries[e_idx - 1].byte_len) - b_start
+        k_idx, b_start, gop_bytes = v_idx.enclosing_gop(int(f_idx))
         bytes_ratios_vs_gop.append(b_read / max(1, gop_bytes))
         bytes_fracs_vs_video.append(b_read / max(1, total_video_block_bytes))
 
@@ -1160,7 +1214,7 @@ def _selective_bytes_read_on_file(path: Path, lanes: Optional[List[str]] = None,
     """Compute exact (selected_payload_bytes, total_payload_bytes) on disk for a .wshard file."""
     raw = path.read_bytes()
     hdr = _parse_and_validate_header(raw[:HEADER_SIZE], len(raw))
-    entries = _parse_and_validate_entries(raw, hdr)
+    entries = _parse_entries_from_raw(raw, hdr)
     from wshard.wshard import _block_filter_keep, _validate_lanes
 
     lane_set = _validate_lanes(lanes)
@@ -1573,7 +1627,7 @@ def run_suite_b4(scratch: Path, shared: Dict[str, Any]) -> Dict[str, Any]:
     pusht_pack_bytes = pusht_wpack.read_bytes()
     total_pusht_pack = len(pusht_pack_bytes)
     hdr_p = _parse_and_validate_header(pusht_pack_bytes[:HEADER_SIZE], total_pusht_pack, expected_role=0x09)
-    e0_p = _parse_and_validate_entries(pusht_pack_bytes, hdr_p)[0][1]
+    e0_p = _parse_entries_from_raw(pusht_pack_bytes, hdr_p)[0][1]
     expected_startup_bytes = 112 + int(e0_p["disk_size"])
 
     with _TelemetryRangeServer(pusht_pack_bytes) as srv:
@@ -1587,7 +1641,7 @@ def run_suite_b4(scratch: Path, shared: Dict[str, Any]) -> Dict[str, Any]:
             # Inspect embedded episode exact header + meta + action/ctrl disk sizes
             raw_ep_bytes = pusht_pack_bytes[pack_entry.offset : pack_entry.offset + pack_entry.size]
             ep_hdr = _parse_and_validate_header(raw_ep_bytes[:HEADER_SIZE], len(raw_ep_bytes))
-            ep_entries = dict(_parse_and_validate_entries(raw_ep_bytes, ep_hdr))
+            ep_entries = dict(_parse_entries_from_raw(raw_ep_bytes, ep_hdr))
             meta_disk_bytes = sum(int(v["disk_size"]) for k, v in ep_entries.items() if k.startswith("meta/"))
             ctrl_disk_bytes = int(ep_entries["action/ctrl"]["disk_size"])
             ideal_sel_bytes = pack_entry.header_bytes + meta_disk_bytes + ctrl_disk_bytes
@@ -1657,12 +1711,11 @@ def run_suite_b4(scratch: Path, shared: Dict[str, Any]) -> Dict[str, Any]:
             ve = hrv.get_entry(vid_eid)
             raw_ve = vid_pack_bytes[ve.offset : ve.offset + ve.size]
             vhdr = _parse_and_validate_header(raw_ve[:HEADER_SIZE], len(raw_ve))
-            ventries = dict(_parse_and_validate_entries(raw_ve, vhdr))
+            ventries = dict(_parse_entries_from_raw(raw_ve, vhdr))
             ep_vid_local = load_wshard(io.BytesIO(raw_ve))
             v_idx = ep_vid_local.observations["image"].video_index
             target_fidx = min(45, ep_vid_local.length - 1)
-            k_i, e_i, b_start = v_idx.enclosing_gop(target_fidx)
-            gop_len = (v_idx.entries[e_i - 1].byte_offset + v_idx.entries[e_i - 1].byte_len) - b_start
+            k_i, b_start, gop_len = v_idx.enclosing_gop(target_fidx)
             ideal_vid_bytes = (
                 ve.header_bytes
                 + int(ventries["meta/channels"]["disk_size"])
@@ -2370,8 +2423,8 @@ def run_suite_b7(scratch: Path) -> Dict[str, Any]:
         c_tw = mw.register_channel("/cmd_vel", "cdr", s_tw)
         c_str = mw.register_channel("/subtask", "cdr", s_str)
 
-        cw_s1 = CdrWriter(); cw_s1.write_string("pick"); mw.add_message(c_str, t0_ns, t0_ns, cw_s1.to_bytes())
-        cw_s2 = CdrWriter(); cw_s2.write_string("place"); mw.add_message(c_str, t0_ns + 250_000_000, t0_ns + 250_000_000, cw_s2.to_bytes())
+        cw_s1 = CdrWriter(); cw_s1.write_string("pick"); mw.add_message(c_str, log_time=t0_ns, data=cw_s1.to_bytes(), publish_time=t0_ns)
+        cw_s2 = CdrWriter(); cw_s2.write_string("place"); mw.add_message(c_str, log_time=t0_ns + 250_000_000, data=cw_s2.to_bytes(), publish_time=t0_ns + 250_000_000)
 
         for i, t in enumerate(ts_imu):
             quat = np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64)
@@ -2383,7 +2436,7 @@ def run_suite_b7(scratch: Path) -> Dict[str, Any]:
             cw.write_f64_array(quat); cw.write_f64_array(np.zeros(9))
             cw.write_f64_array(gyro); cw.write_f64_array(np.zeros(9))
             cw.write_f64_array(acc); cw.write_f64_array(np.zeros(9))
-            mw.add_message(c_imu, int(t), int(t), cw.to_bytes())
+            mw.add_message(c_imu, log_time=int(t), data=cw.to_bytes(), publish_time=int(t))
 
         for i, t in enumerate(ts_js):
             cwj = CdrWriter()
@@ -2394,10 +2447,10 @@ def run_suite_b7(scratch: Path) -> Dict[str, Any]:
             cwj.write_u32(6); cwj.write_f64_array(js_gt[i, :6])
             cwj.write_u32(6); cwj.write_f64_array(js_gt[i, 6:])
             cwj.write_u32(0)
-            mw.add_message(c_js, int(t), int(t), cwj.to_bytes())
+            mw.add_message(c_js, log_time=int(t), data=cwj.to_bytes(), publish_time=int(t))
 
             cwt = CdrWriter(); cwt.write_f64_array(tw_gt[i])
-            mw.add_message(c_tw, int(t), int(t), cwt.to_bytes())
+            mw.add_message(c_tw, log_time=int(t), data=cwt.to_bytes(), publish_time=int(t))
         mw.finish()
 
     mcap_out = b7_dir / "mcap_out.wshard"
@@ -2559,12 +2612,24 @@ def main() -> int:
     suites: Dict[str, Dict[str, Any]] = {}
     try:
         suites["B1"] = run_suite_b1(SCRATCH_ROOT, shared)
+        gc.collect(); _check_rss_cap("post-B1")
         suites["B2"] = run_suite_b2(SCRATCH_ROOT)
+        _check_rss_cap("post-B2")
         suites["B3"] = run_suite_b3(SCRATCH_ROOT, shared)
+        gc.collect(); _check_rss_cap("post-B3")
         suites["B4"] = run_suite_b4(SCRATCH_ROOT, shared)
+        gc.collect(); _check_rss_cap("post-B4")
         suites["B5"] = run_suite_b5(SCRATCH_ROOT, shared)
+        saved_drop_probes = {
+            **shared.get("drop_probes_b1", {}),
+            "full_copy_overlay_vs_v02": shared.get("drop_full_copy_overlay", {}),
+        }
+        shared.clear()
+        gc.collect(); _check_rss_cap("post-B5")
         suites["B6"] = run_suite_b6(SCRATCH_ROOT)
+        _check_rss_cap("post-B6")
         suites["B7"] = run_suite_b7(SCRATCH_ROOT)
+        _check_rss_cap("post-B7")
     finally:
         # Always clean temporary scratch data files!
         if SCRATCH_ROOT.exists():
@@ -2593,10 +2658,7 @@ def main() -> int:
         "elapsed_sec": total_elapsed_s,
         "suite_verdicts": {k: v["verdict"] for k, v in suites.items()},
         "per_suite_receipts": per_suite_files,
-        "drop_ledger_probes": {
-            **shared.get("drop_probes_b1", {}),
-            "full_copy_overlay_vs_v02": shared.get("drop_full_copy_overlay", {}),
-        },
+        "drop_ledger_probes": saved_drop_probes,
         "suites": suites,
     }
     master_path = RECEIPTS_DIR / "v02_results.json"

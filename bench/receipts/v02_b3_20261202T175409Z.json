@@ -1,0 +1,160 @@
+{
+  "git_sha": "915bbf0e5bfa8db393cb13394244d89e46fc2ec8",
+  "prereg_sha256": "0089637b1e6d62845766ef07a4d2b4b4b4653c9e2e4d192821fc55a0eb18d1a5",
+  "timestamp_utc": "2026-12-02T17:54:09Z",
+  "cpu_model": "AMD Ryzen 7 7700X 8-Core Processor",
+  "python_version": "3.12.15",
+  "go_version": "go version go1.25.5 X:nodwarf5 linux/amd64",
+  "package_versions": {
+    "numpy": "2.5.5",
+    "pyarrow": "26.0.1",
+    "av": "19.0.2",
+    "h5py": "3.16.0",
+    "mcap": "1.6.0",
+    "zstandard": "0.25.0",
+    "lz4": "4.4.5",
+    "PIL": "13.0.0",
+    "xxhash": "installed"
+  },
+  "seed": 42,
+  "suite": "B3",
+  "verdict": "PASS",
+  "gates": {
+    "fail_closed_link_verification": {
+      "class": "Class 1",
+      "py_rejected_4_of_4": true,
+      "go_checks": {
+        "bad_lane_err": true,
+        "conflict_err": true,
+        "missing_err": true,
+        "override_ok": true,
+        "tamper_err": true
+      },
+      "threshold": "100% fail-closed (OverlayLinkError in Py, ErrOverlayLink in Go)",
+      "verdict": "PASS"
+    },
+    "fail_closed_channel_conflict": {
+      "class": "Class 1",
+      "py_conflict_blocked": true,
+      "py_override_succeeded": true,
+      "go_conflict_blocked": true,
+      "go_override_succeeded": true,
+      "threshold": "100% fail-closed under allow_override=False; succeeds iff True",
+      "verdict": "PASS"
+    },
+    "fail_closed_unknown_lane": {
+      "class": "Class 1",
+      "py_rejected": true,
+      "go_rejected": true,
+      "threshold": "100% fail-closed (ValueError / Go error)",
+      "verdict": "PASS"
+    },
+    "overlay_disk_size_efficiency": {
+      "class": "Class 3",
+      "pusht_206_overlay_mb": 8.89599609375,
+      "d2_standalone_mb": 10.085205078125,
+      "ratio_vs_derived_standalone": 0.8820838074027452,
+      "smaller_than_full_copy_pusht_x": 4.465973022668643,
+      "smaller_than_full_copy_d3_480p_x": 11869.703770197486,
+      "threshold": "<= 1.05x derived payload+meta; >= 3.0x smaller than full-copy D1+D2 (>= 20x on D3-syn-480p)",
+      "verdict": "PASS"
+    },
+    "lane_selective_residual_206_pusht": {
+      "class": "Class 3",
+      "warmup_runs": 3,
+      "timed_runs": 15,
+      "full_overlay_ms": {
+        "median": 26.621486991643906,
+        "mean": 26.699975326967735,
+        "min": 25.227779988199472,
+        "max": 28.34025106858462,
+        "p95": 28.166531992610544,
+        "p99": 28.305507253389806,
+        "ci90_low": 26.158991968259215,
+        "ci90_high": 27.126533910632133
+      },
+      "residual_only_ms": {
+        "median": 12.707100948318839,
+        "mean": 12.926290339479843,
+        "min": 12.510580010712147,
+        "max": 14.421726926229894,
+        "p95": 14.000221935566513,
+        "p99": 14.337425928097218,
+        "ci90_low": 12.637970969080925,
+        "ci90_high": 12.93755799997598
+      },
+      "speedup": {
+        "ratio_median": 2.095008696312116,
+        "ci90_low": 2.0380422776641134,
+        "ci90_high": 2.145094595374103
+      },
+      "payload_bytes_fraction_pct": 1.326374379130549,
+      "threshold": ">= 2.0x faster (90% CI LB >= 2.0x) AND <= 25% payload bytes read",
+      "verdict": "PASS"
+    },
+    "lane_selective_action_d3_480p": {
+      "class": "Class 3",
+      "warmup_runs": 3,
+      "timed_runs": 15,
+      "full_load_ms": {
+        "median": 583.6997770238668,
+        "mean": 584.6536547333623,
+        "min": 579.5481080422178,
+        "max": 591.3133260328323,
+        "p95": 590.1490594027564,
+        "p99": 591.0804727068171,
+        "ci90_low": 582.4263059766963,
+        "ci90_high": 585.8970250701532
+      },
+      "action_only_ms": {
+        "median": 0.07513200398534536,
+        "mean": 0.07597994214544693,
+        "min": 0.06936106365174055,
+        "max": 0.08553196676075459,
+        "p95": 0.08365246467292309,
+        "p99": 0.08515606634318829,
+        "ci90_low": 0.0728280283510685,
+        "ci90_high": 0.07806799840182066
+      },
+      "speedup": {
+        "ratio_median": 7768.989858672191,
+        "ci90_low": 7465.5191492978665,
+        "ci90_high": 8014.768355531116
+      },
+      "payload_bytes_fraction_pct": 0.007303372921679876,
+      "threshold": ">= 10.0x faster AND <= 1.0% bytes read",
+      "verdict": "PASS"
+    },
+    "verify_links_true_vs_false_latency": {
+      "class": "Informational",
+      "warmup_runs": 3,
+      "timed_runs": 20,
+      "verify_links_true_ms": {
+        "median": 4.721196019090712,
+        "mean": 4.773460986325517,
+        "min": 4.398184944875538,
+        "max": 5.446158000268042,
+        "p95": 5.1847749564331025,
+        "p99": 5.393881391501053,
+        "ci90_low": 4.623199929483235,
+        "ci90_high": 4.930231953039765
+      },
+      "verify_links_false_ms": {
+        "median": 1.4455209602601826,
+        "mean": 1.46603585453704,
+        "min": 1.2971949763596058,
+        "max": 1.8741569947451353,
+        "p95": 1.653339038603008,
+        "p99": 1.8299934035167094,
+        "ci90_low": 1.4162200968712568,
+        "ci90_high": 1.4645629562437534
+      },
+      "sha256_overhead_ratio": {
+        "ratio_median": 3.266086171618662,
+        "ci90_low": 3.1849636955857026,
+        "ci90_high": 3.4382557159567684
+      },
+      "verdict": "PASS"
+    }
+  }
+}

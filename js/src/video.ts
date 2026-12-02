@@ -332,7 +332,13 @@ export function parseVideoIndex(
       throw new Error(`WVID: record ${i} byte_offset + byte_len overflows uint64`);
     }
 
-    if (i > 0) {
+    if (i === 0) {
+      if (byteOffsetBigInt > BigInt(MAX_VIDEO_PACKET_GAP_BYTES)) {
+        throw new Error(
+          `WVID: initial byte_offset ${byteOffsetBigInt} at record 0 exceeds MAX_VIDEO_PACKET_GAP_BYTES (${MAX_VIDEO_PACKET_GAP_BYTES})`
+        );
+      }
+    } else {
       if (ptsNs < prevPtsNs) {
         throw new Error(
           `WVID: non-monotonic pts_ns at record ${i}: ${ptsNs} < ${prevPtsNs}`

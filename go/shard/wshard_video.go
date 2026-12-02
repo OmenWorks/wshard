@@ -159,7 +159,12 @@ func validateVideoIndex(idx *VideoIndex, bitstreamLen uint64, checkBitstreamLen 
 			}
 		}
 
-		if i > 0 {
+		if i == 0 {
+			if rec.ByteOffset > MaxVideoPacketGapBytes {
+				return fmt.Errorf("wshard: video record 0 initial byte_offset %d exceeds limit %d",
+					rec.ByteOffset, MaxVideoPacketGapBytes)
+			}
+		} else {
 			if rec.PTSNS < prevPTS {
 				return fmt.Errorf("wshard: video record %d pts_ns %d < previous %d (not monotonic)", i, rec.PTSNS, prevPTS)
 			}

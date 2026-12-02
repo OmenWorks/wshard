@@ -329,7 +329,13 @@ class VideoIndex:
             if rec.byte_offset + rec.byte_len >= (1 << 64):
                 raise ValueError(f"WVID entry {i} byte span overflows uint64")
 
-            if prev is not None:
+            if prev is None:
+                if rec.byte_offset > MAX_VIDEO_PACKET_GAP_BYTES:
+                    raise ValueError(
+                        f"WVID initial byte_offset {rec.byte_offset} at frame 0 exceeds "
+                        f"MAX_VIDEO_PACKET_GAP_BYTES ({MAX_VIDEO_PACKET_GAP_BYTES})"
+                    )
+            else:
                 if rec.pts_ns < prev.pts_ns:
                     raise ValueError(
                         f"WVID non-monotonic pts_ns at frame {i}: "

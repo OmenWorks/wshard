@@ -107,6 +107,7 @@ Every encoder and decoder (Python, Go, TS) **MUST** enforce:
   - `rec[i].frame_idx == i`
   - `rec[i].flags & ~0x1 == 0` and `rec[i].reserved == 0`
   - `rec[i].byte_len <= MAX_VIDEO_PACKET_BYTES`
+  - If `i == 0`: `rec[0].byte_offset <= MAX_VIDEO_PACKET_GAP_BYTES` (at most 64B leading alignment pad).
   - If `i > 0`: `rec[i].pts_ns >= rec[i - 1].pts_ns` (monotonic non-decreasing)
   - If `i > 0`: `prev_end = rec[i - 1].byte_offset + rec[i - 1].byte_len`; require `prev_end <= rec[i].byte_offset <= prev_end + MAX_VIDEO_PACKET_GAP_BYTES` (monotonic, non-overlapping, overflow-checked, no gap-amplification).
   - For every enclosing GOP span `[rec[kf].byte_offset, rec[end].byte_offset + rec[end].byte_len)`: span length **MUST** be `<= MAX_VIDEO_GOP_BYTES`.

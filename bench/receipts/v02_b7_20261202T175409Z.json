@@ -1,0 +1,65 @@
+{
+  "git_sha": "915bbf0e5bfa8db393cb13394244d89e46fc2ec8",
+  "prereg_sha256": "0089637b1e6d62845766ef07a4d2b4b4b4653c9e2e4d192821fc55a0eb18d1a5",
+  "timestamp_utc": "2026-12-02T17:54:09Z",
+  "cpu_model": "AMD Ryzen 7 7700X 8-Core Processor",
+  "python_version": "3.12.15",
+  "go_version": "go version go1.25.5 X:nodwarf5 linux/amd64",
+  "package_versions": {
+    "numpy": "2.5.5",
+    "pyarrow": "26.0.1",
+    "av": "19.0.2",
+    "h5py": "3.16.0",
+    "mcap": "1.6.0",
+    "zstandard": "0.25.0",
+    "lz4": "4.4.5",
+    "PIL": "13.0.0",
+    "xxhash": "installed"
+  },
+  "seed": 42,
+  "suite": "B7",
+  "verdict": "PASS",
+  "gates": {
+    "aloha_and_robomimic_hdf5_roundtrip": {
+      "class": "Class 1",
+      "aloha_raw_identity": "60efac91886e8157776b1c290bfeaab445fb10fde4758cb9e6746b204cce60b1",
+      "aloha_jpeg_zero_recomp": true,
+      "robomimic_demos_verified": 3,
+      "threshold": "0 mismatches (np.array_equal), verify_identity PASS, Provenance populated",
+      "verdict": "PASS"
+    },
+    "mcap_multirate_roundtrip": {
+      "class": "Class 1",
+      "mcap_identity": "9f165c7931e86c7effe7160b9a032d7c8e519ef09e13af2efc90a26912233de1",
+      "epoch_ns_str": "1735689600123456789",
+      "events": [
+        "pick",
+        "place"
+      ],
+      "threshold": "Exact per-topic int64 timestamps & payloads; event/* intact; verify_identity PASS",
+      "verdict": "PASS"
+    },
+    "lerobot_uint16_depth_and_fps": {
+      "class": "Class 1",
+      "tick_hz": 10,
+      "depth_dtype": "uint16",
+      "exact_match": true,
+      "threshold": "Exact uint16 preservation; tick_hz == meta.fps (10.0)",
+      "verdict": "PASS"
+    },
+    "lerobot_bounded_8mib_lru_1000_reads": {
+      "class": "Class 1",
+      "reads_executed": 1000,
+      "episodes_in_corpus": 206,
+      "total_frames_in_corpus": 25650,
+      "cache_limit_bytes": 8388608,
+      "peak_cache_bytes": 8386434,
+      "peak_cache_mib": 7.997926712036133,
+      "zero_cross_instance_leak": true,
+      "value_mismatches": 0,
+      "wall_sec_1000_reads": 1.49730319599621,
+      "threshold": "Peak tracked cache bytes <= 8 MiB (0 leaks across instances); 0 value mismatches",
+      "verdict": "PASS"
+    }
+  }
+}
