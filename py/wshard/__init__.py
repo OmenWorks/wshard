@@ -132,6 +132,8 @@ from .wpack import (
     unpack_wpack,
     WPackReader,
 )
+from .aloha import aloha_hdf5_to_wshard
+from .mcap_bridge import mcap_to_wshard
 from .qa import (
     QA_REPORT_SCHEMA,
     QUARANTINE_SCHEMA,
@@ -275,4 +277,7 @@ __all__ = [
     "format_qa_json",
     "format_qa_markdown",
     "format_quarantine_json",
+    # Robotics v0.2 Pillar 5B: Ecosystem Bridges
+    "aloha_hdf5_to_wshard",
+    "mcap_to_wshard",
 ]
