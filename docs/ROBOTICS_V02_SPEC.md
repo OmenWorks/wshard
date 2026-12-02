@@ -23,19 +23,20 @@ Every feature in v0.2 builds strictly on top of the existing **Shard v2** contai
      {"endianness":"little","format":"W-SHARD","residual_edges":"pad","version":"0.2"}
      ```
    - v0.2 readers **MUST** accept both `"0.1"` and `"0.2"` and reject unrecognized major versions or malformed JSON.
-3. **Canonical JSON rule (RFC 8785 / glyph SPEC-CANON §1–§4):**
-   - Every `meta/*` and `event/*` JSON block is hashed into `meta/identity`, so every writer (Python, Go, TS) **MUST** emit canonical JSON:
-     - Object keys sorted strictly by UTF-8 byte order.
+3. **Canonical JSON rule (`glyph SPEC-CANON §1–§4`, with RFC 8785 §3.2.2.2 string escaping):**
+   - Every `meta/*` and `event/*` JSON block is hashed into `meta/identity`, so every writer (Python, Go, TS) **MUST** emit canonical JSON per `glyph SPEC-CANON`:
+     - Object keys sorted strictly by UTF-8 byte order (NOT UTF-16 code unit order; do NOT substitute an RFC 8785 JCS npm/Go library!).
      - Zero insignificant whitespace (`","` and `":"`).
-     - String escaping per RFC 8785 §3.2.2.2 (`\"`, `\\`, `\b`, `\f`, `\n`, `\r`, `\t`, `\u00xx` for other C0 controls; raw UTF-8 for U+2028/U+2029 and `<`, `>`, `&`).
-     - Whole-number floats (e.g. `30.0`) render without `.0` (`30`), matching both `glyph.canon_json` and Go `strconv.FormatFloat(v, 'g', -1, 64)`.
+     - String escaping per RFC 8785 §3.2.2.2 (`\"`, `\\`, `\b`, `\f`, `\n`, `\r`, `\t`, `\u00xx` for other C0 controls; raw UTF-8 for U+2028/U+2029 and `<`, `>`, `&`; reject invalid UTF-8).
+     - Finite float64 formatting matches Go `strconv.FormatFloat(v, 'g', -1, 64)` and `glyph.canon_json` (whole-number floats like `30.0` render as `30`; `-0.0` -> `0`; reject NaN/Inf).
+     - **Rounding rule for `dt_ns`:** `round(1e9 / tick_hz)` **MUST** use IEEE-754 **round-half-to-even** (`round()` in Python, `math.RoundToEven` in Go) so half-integer rates like `tick_hz = 1024.0` yield identical `dt_ns = 976562` and identical `episode_identity` across languages.
      - **Safe integer bound (`±(2^53 - 1)` = `±9007199254740991`):** Every integer serialized into canonical JSON **MUST** be validated against `|v| <= 9007199254740991`; writers **MUST** error rather than silently collapsing to float64. Full 64-bit nanosecond timestamps live in binary `int64` LE tensor blocks (`time/*`, `index/*`) or ASCII decimal strings (`epoch_ns_str`).
-   - **Go `canonjson.go` requirement:** Extend `go/shard/canonjson.go` with a general `MarshalCanonJSON(v any) ([]byte, error)` handling `nil`, `bool`, `int`/`int64`/`uint64` (with safe-int check), finite `float64` (rejecting NaN/Inf), `string`, slices, and `map[string]any` so Go no longer relies on `encoding/json`'s HTML-escaping (`\u003c`) or U+2028 escaping on `meta/*` and `event/*` blocks.
+   - **Go `canonjson.go` requirement:** Extend `go/shard/canonjson.go` with a general `MarshalCanonJSON(v any) ([]byte, error)` handling `nil`, `bool`, `int`/`int64`/`uint64` (with safe-int check), finite `float64` (rejecting NaN/Inf), valid UTF-8 `string`, slices, and `map[string]any` so Go no longer relies on `encoding/json`'s HTML-escaping (`\u003c`) or U+2028 escaping on `meta/*` and `event/*` blocks.
 4. **Closing the v0.1 Go/Python `meta/channels` gap:**
    - Go's `WShardChannel` gains `SamplingRateHz *float64`, `ContentType string`, `TimeBlock string`, `Length int`, `TimestampsNS []int64`, `Video *WShardVideoMeta`, and `VideoIndex *VideoIndex`.
    - All optional fields on `meta/channels` entries use `omitempty` (omitted when unset/nil/zero as specified below), preserving exact v0.1 canonical bytes when unused.
 5. **Identity invariance:**
-   - `meta/identity` remains `{"entries":{<name>:<sha256_hex>,...},"leaf":"sha256","v":1}` written **last** over the uncompressed bytes of **every** other block in the shard (`meta/*`, `signal/*`, `index/*`, `action/*`, `time/*`, `omen/*`, `uncert/*`, `residual/*`, `event/*`, `reward`, `done`).
+   - `meta/identity` remains `{"entries":{<name>:<sha256_hex>,...},"leaf":"sha256","v":1}` written **last** over the uncompressed bytes of **every** other block in the shard (`meta/*`, `signal/*`, `index/*`, `action/*`, `time/*`, `omen/*`, `uncert/*`, `residual/*`, `event/*`, `reward`, `done`, `truncation`).
    - Compression, alignment, and on-disk entry order never affect `episode_identity`.
 
 ---
@@ -97,6 +98,8 @@ Python `struct` format strings:
 Every encoder and decoder (Python, Go, TS) **MUST** enforce:
 - `MAX_VIDEO_FRAMES = 1_000_000` (max index size = 32 MB + 16 B; covers >9 hours at 30 fps).
 - `MAX_VIDEO_PACKET_BYTES = 64 * 1024 * 1024` (64 MiB per single encoded frame packet).
+- `MAX_VIDEO_PACKET_GAP_BYTES = 64` (at most 64 bytes alignment padding between consecutive packets — prevents 500 MB GOP gap-amplification attacks!).
+- `MAX_VIDEO_GOP_BYTES = 256 * 1024 * 1024` (256 MiB max contiguous byte span returned by `enclosing_gop` / `MinimalGOPRanges`).
 - `len(index_bytes) == 16 + 32 * frame_count` (reject truncated or trailing-byte buffers).
 - `magic == b"WVID"`, `version == 1`, `entry_size == 32`, `header.flags == 0`.
 - If `frame_count > 0`: record `0` **MUST** have `flags & VIDEO_FLAG_KEYFRAME != 0` (stream must begin with a keyframe).
@@ -105,7 +108,8 @@ Every encoder and decoder (Python, Go, TS) **MUST** enforce:
   - `rec[i].flags & ~0x1 == 0` and `rec[i].reserved == 0`
   - `rec[i].byte_len <= MAX_VIDEO_PACKET_BYTES`
   - If `i > 0`: `rec[i].pts_ns >= rec[i - 1].pts_ns` (monotonic non-decreasing)
-  - If `i > 0`: `rec[i].byte_offset >= rec[i - 1].byte_offset + rec[i - 1].byte_len` (monotonic, non-overlapping; overflow-checked)
+  - If `i > 0`: `prev_end = rec[i - 1].byte_offset + rec[i - 1].byte_len`; require `prev_end <= rec[i].byte_offset <= prev_end + MAX_VIDEO_PACKET_GAP_BYTES` (monotonic, non-overlapping, overflow-checked, no gap-amplification).
+  - For every enclosing GOP span `[rec[kf].byte_offset, rec[end].byte_offset + rec[end].byte_len)`: span length **MUST** be `<= MAX_VIDEO_GOP_BYTES`.
   - When `bitstream_len` (`signal/<cam>` `orig_size`) is known: `rec[i].byte_offset <= bitstream_len` and `rec[i].byte_len <= bitstream_len - rec[i].byte_offset`.
 
 ### 1.5 Exact `meta/channels` Schema for Video Channels
@@ -344,7 +348,10 @@ Both Python `Episode.validate()` and Go `CreateWShard()` **MUST** enforce:
 - **Normative serialization & validation rules:**
   - `"schema"` MUST equal `"wshard.event.v1"`.
   - `"segments"` MUST be a JSON array; each element MUST contain all four keys (`end_ns`, `label`, `meta`, `start_ns`) — `"meta"` is `{}` when empty, never omitted.
-  - `start_ns` and `end_ns` are integers with `|v| <= 2^53 - 1` and `start_ns <= end_ns`. (Episode-relative nanoseconds are recommended; ~104.2 days fit within `2^53 - 1`.)
+  - `start_ns` and `end_ns` are integers with `|v| <= 2^53 - 1` and `start_ns <= end_ns`.
+  - **Coordinate-frame rule (CRITICAL for MCAP & `active_events()`):** Event timestamps `start_ns`/`end_ns` are ALWAYS in **episode-relative nanoseconds** relative to `meta/episode.timebase.epoch_ns_str` (if present; default origin `0`). Consequently:
+    - `mcap_to_wshard`: even when `relative_timestamps=False` (so binary `time/*` stores raw absolute Unix `int64` ns), `mcap_to_wshard` **STILL** records `epoch_ns_str = str(t0_ns)` in `meta/episode.timebase` and subtracts `t0_ns` from `event/*` `start_ns`/`end_ns` so `event/*` never exceeds `2^53 - 1`.
+    - `ep.active_events(track_name, timestamps_ns=None)`: when `epoch_ns_str` is set and query timestamps are absolute (`>= epoch_ns` when `min(ts) >= epoch_ns // 2`), automatically subtracts `int(epoch_ns_str)` before comparing against segment `[start_ns, end_ns)`!
   - `label` is a UTF-8 string.
   - Writers **MUST** sort `segments` by `(start_ns, end_ns, label)` before serializing so insertion order cannot alter `meta/identity`.
   - Interval semantics: half-open `[start_ns, end_ns)`, except point events where `start_ns == end_ns` which match `t == start_ns`.
@@ -395,7 +402,7 @@ def align(
 - `np.ndarray` / `Sequence[int]`: converted to 1-D `np.int64`; validated monotonic non-decreasing (`M = len(target_ts) > 0`).
 - `"signal/<ch>"` / `"action/<ch>"` / bare `"<ch>"`: uses that channel's resolved timeline (`ch.timestamps_ns`, or video `pts_ns`, or episode timeline).
 - `"episode"`: uses `ep.timestamps_ns` if present, else `np.round(np.arange(ep.length) * (1e9 / ep.timebase.tick_hz)).astype(np.int64)`.
-- `"<rate>hz"` (case-insensitive, e.g. `"50hz"`, `"30.0hz"`): uniform grid from `t_start = min_ts_across_selected_channels`, `t_end = max_ts_across_selected_channels`, step `dt = round(1e9 / rate)`, `np.arange(t_start, t_end + 1, dt, dtype=np.int64)`.
+- `"<rate>hz"` (case-insensitive, e.g. `"50hz"`, `"30.0hz"`): validate `0 < rate <= 1e9`; step `dt = max(1, round(1e9 / rate))` (round-half-to-even); uniform grid over non-empty selected channels from `t_start = min_ts_across_selected_channels`, `t_end = max_ts_across_selected_channels`, using overflow-safe `n_steps = (t_end - t_start) // dt + 1`, `t_start + np.arange(n_steps, dtype=np.int64) * dt`.
 
 #### Source Timeline Resolution for Each Channel
 1. `ch.timestamps_ns` if present;
@@ -404,14 +411,14 @@ def align(
 4. else `np.round(np.arange(ep.length) * (1e9 / ep.timebase.tick_hz)).astype(np.int64)`.
 
 #### Normative Policy Semantics (Exact Edge Behavior & Zero Future Leakage)
-Let source timestamps be `S[0..N-1]` (non-decreasing) and target timestamp be `t`:
+Let source timestamps be `S[0..N-1]` (non-decreasing) and target timestamp be `t`. If `N == 0` (empty channel, e.g., 0-frame video), EVERY target point is **INVALID** (`mask = False`, filled per invalid-sample rule).
 
 | Policy | Index / Value Selection | Before First Sample (`t < S[0]`) | After Last Sample (`t > S[N-1]`) | Duplicate `S[j] == S[j+1]` / Ties | `max_gap_ns` Exceeded |
 |---|---|---|---|---|---|
 | `"causal_nearest"` *(default)* | `i = searchsorted(S, t, "right") - 1` (largest `i` with `S[i] <= t`). **NEVER reads `S[k] > t`.** | **INVALID** (`mask=False`). Never looks ahead to `S[0]`! | Valid (`i = N-1`) iff `max_gap_ns is None` or `t - S[N-1] <= max_gap_ns`; else **INVALID**. | Picks latest index `i` with `S[i] <= t`. | If `t - S[i] > max_gap_ns`: **INVALID**. |
 | `"hold"` | Identical causal index selection to `"causal_nearest"` (`S[i] <= t`, zero-order hold). **NEVER reads `S[k] > t`.** | **INVALID** (`mask=False`). | Valid (`i = N-1`) iff within `max_gap_ns`; else **INVALID**. | Picks latest index `i` with `S[i] <= t`. | If `t - S[i] > max_gap_ns`: **INVALID**. |
-| `"nearest"` | Compare `L = searchsorted(S, t, "right") - 1` and `R = L + 1`. Pick closer of `dL = t - S[L]` vs `dR = S[R] - t`. | Picks `R = 0` iff `max_gap_ns is None` or `S[0] - t <= max_gap_ns`; else **INVALID**. | Picks `L = N-1` iff `max_gap_ns is None` or `t - S[N-1] <= max_gap_ns`; else **INVALID**. | **Tie (`dL == dR`) MUST pick `L` (causal tie-break).** | If `min(dL, dR) > max_gap_ns`: **INVALID**. |
-| `"linear"` | Floating-point tensor channels only (`f16`, `bf16`, `f32`, `f64`). Raises `ValueError` on integer/bool/video channels. Bracketing `L = searchsorted(S, t, "right") - 1`, `R = L + 1`. If `S[L] == t`, exact `X[L]`. Else `alpha = float64(t - S[L]) / float64(S[R] - S[L])`, `(1-alpha)*X[L] + alpha*X[R]`. | **INVALID** (no extrapolation). | **INVALID** (no extrapolation; except exact `t == S[N-1]` -> `X[N-1]`). | If `S[L] == t`, takes latest `L` with `S[L] == t`. | If `S[R] - S[L] > max_gap_ns`: **INVALID**. |
+| `"nearest"` | Compute `L = searchsorted(S, t, "right") - 1` and `R = L + 1` (guard `L < 0` and `R >= N` before indexing!). Pick closer of `dL = t - S[L]` vs `dR = S[R] - t`. | Picks `R = 0` iff `max_gap_ns is None` or `S[0] - t <= max_gap_ns`; else **INVALID**. | Picks `L = N-1` iff `max_gap_ns is None` or `t - S[N-1] <= max_gap_ns`; else **INVALID**. | **Tie (`dL == dR`) MUST pick `L` (causal tie-break).** | If `min(dL, dR) > max_gap_ns`: **INVALID**. |
+| `"linear"` | Floating-point tensor channels only (`f16`, `bf16`, `f32`, `f64`). Raises `ValueError` on integer/bool/video channels (pass a per-channel `policy` dict for mixed-dtype episodes!). For `bf16`, MUST decode to `float32` before interpolating and convert back (NEVER interpolate raw `uint16` bit patterns!). Compute `L = searchsorted(S, t, "right") - 1`. **Short-circuit FIRST:** if `0 <= L < N` and `S[L] == t`, return exact `X[L]` (valid regardless of `R` or `max_gap_ns`!). Otherwise require `0 <= L` and `R = L + 1 < N` and (`max_gap_ns is None` or `S[R] - S[L] <= max_gap_ns`); compute `alpha = float64(t - S[L]) / float64(S[R] - S[L])`, `(1-alpha)*X[L] + alpha*X[R]`. | **INVALID** (no extrapolation). | **INVALID** (no extrapolation; exact `t == S[N-1]` handled by `S[L] == t` short-circuit -> `X[N-1]`). | Short-circuit `S[L] == t` picks latest `L` with `S[L] == t`. | Checked only on strict interior `S[L] < t < S[R]`: if `S[R] - S[L] > max_gap_ns`, **INVALID**. |
 
 #### Invalid Sample Fill & Mask Representation
 - Every aligned channel produces a boolean `valid_mask` of shape `[M]` (`True` = valid, `False` = invalid/missing).
@@ -455,7 +462,7 @@ Canonical lane names (closed set of 9):
 | `"signal"` | `signal/*` and `index/*` |
 | `"action"` | `action/*` |
 | `"reward"` | `reward` |
-| `"done"` | `done` |
+| `"done"` | `done` and `truncation` |
 | `"omen"` | `omen/*` |
 | `"uncert"` | `uncert/*` |
 | `"residual"` | `residual/*` |
@@ -467,12 +474,12 @@ Canonical lane names (closed set of 9):
 2. Any unknown string in `lanes` **MUST** fail closed immediately (`ValueError` in Python, error in Go).
 3. **Intersection semantics** when both `lanes` and `channels` are provided: a payload block is read iff it matches BOTH filters.
    - Channel ID extraction for `channels=` filter:
-     - `signal/<id>`, `action/<id>`, `index/<id>`: matches if `<id>` (or first segment of `<id>`) is in `channels`. Wait — to stay 100% compatible with hierarchical channel ids like `obs/rgb` AND Phase-3 `omen/<id>/<model>`:
-       - For `signal/<rem>`, `action/<rem>`, `index/<rem>`: match if `<rem> in allowed` OR `<rem>.split("/", 1)[0] in allowed`.
-       - For `omen/<id>/<model>`, `uncert/<id>/<model>/<type>`, `residual/<id>/<type>`: match if `<id> in allowed` (first segment after lane prefix).
-       - For `time/<lane>/<rem>`: match if `"time"` passes lane filter AND (`channels is None` or `<rem>` matches channel filter).
-       - For `event/<name>`: match if `"event"` passes lane filter AND (`channels is None` or `<name> in allowed`).
-       - For `reward` / `done`: controlled solely by `lanes` (always kept when `lanes is None` or `"reward"`/`"done"` in `lanes`).
+     - For `signal/<rem>`, `action/<rem>`, `index/<rem>`: match if `<rem> in allowed` OR `<rem>.split("/", 1)[0] in allowed`.
+     - For `residual/<rem>`: if `<rem>` ends with `"/sign2nddiff"`, let `ch_id = <rem>[:-12]`; match if `ch_id in allowed` OR `<rem>.split("/", 1)[0] in allowed`.
+     - For `omen/<id>/<model>`, `uncert/<id>/<model>/<type>`: match if `<id> in allowed` (or full channel id prefix before model/type).
+     - For `time/<lane>/<rem>`: match if `"time"` passes lane filter AND (`channels is None` or `<rem>` matches channel filter).
+     - For `event/<name>`: match if `"event"` passes lane filter AND (`channels is None` or `<name> in allowed`).
+     - For `reward` / `done` / `truncation`: controlled solely by `lanes` (always kept when `lanes is None` or `"reward"`/`"done"` in `lanes`).
 4. **Zero-wasted-IO requirement:** Both Python (`_decode_wshard_streaming`) and Go (`OpenWShardWithOptions`) **MUST** evaluate the lane + channel filter against the index & string table **BEFORE** seeking to `data_offset`, reading payload bytes, or decompressing! When `lanes` OR `channels` is passed with a file path, Python **MUST** take the streaming seek path (`_decode_wshard_streaming`), never slurping the entire file.
 
 ### 3.3 Overlay Loading, Fail-Closed Link Verification, and Deterministic Merge
@@ -544,10 +551,12 @@ When `overlays` is non-empty:
 2. **If `verify_links=False`:**
    - Skips full-file SHA-256 re-hashing (for pre-verified hot training loops), but **STILL** requires valid `meta/overlay` on every overlay file.
 3. **Selective load & deterministic merge (in `overlays` order):**
+   - When `path_or_file` is a seekable `BinaryIO` and `verify_links=True`, seek back to start (`seek(0)`) after `verify_identity` before loading; reject non-seekable streams with `OverlayLinkError` when `verify_links=True`.
    - Load base episode with `(channels=channels, lanes=lanes)`.
    - Load each overlay with `(channels=channels, lanes=lanes)`.
-   - Merge `observations`, `actions`, `omens`, `uncerts`, `residuals`, `events` (and `rewards`/`terminations` if absent on base).
-   - **Collision rule:** If any overlay key already exists in the accumulated episode (same observation id, action id, `(ch, model)` omen, `(ch, model, utype)` uncert, residual channel id, event track name, or non-None `rewards`/`terminations`), **MUST** raise `OverlayConflictError` (Go: `ErrOverlayConflict`) unless caller passed `allow_override=True`!
+   - If both base (`base.length > 0`) and overlay (`ov.length > 0`) declare uniform lengths without per-channel timestamps on colliding uniform channels, verify `ov.length == base.length` (else raise `OverlayLinkError`).
+   - Merge `observations`, `actions`, `omens`, `uncerts`, `residuals`, `events` (and `rewards`/`terminations`/`truncations` if absent on base). Preserve `base.provenance` (recording applied overlay identities in `ep.overlay_identities: List[str]` in-memory); `ep.overlay` remains `None` on the merged view.
+   - **Collision rule:** If any overlay key already exists in the accumulated episode (same observation id, action id, `(ch, model)` omen, `(ch, model, utype)` uncert, residual channel id, event track name, or non-None `rewards`/`terminations`/`truncations`), **MUST** raise `OverlayConflictError` (Go: `ErrOverlayConflict`) unless caller passed `allow_override=True`!
 
 ---
 
@@ -570,6 +579,8 @@ A `.wpack` file is a valid **Shard v2** container (`magic="SHRD"`, `version=0x02
 ├──────────────────────────────────────────────────────────┤
 │ Data Block 0: meta/pack_index (64B aligned, JSON/ZSTD)   │
 ├──────────────────────────────────────────────────────────┤
+│ Optional Zero-Padding Slack to ep0_offset (64B aligned)  │
+├──────────────────────────────────────────────────────────┤
 │ Data Block 1: raw .wshard bytes for ep[0] (64B aligned)  │
 │   (MUST be stored uncompressed inside .wpack!)           │
 ├──────────────────────────────────────────────────────────┤
@@ -578,6 +589,18 @@ A `.wpack` file is a valid **Shard v2** container (`magic="SHRD"`, `version=0x02
 │ Data Block N: raw .wshard bytes for ep[N-1] (64B align)  │
 └──────────────────────────────────────────────────────────┘
 ```
+
+#### 4.1.1 Normative Dedicated `WPackWriter` & Monotonic Fixed-Point Layout Rule
+Writers **MUST** implement a dedicated `WPackWriter` (do NOT reuse alphabetical `_encode_wshard` or tightly-packed `ShardWriter.Close()`, because `"ep/..." < "meta/pack_index"` alphabetically and ZSTD-compressed `meta/pack_index` depends on the absolute offsets it encodes!):
+1. Fix exact Entry order: Entry `0` = `"meta/pack_index"`, Entries `1..N` = `"ep/<episode_id>"` sorted by UTF-8 byte order of `episode_id`.
+2. Compute exact `string_table_offset = 64 + (1 + N) * 48`, `string_table_bytes`, and `data_section_offset = align64(string_table_offset + len(string_table_bytes))`.
+3. Compute `ep0_offset` via a **monotonic non-decreasing fixed-point** (guaranteed convergence in ≤2 iterations, zero oscillation!):
+   - Compute initial JSON using placeholder offsets starting at `ep0_offset = align64(data_section_offset + 64)` (or uncompressed worst-case JSON size with 16-digit offsets).
+   - Loop: serialize canonical `meta/pack_index` with `ep[k].offset` laid out sequentially 64B-aligned from `ep0_offset`; compress (if `compress_index == ZSTD` and smaller, else `NONE`) -> `disk_bytes`.
+   - Compute `needed = align64(data_section_offset + len(disk_bytes))`.
+   - If `needed <= ep0_offset`: **STOP!** Zero-pad `[data_section_offset + len(disk_bytes), ep0_offset)` with `0x00`.
+   - Else set `ep0_offset = max(ep0_offset, needed)` (strictly non-decreasing!) and repeat.
+4. Because `Entry[0].data_offset = data_section_offset`, `Entry[0].disk_size = len(disk_bytes)`, and `Entry[1].data_offset = ep0_offset >= data_section_offset + len(disk_bytes)`, every generic Shard v2 reader (`OpenShard` in Go, `wshard verify` in Python) validates monotonic non-overlapping offsets and CRC32C checksums cleanly!
 
 **Why Entry 0 = `meta/pack_index` is critical for 100k+ episodes over S3/HTTP:**
 - A remote `WPackReader` reads **only bytes `[0, 112)`** (64B header + 48B Entry 0) — NEVER downloading the `N × 48 B` Shard index or string table (~7 MB at 100k episodes)!
