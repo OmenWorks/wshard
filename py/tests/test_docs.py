@@ -24,7 +24,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 DOCS = [
     "README.md", "py/README.md", "docs/FORMAT.md", "docs/DEEP_DIVE.md",
     "docs/FAQ.md", "docs/WHY_NOT_HDF5.md", "docs/WHY_NOT_LEROBOT.md",
-    "SECURITY.md", "demo_identity/README.md",
+    "docs/ROADMAP.md", "bench/README.md", "SECURITY.md",
 ]
 
 # Snippets that cannot run here: they need a package this repo does not depend

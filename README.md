@@ -134,11 +134,10 @@ cd ../viewer && npm ci && npm run build
 Run the 60-second end-to-end check:
 
 ```bash
-python examples/write_cartpole.py
-python examples/read_cartpole.py
-wshard inspect examples/cartpole.wshard
-wshard verify examples/cartpole.wshard --identity --strict
-wshard qa examples/cartpole.wshard
+python examples/write_cartpole.py /tmp/cartpole.wshard
+wshard inspect /tmp/cartpole.wshard
+wshard verify /tmp/cartpole.wshard --identity --strict
+wshard qa /tmp/cartpole.wshard
 ```
 
 ---

@@ -6,7 +6,7 @@
 
 There are good formats for adjacent problems — HDF5 for scientific arrays, Parquet for columnar tables, MCAP for timestamped robot logs, LeRobot for hub-distributed datasets. None of them are focused specifically on **self-contained tensor episodes plus named prediction lanes**. WShard is a narrow answer to a narrow question: one file, one episode, independently-addressable named blocks, per-block compression. If your problem fits an existing format better, use that format.
 
-See the "What WShard is not" table in [README.md](../README.md) for a quick decision guide.
+See the "Why W-SHARD Exists (and What It Is Not)" section in [README.md](../README.md) for a quick decision guide.
 
 ---
 
@@ -22,7 +22,7 @@ See [WHY_NOT_HDF5.md](WHY_NOT_HDF5.md) for the detailed comparison with HDF5.
 
 ## Is this production-ready?
 
-No. WShard is **beta**. The on-disk format and core API are stable enough to use, but we are still looking for external users to surface real-world breakage before declaring 1.0. The Show HN launch is intentional — it is a bug-finding pass.
+No. WShard is **beta**. The on-disk format and core API are stable enough to use, and CI verifies cross-language conformance and adversarial reader hardening across Go, Python, `@wshard/core`, and `viewer/`, but we want broader external production mileage before declaring 1.0.
 
 Known limitations:
 
@@ -96,10 +96,8 @@ For collection runs that must survive a crash, write chunk files: each chunk is 
 complete sealed episode, and `prev_identity` links chunk N to the exact bytes of
 chunk N-1 (`ChunkedEpisodeWriter`, `validate_chunk_chain`).
 
-From the streaming benchmark (`bench/bench_streaming.py`, T=10,000 episode):
-**24.0 µs per step** median, 1.08 MiB peak RSS. That is safe for 1 kHz robot
-control loops (40× headroom); the memory is the whole episode, bounded by
-`max_timesteps`.
+From the preregistered Robotics v0.2 streaming benchmark ([`bench/RESULTS_V02.md`](../bench/RESULTS_V02.md), receipt [`bench/receipts/v02_results.json`](../bench/receipts/v02_results.json) Suite B5, `T=10,000` steps with `tracemalloc` strictly OFF during timing):
+`write_timestep()` takes **`3.51 µs` median** (`90% CI [3.50, 3.53] µs`) and **`6.26 µs` p99** (`90% CI [6.10, 6.57] µs`), with `end_episode()` flush+seal+`fsync` taking `0.785 ms` and `0.95 MiB` peak stream memory (measured in a separate `tracemalloc` pass). That gives **`160×` headroom** for 1 kHz robot control loops; in-memory buffering scales with episode length, bounded by `max_timesteps`.
 
 ---
 
@@ -177,7 +175,7 @@ Speed. The index at the front of the file stores an 8-byte xxHash64 hash per blo
 
 ## Can I add my own block types / namespaces?
 
-Yes. Block names are arbitrary UTF-8 strings with `/` as a hierarchy separator. The existing namespaces (`meta/`, `signal/`, `action/`, `omen/`, `uncert/`, `residual/`, `time/`) are conventions that the Python reader uses to route blocks to the correct `Episode` fields. They are advisory, not enforced by the format.
+Yes. Block names are arbitrary UTF-8 strings with `/` as a hierarchy separator. The existing namespaces (`meta/`, `signal/`, `index/`, `action/`, `time/`, `event/`, `omen/`, `uncert/`, `residual/`) are conventions that readers use to route blocks to structured `Episode` fields. They are advisory, not enforced by the container.
 
 You can use `my_team/sensor_x` or `experiment/ablation_1/ctrl` freely. Reader routing will treat unrecognized prefixes as raw blocks, accessible via the lower-level index API.
 
@@ -193,7 +191,7 @@ They all use the same underlying **Shard** binary container (magic `SHRD`, v2 he
 
 Parquet has no native multi-dimensional array type. Tensor data must be either serialized to bytes (opaque blob per row) or exploded into flat scalar columns — both are awkward for training loops that want `np.frombuffer` directly into an aligned array.
 
-For accessing a single block out of a multi-channel episode, WShard's flat index seeks directly to `(data_offset, disk_size)` without scanning row groups (see `bench/` for matched low-dimensional Parquet `.to_numpy()` vs WShard lane/channel partial-read comparisons).
+For accessing selected channels out of a multimodal episode (`T=1000`, `joint_pos` + `ctrl`), WShard's flat `xxHash64` index seeks directly to `(data_offset, disk_size)` in **`0.139 ms`** vs **`0.580 ms`** (`4.16×` faster) for Parquet `columns=[...]` Arrow `.to_numpy()` projection (see [`bench/RESULTS_V02.md`](../bench/RESULTS_V02.md) Suite B5 and [WHY_NOT_LEROBOT.md](WHY_NOT_LEROBOT.md)).
 
 ---
 

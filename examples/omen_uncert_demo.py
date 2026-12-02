@@ -1,84 +1,107 @@
-"""First Python end-to-end demo of all four lanes: signal, omen, uncert, residual.
+"""End-to-end world-model overlay demo across signal, omen, uncert, and residual lanes.
 
-`examples/residual_demo.py` covers residuals alone, and the only end-to-end
-omen+uncert writer was on the Go side (`golden/generate.go`). This mirrors that
-structure in Python.
+Demonstrates Robotics v0.2 zero-duplication derived overlays (`meta/overlay`):
+  1. Write and seal a source episode (`source.wshard`) containing ground-truth `signal/joint_pos`.
+  2. Write a derived overlay (`overlay.wshard`) via `save_overlay(...)` containing ONLY
+     `omen/*`, `uncert/*`, and 1-bit `residual/*/sign2nddiff` — zero duplicated observations,
+     cryptographically bound to `parent_identity`.
+  3. Merge at load time via `load_wshard(..., overlays=[...], verify_links=True)` (fail-closed
+     if either shard is tampered).
 
-The shape it demonstrates matters more than the toy model. A block index entry
-is one `(offset, size)` extent and `meta/identity` commits to every block, so a
-prediction cannot be appended to a sealed episode. It forks a *derived* episode
-whose `provenance.prev_identity` names the exact source bytes -- which means a
-model's cached output is a first-class artifact you can hand to someone else and
-they can prove what it was computed from.
-
-Run:  python examples/omen_uncert_demo.py
+Run:
+    python examples/omen_uncert_demo.py
 """
+
+from __future__ import annotations
+
 import tempfile
 from pathlib import Path
 
 import numpy as np
 
 from wshard import (
-    Channel, DType, Episode, Provenance, Residual,
-    compute_error_residual, episode_identity, episode_provenance,
-    load_wshard, pack_multidim_residual_bitmask, save_wshard,
+    Channel,
+    DType,
+    Episode,
+    Residual,
+    compute_error_residual,
+    load_wshard,
+    pack_multidim_residual_bitmask,
+    save_overlay,
+    save_wshard,
     unpack_multidim_residual_bitmask,
+    verify_identity,
 )
 
-T, D, MODEL = 64, 4, "toy_v1"
-tmp = Path(tempfile.mkdtemp())
 
-# --- the source episode: a sealed recording -------------------------------
-t = np.linspace(0, 4 * np.pi, T, dtype=np.float32)
-truth = np.stack([np.sin(t + i) for i in range(D)], axis=1)
-src = Episode(id="wave", length=T)
-src.observations["joint_pos"] = Channel(name="joint_pos", dtype=DType.FLOAT32,
-                                        shape=[D], data=truth)
-src_path = tmp / "source.wshard"
-save_wshard(src, src_path)
-src_id = episode_identity(str(src_path))
+def main() -> None:
+    T, D, MODEL = 64, 4, "toy_wm_v1"
 
-# --- a model predicts it, badly, and says how unsure it is ----------------
-rng = np.random.default_rng(0)
-error = 0.05 * rng.standard_normal((T, D)).astype(np.float32)
-pred = truth + error
-# a real model emits this; here it is just the error scale it "expects"
-var = np.full((T, D), 0.05 ** 2, dtype=np.float32)
+    with tempfile.TemporaryDirectory(prefix="wshard_overlay_demo_") as tmp_str:
+        tmp = Path(tmp_str)
 
-# --- the derived episode: predictions chained to the source bytes ---------
-d = Episode(id=f"wave:{MODEL}", length=T)
-d.observations["joint_pos"] = Channel(name="joint_pos", dtype=DType.FLOAT32,
-                                      shape=[D], data=truth)
-d.omens["joint_pos"] = {MODEL: Channel(name="omen", dtype=DType.FLOAT32,
-                                       shape=[D], data=pred)}
-d.uncerts["joint_pos"] = {MODEL: {"variance": Channel(
-    name="variance", dtype=DType.FLOAT32, shape=[D], data=var)}}
-sgn = compute_error_residual(truth, pred)
-d.residuals["joint_pos"] = Residual(channel_id="joint_pos", type="sign2nddiff",
-                                    data=pack_multidim_residual_bitmask(sgn))
-d.provenance = Provenance(run_id="demo", prev_identity=src_id,
-                          source={"model": MODEL})
-out = tmp / "derived.wshard"
-save_wshard(d, out)
+        # 1. Sealed ground-truth source episode
+        t = np.linspace(0, 4 * np.pi, T, dtype=np.float32)
+        truth = np.stack([np.sin(t + i) for i in range(D)], axis=1)
+        src = Episode(id="wave_001", length=T, env_id="WaveArm-v2")
+        src.observations["joint_pos"] = Channel(
+            name="joint_pos", dtype=DType.FLOAT32, shape=[D], data=truth
+        )
+        src.actions["ctrl"] = Channel(
+            name="ctrl", dtype=DType.FLOAT32, shape=[D], data=np.zeros((T, D), dtype=np.float32)
+        )
+        src_path = tmp / "source.wshard"
+        save_wshard(src, src_path)
+        src_id = verify_identity(src_path)
 
-# --- read it back, selecting one channel ----------------------------------
-r = load_wshard(str(out), channels=["joint_pos"])
-back = unpack_multidim_residual_bitmask(r.residuals["joint_pos"].data, T, D)
+        # 2. World model emits predictions, uncertainty variance, and 1-bit error-curvature residuals
+        rng = np.random.default_rng(0)
+        pred = truth + 0.05 * rng.standard_normal((T, D)).astype(np.float32)
+        var = np.full((T, D), 0.05**2, dtype=np.float32)
+        sgn = compute_error_residual(truth, pred)
 
-print(f"source identity   : {src_id[:16]}...")
-print(f"derived identity  : {episode_identity(str(out))[:16]}...  (a different artifact)")
-print(f"prev_identity     : {episode_provenance(str(out)).prev_identity[:16]}...")
-print(f"link valid        : {episode_provenance(str(out)).prev_identity == src_id}")
-print(f"source untouched  : {episode_identity(str(src_path)) == src_id}")
-print()
-print(f"omen   : {r.omens['joint_pos'][MODEL].data.shape} f32")
-print(f"uncert : {list(r.uncerts['joint_pos'][MODEL])} -> "
-      f"{r.uncerts['joint_pos'][MODEL]['variance'].data.shape} f32")
-# sign2nddiff is 1 bit, so the 0s at the padded edges (no neighbour on one side)
-# decode as -1. Interior signs are exact.
-print(f"residual: {len(r.residuals['joint_pos'].data)} bytes for {T*D} elements "
-      f"({8*len(r.residuals['joint_pos'].data)/(T*D):.1f} bit/elem), "
-      f"interior exact: {np.array_equal(back[1:-1], sgn[1:-1])}")
-print()
-print(f"the residual ranks error *roughness*, not magnitude: flip rate "
-      f"{(back[1:] != back[:-1]).mean():.3f}")
+        ov = Episode(id="wave_001", length=T)
+        ov.omens["joint_pos"] = {
+            MODEL: Channel(name="joint_pos", dtype=DType.FLOAT32, shape=[D], data=pred)
+        }
+        ov.uncerts["joint_pos"] = {
+            MODEL: {
+                "variance": Channel(
+                    name="joint_pos", dtype=DType.FLOAT32, shape=[D], data=var
+                )
+            }
+        }
+        ov.residuals["joint_pos"] = Residual(
+            channel_id="joint_pos",
+            type="sign2nddiff",
+            data=pack_multidim_residual_bitmask(sgn),
+        )
+
+        ov_path = tmp / "wave_001.overlay.wshard"
+        ov_id = save_overlay(
+            ov, ov_path, parent_path=src_path, overlay_kind="world_model"
+        )
+
+        # 3. Fail-closed merge (re-hashes both source and overlay against meta/identity)
+        merged = load_wshard(
+            src_path,
+            overlays=[ov_path],
+            lanes=["signal", "omen", "uncert", "residual"],
+            verify_links=True,
+        )
+        back = unpack_multidim_residual_bitmask(merged.residuals["joint_pos"].data, T, D)
+        assert np.array_equal(back[1:-1], sgn[1:-1])
+
+        print(f"source identity   : {src_id[:16]}...  ({src_path.stat().st_size:,} B)")
+        print(f"overlay identity  : {ov_id[:16]}...  ({ov_path.stat().st_size:,} B, 0 duplicated obs)")
+        print(f"verify_links=True : PASS  (overlay_identities={len(merged.overlay_identities)})")
+        print(f"omen              : {merged.omens['joint_pos'][MODEL].data.shape} f32")
+        print(f"uncert            : {merged.uncerts['joint_pos'][MODEL]['variance'].data.shape} f32")
+        print(
+            f"residual          : {len(merged.residuals['joint_pos'].data)} B for {T * D} elems "
+            f"(interior exact: {np.array_equal(back[1:-1], sgn[1:-1])})"
+        )
+
+
+if __name__ == "__main__":
+    main()

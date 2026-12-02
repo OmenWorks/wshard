@@ -36,7 +36,7 @@ PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=py python bench/bench_streaming.py
 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=py python bench/bench_dataset.py
 
 # Go Sealed Benchmarks (CreateWShardWithOptions, VerifyIdentity check, typed & low-level partial reads)
-cd bench && GOCACHE=/tmp/go-build-cache go test -v -bench=. -benchmem -benchtime=250ms ./...
+cd bench && go test -v -bench=. -benchmem -benchtime=250ms ./...
 ```
 
 ---

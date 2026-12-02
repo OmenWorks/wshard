@@ -1,10 +1,8 @@
 # wshard (Python)
 
-Python reader/writer for the WShard binary episode format.
+Python reader, writer, CLI, and robotics ecosystem bridges for the **W-SHARD** (v0.1 & Robotics v0.2) binary episode format.
 
-One `.wshard` file is one episode: observations, actions, rewards, done flags,
-metadata, and optional model prediction / uncertainty / residual lanes. Each
-block is independently addressable and independently compressed.
+One `.wshard` file (`role=0x05`) holds a cryptographically sealed episode: short-GOP keyframe-indexed video (`ContentTypeVideo` + `WVID`), asynchronous multi-rate sensors (`ep.align()`), subtask/language spans (`event/*`), actions, rewards, and world-model `omen/*` / `uncert/*` / `residual/*` lanes. Derived passes attach as zero-duplication `meta/overlay` shards, and datasets bundle into 64-byte-aligned `.wpack` archives (`role=0x09`) for 2-RTT HTTP 206 Range-GET access.
 
 ```python
 from wshard import save_wshard, load_wshard

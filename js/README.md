@@ -72,18 +72,21 @@ Data section (aligned entries)
 
 | Namespace | Purpose | Example |
 |-----------|---------|---------|
-| `meta/` | Metadata blocks | `meta/wshard`, `meta/episode` |
-| `time/` | Time representation | `time/ticks`, `time/timestamps_ns` |
-| `action/` | Action streams | `action/main` |
-| `signal/` | Ground truth observations | `signal/state/pos` |
-| `omen/` | Model predictions | `omen/state/pos/dreamer` |
+| `meta/` | Canonical JSON metadata & cryptographic seal | `meta/wshard`, `meta/episode`, `meta/channels`, `meta/provenance`, `meta/overlay`, `meta/identity` |
+| `signal/` | Ground-truth observations (tensors or `ContentTypeVideo = 0x0008` bitstreams) | `signal/state/pos`, `signal/cam_front` |
+| `index/` | `WVID` v1 keyframe/packet video index (`16 + 32×N` bytes) | `index/cam_front` |
+| `action/` | Action streams | `action/main`, `action/ctrl` |
+| `time/` | Uniform ticks or `int64` nanosecond timelines | `time/ticks`, `time/timestamps_ns`, `time/signal/imu` |
+| `event/` | Canonical JSON subtask / language spans (`wshard.event.v1`) | `event/subtasks`, `event/language` |
+| `omen/` | World-model predictions & latent actions | `omen/state/pos/dreamer` |
 | `uncert/` | Uncertainty estimates | `uncert/state/pos/dreamer/std` |
-| `residual/` | Residual encodings | `residual/state/pos/sign2nddiff` |
+| `residual/` | Bit-packed residual encodings | `residual/state/pos/sign2nddiff` |
 
 ### Special blocks
 
-- `reward` - Reward signal (float32)
-- `done` - Episode termination flags (bool/uint8)
+- `reward` — Reward signal (`float32`)
+- `done` — Episode termination flags (`bool` / `uint8`)
+- `truncation` — Time-limit / horizon truncation flags (`bool`)
 
 ## Cross-language compatibility
 
@@ -93,7 +96,7 @@ W-SHARD files are binary-compatible across:
 - TypeScript: `./src/` (this package)
 
 See the [project README](../README.md) for the format spec and the
-"What WShard is not" section.
+"Why W-SHARD Exists (and What It Is Not)" section.
 
 ## Testing
 

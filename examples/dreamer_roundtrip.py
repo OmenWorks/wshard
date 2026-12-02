@@ -1,38 +1,30 @@
-"""DreamerV3 NPZ -> W-SHARD -> Episode round-trip demo.
+"""DreamerV3 NPZ <-> W-SHARD bidirectional round-trip demo.
 
-Synthesizes a tiny DreamerV3-style NPZ fixture (T=50), loads it as an Episode,
-saves it as .wshard, reloads it, and asserts data integrity for all channels.
-
-DreamerV3 NPZ schema used here (confirmed from wshard/dreamer.py):
-  - image        u8  [T, 64, 64, 3]   RGB observation
-  - action       f32 [T, 6]           continuous action
-  - reward       f32 [T]              scalar reward
-  - is_first     bool [T]             episode start flag (stored in metadata)
-  - is_last      bool [T]             episode end / truncation flag
-  - is_terminal  bool [T]             true termination flag
+Synthesizes a DreamerV3-style NPZ episode (`allow_pickle=False` safe), converts
+it to a sealed `.wshard` file, verifies cryptographic `meta/identity`, exports
+back to DreamerV3 NPZ, and asserts exact array preservation across all channels.
 
 Run:
-    python examples/dreamer_roundtrip.py
+    python examples/dreamer_roundtrip.py [optional_output_dir]
 """
 
 from __future__ import annotations
 
+import contextlib
 import sys
+import tempfile
 from pathlib import Path
 
 import numpy as np
 
+from wshard import load_wshard, save_wshard, verify_identity
 from wshard.dreamer import load_dreamer, save_dreamer
-from wshard import load_wshard, save_wshard
-from wshard.types import Episode, Channel, DType
 
 
 def _synth_npz(path: Path, T: int = 50) -> None:
-    """Write a synthetic DreamerV3-style NPZ to path."""
     rng = np.random.default_rng(99)
     is_terminal = np.zeros(T, dtype=np.bool_)
     is_terminal[-1] = True
-    is_last = is_terminal.copy()
     is_first = np.zeros(T, dtype=np.bool_)
     is_first[0] = True
     np.savez(
@@ -41,73 +33,54 @@ def _synth_npz(path: Path, T: int = 50) -> None:
         action=rng.standard_normal((T, 6)).astype(np.float32),
         reward=rng.standard_normal(T).astype(np.float32),
         is_first=is_first,
-        is_last=is_last,
+        is_last=is_terminal.copy(),
         is_terminal=is_terminal,
     )
 
 
-def main(tmp_dir: str = "/tmp") -> None:
+def _run_in_dir(base: Path) -> None:
     T = 50
-    base = Path(tmp_dir)
-    npz_path = base / "dreamer_fixture.npz"
+    base.mkdir(parents=True, exist_ok=True)
+    npz_in = base / "dreamer_fixture.npz"
     wshard_path = base / "dreamer.wshard"
+    npz_out = base / "dreamer_exported.npz"
 
-    # 1. Synthesize NPZ
-    _synth_npz(npz_path, T)
-    print(f"wrote NPZ fixture  : {npz_path}  ({npz_path.stat().st_size:,} bytes)")
+    _synth_npz(npz_in, T)
+    ep = load_dreamer(npz_in)
+    assert ep.length == T
 
-    # 2. Load via load_dreamer
-    ep = load_dreamer(npz_path)
-    assert ep.length == T, f"length mismatch: {ep.length}"
-    print(f"loaded episode     : id={ep.id!r}  length={ep.length}")
-    print(f"  observations     : {sorted(ep.observations)}")
-    print(f"  actions          : {sorted(ep.actions)}")
-    print(f"  rewards          : {'yes' if ep.rewards is not None else 'no'}")
-    print(f"  terminations     : {'yes' if ep.terminations is not None else 'no'}")
-
-    # 3. Save as W-SHARD
     save_wshard(ep, wshard_path)
-    print(f"saved .wshard      : {wshard_path}  ({wshard_path.stat().st_size:,} bytes)")
+    digest = verify_identity(wshard_path)
 
-    # 4. Reload from W-SHARD
     ep2 = load_wshard(wshard_path)
-    assert ep2.length == ep.length, f"length mismatch after reload: {ep2.length}"
-
-    # 5. Assert all observations are byte-identical
+    assert ep2.length == ep.length
     for name in ep.observations:
-        assert name in ep2.observations, f"observation {name!r} missing after reload"
-        assert np.array_equal(ep.observations[name].data, ep2.observations[name].data), \
-            f"observation {name!r} data mismatch"
-
-    # 6. Assert all actions are byte-identical, shape included. load_dreamer
-    # declares Channel.shape from the NPZ's trailing dims, and save_wshard
-    # writes that declaration into meta/channels, so a [T, 6] action reloads
-    # as [T, 6] -- compare with array_equal, not tobytes().
+        assert np.array_equal(ep.observations[name].data, ep2.observations[name].data)
     for name in ep.actions:
-        assert name in ep2.actions, f"action {name!r} missing after reload"
-        assert ep.actions[name].shape == ep2.actions[name].shape, \
-            f"action {name!r} declared shape changed"
-        assert np.array_equal(ep.actions[name].data, ep2.actions[name].data), \
-            f"action {name!r} data mismatch"
+        assert ep.actions[name].shape == ep2.actions[name].shape
+        assert np.array_equal(ep.actions[name].data, ep2.actions[name].data)
+    assert np.array_equal(ep.rewards.data, ep2.rewards.data)
+    assert np.array_equal(ep.terminations.data, ep2.terminations.data)
 
-    # 7. Rewards
-    if ep.rewards is not None:
-        assert ep2.rewards is not None, "rewards lost after reload"
-        assert np.array_equal(ep.rewards.data, ep2.rewards.data), "reward data mismatch"
+    save_dreamer(ep2, npz_out)
+    ep3 = load_dreamer(npz_out)
+    assert np.array_equal(ep.observations["image"].data, ep3.observations["image"].data)
+    assert np.array_equal(ep.actions["action"].data, ep3.actions["action"].data)
 
-    # 8. Terminations
-    if ep.terminations is not None:
-        assert ep2.terminations is not None, "terminations lost after reload"
-        assert np.array_equal(ep.terminations.data, ep2.terminations.data), \
-            "termination data mismatch"
+    print(f"NPZ -> .wshard -> NPZ round-trip : OK ({T} steps)")
+    print(f"  .wshard size                   : {wshard_path.stat().st_size:,} bytes")
+    print(f"  verified identity              : {digest}")
+    print(f"  image / action shapes          : {ep2.observations['image'].data.shape} / {ep2.actions['action'].data.shape}")
 
-    print("round-trip OK      : all channels byte-identical")
-    print(f"  episode id       : {ep.id!r} -> {ep2.id!r}")
-    print(f"  length           : {ep.length} == {ep2.length}")
-    print(f"  image shape      : {ep.observations['image'].data.shape}")
-    print(f"  action shape     : {ep.actions['action'].data.shape} -> {ep2.actions['action'].data.shape}")
+
+def main(out_dir: str | None = None) -> None:
+    if out_dir is not None:
+        _run_in_dir(Path(out_dir))
+    else:
+        with contextlib.ExitStack() as stack:
+            tmp = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="wshard_dreamer_")))
+            _run_in_dir(tmp)
 
 
 if __name__ == "__main__":
-    tmp = sys.argv[1] if len(sys.argv) > 1 else "/tmp"
-    main(tmp)
+    main(sys.argv[1] if len(sys.argv) > 1 else None)
