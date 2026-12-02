@@ -204,10 +204,12 @@ def test_unknown_dtype_rejected(tmp_path):
         name_offset = struct.unpack_from("<I", buf, e_off + 8)[0]
         name_len = struct.unpack_from("<H", buf, e_off + 12)[0]
         if st[name_offset : name_offset + name_len] == b"meta/channels":
-            struct.pack_into("<I", buf, e_off + 40, 0)
+            b_off = struct.unpack_from("<Q", buf, e_off + 16)[0]
+            b_sz = struct.unpack_from("<Q", buf, e_off + 24)[0]
+            struct.pack_into("<I", buf, e_off + 40, compute_crc32(bytes(buf[b_off : b_off + b_sz])))
             break
 
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="BAD"):
         load_wshard(io.BytesIO(bytes(buf)))
 
 
@@ -236,7 +238,9 @@ def test_shape_product_overflow_rejected(tmp_path):
         name_offset = struct.unpack_from("<I", buf, e_off + 8)[0]
         name_len = struct.unpack_from("<H", buf, e_off + 12)[0]
         if st[name_offset : name_offset + name_len] == b"meta/channels":
-            struct.pack_into("<I", buf, e_off + 40, 0)
+            b_off = struct.unpack_from("<Q", buf, e_off + 16)[0]
+            b_sz = struct.unpack_from("<Q", buf, e_off + 24)[0]
+            struct.pack_into("<I", buf, e_off + 40, compute_crc32(bytes(buf[b_off : b_off + b_sz])))
             break
 
     with pytest.raises(ValueError, match="Cannot reshape"):

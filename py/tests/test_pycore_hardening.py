@@ -53,6 +53,7 @@ from wshard.wshard import (
     DEFAULT_ALIGNMENT,
     HEADER_SIZE,
     INDEX_ENTRY_SIZE,
+    SHARD_FLAG_HAS_CHECKSUMS,
     SHARD_FLAG_HAS_CONTENT_TYPES,
     _encode_wshard,
     _parse_index_entry,
@@ -450,14 +451,14 @@ def test_save_wshard_is_atomic(tmp_path):
 
 
 def test_content_type_preserved_and_v01_zeroed():
-    """_encode_wshard leaves content_type=0 and flags=0 on v0.1, and writes
-    entry[44:46] + ShardFlagHasContentTypes (0x0080) when non-zero content_types are supplied."""
+    """_encode_wshard leaves content_type=0 (with SHARD_FLAG_HAS_CHECKSUMS only) on v0.1,
+    and writes entry[44:46] + ShardFlagHasContentTypes (0x0080) when non-zero content_types are supplied."""
     ep = Episode(id="ct-ep", length=4)
     ep.observations["cam"] = Channel("cam", DType.UINT8, [], np.arange(4, dtype=np.uint8))
 
-    # v0.1 default: flags == 0, all content_type == 0
+    # v0.1 default: only SHARD_FLAG_HAS_CHECKSUMS set, SHARD_FLAG_HAS_CONTENT_TYPES clear, all content_type == 0
     raw_v01 = _encode_wshard(ep)
-    assert struct.unpack_from("<H", raw_v01, 6)[0] == 0
+    assert struct.unpack_from("<H", raw_v01, 6)[0] == SHARD_FLAG_HAS_CHECKSUMS
     ec = struct.unpack_from("<I", raw_v01, 12)[0]
     for i in range(ec):
         e = _parse_index_entry(raw_v01[HEADER_SIZE + i * INDEX_ENTRY_SIZE : HEADER_SIZE + (i + 1) * INDEX_ENTRY_SIZE])

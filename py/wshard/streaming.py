@@ -43,6 +43,7 @@ from .wshard import (
     HEADER_SIZE,
     INDEX_ENTRY_SIZE,
     DEFAULT_ALIGNMENT,
+    SHARD_FLAG_HAS_CHECKSUMS,
     IDENTITY_BLOCK,
     PROVENANCE_BLOCK,
     WSHARD_VERSION,
@@ -462,7 +463,7 @@ class WShardStreamWriter:
         header[0:4] = MAGIC
         header[4] = VERSION
         header[5] = ROLE_WSHARD
-        struct.pack_into("<H", header, 6, 0)  # clear streaming flag
+        struct.pack_into("<H", header, 6, SHARD_FLAG_HAS_CHECKSUMS)  # clear streaming flag, mark checksums present
         header[8] = DEFAULT_ALIGNMENT
         header[9] = compression_byte(self.compression)
         struct.pack_into("<H", header, 10, INDEX_ENTRY_SIZE)

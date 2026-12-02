@@ -48,11 +48,31 @@ from .wshard import (
     HEADER_SIZE,
     INDEX_ENTRY_SIZE,
     DEFAULT_ALIGNMENT,
+    SHARD_FLAG_HAS_CHECKSUMS,
 )
 from .compress import CompressionType, CompressionLevel
 
 # Manifest shard role
 ROLE_MANIFEST = 0x04
+
+
+def _resolve_safe_chunk_path(base_dir: Path, uri: str) -> Path:
+    """Resolve a manifest chunk URI strictly inside ``base_dir``.
+
+    Rejects empty/dot URIs, absolute paths, ``..`` traversal segments, and
+    symlinks whose resolved target escapes ``base_dir`` (or points to
+    ``base_dir`` itself).
+    """
+    if not isinstance(uri, str) or not uri or uri in (".", "./") or "\x00" in uri:
+        raise ValueError(f"Unsafe chunk URI in manifest: {uri!r}")
+    p = Path(uri)
+    if p.is_absolute() or ".." in p.parts or p == Path("."):
+        raise ValueError(f"Unsafe chunk URI in manifest: {uri!r}")
+    base_resolved = base_dir.resolve()
+    resolved = (base_dir / p).resolve()
+    if not resolved.is_relative_to(base_resolved) or resolved == base_resolved:
+        raise ValueError(f"Unsafe chunk URI in manifest: {uri!r}")
+    return resolved
 
 
 class ChunkManifest:
@@ -177,17 +197,28 @@ class ChunkedEpisodeWriter:
         # Set chunk metadata on the episode
         episode_slice.chunk_index = chunk_index
 
+        # Compute timestep range before sealing so unprov chunks carry {first_seq, last_seq}.
+        global_start = chunk_index * self.chunk_size_t
+        timestep_range = [global_start, global_start + episode_slice.length - 1]
+        if episode_slice.timestep_range is not None:
+            timestep_range = episode_slice.timestep_range
+
         # Link this chunk to the previous one before writing: prev_identity is
         # inside meta/provenance, which meta/identity commits to, so it has to
         # be right at save time -- it cannot be patched in afterwards without
-        # invalidating the chunk's own identity. Attach minimal provenance when
-        # none was supplied so every multi-chunk episode forms a verifiable chain.
+        # invalidating the chunk's own identity. Always attach {first_seq, last_seq}
+        # provenance when none was supplied (including chunk 0), matching Go's
+        # ChunkedEpisodeWriter.WriteChunk so Python and Go produce bit-exact
+        # chunk 0..K identities.
         prov = episode_slice.provenance
-        if self._prev_identity:
-            if prov is None:
-                episode_slice.provenance = Provenance(prev_identity=self._prev_identity)
-            elif not prov.prev_identity:
-                episode_slice.provenance = replace(prov, prev_identity=self._prev_identity)
+        if prov is None:
+            episode_slice.provenance = Provenance(
+                first_seq=int(timestep_range[0]),
+                last_seq=int(timestep_range[1]),
+                prev_identity=self._prev_identity,
+            )
+        elif self._prev_identity and not prov.prev_identity:
+            episode_slice.provenance = replace(prov, prev_identity=self._prev_identity)
 
         filename = self._chunk_filename(chunk_index)
         chunk_path = self.base_path / filename
@@ -200,12 +231,6 @@ class ChunkedEpisodeWriter:
 
         identity = episode_identity(chunk_path)
         self._prev_identity = identity
-
-        # Compute timestep range
-        global_start = chunk_index * self.chunk_size_t
-        timestep_range = [global_start, global_start + episode_slice.length - 1]
-        if episode_slice.timestep_range is not None:
-            timestep_range = episode_slice.timestep_range
 
         self.manifest.add_chunk(
             chunk_index=chunk_index,
@@ -261,8 +286,9 @@ class ChunkedEpisodeWriter:
                     # fingerprint that describes a different point in the run.
                     start_state=base.start_state if ci == 0 else "",
                     end_state=base.end_state if ci == total_chunks - 1 else "",
-                    # Filled by write_chunk with the previous chunk's identity.
-                    prev_identity="",
+                    # Preserve episode's prev_identity on chunk 0 (cross-episode chain);
+                    # subsequent chunks are filled by write_chunk.
+                    prev_identity=base.prev_identity if ci == 0 else "",
                 )
 
             # Slice observations
@@ -419,15 +445,13 @@ class ChunkedEpisodeReader:
             entry,
             name,
             hdr["compression_default"],
+            hdr["flags"],
         )
         self.manifest = ChunkManifest.from_json(manifest_json)
         return self.manifest
 
     def _resolve_chunk_path(self, uri: str) -> Path:
-        p = Path(uri)
-        if p.is_absolute() or ".." in p.parts:
-            raise ValueError(f"Unsafe chunk URI in manifest: {uri!r}")
-        return self.base_dir / p
+        return _resolve_safe_chunk_path(self.base_dir, uri)
 
     def _load_chunk_entry(self, chunk_info: Dict[str, Any], verify: bool) -> Episode:
         """Load one chunk entry, reading and verifying from disk in a single pass."""
@@ -625,10 +649,7 @@ def validate_chunk_chain(manifest: ChunkManifest, base_dir: str) -> None:
         sorted(manifest.chunks, key=lambda c: c["chunk_index"])
     ):
         uri = entry["uri"]
-        p = Path(uri)
-        if p.is_absolute() or ".." in p.parts:
-            raise ValueError(f"Unsafe chunk URI in manifest: {uri!r}")
-        chunk_path = base / p
+        chunk_path = _resolve_safe_chunk_path(base, uri)
 
         # Always verify full cryptographic identity on disk — never trust manifest.
         actual_identity = verify_identity(chunk_path)
@@ -681,7 +702,7 @@ def _write_manifest_shard(path: Path, manifest_json: bytes) -> None:
     header[0:4] = MAGIC
     header[4] = VERSION
     header[5] = ROLE_MANIFEST
-    struct.pack_into("<H", header, 6, 0)  # flags
+    struct.pack_into("<H", header, 6, SHARD_FLAG_HAS_CHECKSUMS)  # flags
     header[8] = DEFAULT_ALIGNMENT
     header[9] = 0  # no compression
     struct.pack_into("<H", header, 10, INDEX_ENTRY_SIZE)

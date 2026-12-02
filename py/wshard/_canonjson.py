@@ -1,5 +1,6 @@
 r"""
-Zero-dependency RFC 8785 / GLYPH SPEC-CANON (§1–§4) canonical JSON serializer.
+Zero-dependency glyph SPEC-CANON (§1–§4) canonical JSON serializer
+(with RFC 8785 §3.2.2.2 string escaping).
 
 Produces byte-for-byte identical output to ``glyph.canon_json`` (and Go's
 ``MarshalCanonJSON``) with zero third-party dependencies:
@@ -24,7 +25,7 @@ from typing import Any, List, Tuple, Union
 
 # IEEE-754 double exact integer bound: ±(2^53 - 1) = ±9007199254740991.
 MAX_SAFE_INT = (1 << 53) - 1
-MAX_DEPTH = 1000
+MAX_DEPTH = 256
 
 
 class CanonError(ValueError):
@@ -113,8 +114,14 @@ def _normalize(val: Any, depth: int) -> Any:
         return None
     if isinstance(val, bool):
         return val
-    # Handle numpy scalar types without requiring numpy as a hard import here.
-    if hasattr(val, "item") and callable(val.item) and type(val).__module__ == "numpy":
+    # Handle numpy 0-d scalar types without requiring numpy as a hard import here.
+    # Non-scalar np.ndarray (ndim != 0) is rejected as unsupported below.
+    if (
+        type(val).__module__ == "numpy"
+        and hasattr(val, "item")
+        and callable(val.item)
+        and getattr(val, "ndim", None) == 0
+    ):
         val = val.item()
         if isinstance(val, bool):
             return val
@@ -163,7 +170,10 @@ def from_json_loose(val: Any) -> Any:
     matching ``glyph.from_json_loose``'s calling convention — while enforcing
     strict safe-integer bounds ``±(2^53 - 1)`` and finite floats.
     """
-    return _normalize(val, 0)
+    try:
+        return _normalize(val, 0)
+    except RecursionError as exc:
+        raise CanonError(f"nesting depth exceeds {MAX_DEPTH}") from exc
 
 
 def _canon(val: Any, depth: int) -> str:
@@ -174,7 +184,12 @@ def _canon(val: Any, depth: int) -> str:
         return "null"
     if isinstance(val, bool):
         return "true" if val else "false"
-    if hasattr(val, "item") and callable(val.item) and type(val).__module__ == "numpy":
+    if (
+        type(val).__module__ == "numpy"
+        and hasattr(val, "item")
+        and callable(val.item)
+        and getattr(val, "ndim", None) == 0
+    ):
         val = val.item()
         if isinstance(val, bool):
             return "true" if val else "false"
@@ -189,7 +204,10 @@ def _canon(val: Any, depth: int) -> str:
     if isinstance(val, str):
         return _quote(val)
     if isinstance(val, (list, tuple)):
-        return "[" + ",".join(_canon(x, depth + 1) for x in val) + "]"
+        parts: List[str] = []
+        for x in val:
+            parts.append(_canon(x, depth + 1))
+        return "[" + ",".join(parts) + "]"
     if isinstance(val, dict):
         items: List[Tuple[bytes, str, Any]] = []
         for k, v in val.items():
@@ -203,19 +221,19 @@ def _canon(val: Any, depth: int) -> str:
                 raise CanonError(f"object key is not valid UTF-8: {exc}") from exc
             items.append((kb, k, v))
         items.sort(key=lambda t: t[0])
-        return (
-            "{"
-            + ",".join(
-                _quote(k) + ":" + _canon(v, depth + 1) for _, k, v in items
-            )
-            + "}"
-        )
+        parts = []
+        for _, k, v in items:
+            parts.append(_quote(k) + ":" + _canon(v, depth + 1))
+        return "{" + ",".join(parts) + "}"
     raise CanonError(f"unsupported type for canonical JSON: {type(val).__name__}")
 
 
 def canon_json(val: Any) -> str:
-    """Serialize *val* to RFC 8785 / GLYPH SPEC-CANON canonical JSON text."""
-    return _canon(val, 0)
+    """Serialize *val* to glyph SPEC-CANON canonical JSON text."""
+    try:
+        return _canon(val, 0)
+    except RecursionError as exc:
+        raise CanonError(f"nesting depth exceeds {MAX_DEPTH}") from exc
 
 
 def _reject_constant(token: str) -> None:

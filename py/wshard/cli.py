@@ -270,14 +270,20 @@ def cmd_inspect(args: argparse.Namespace) -> int:
 # `wshard verify`
 # ---------------------------------------------------------------------------
 
+_VERIFY_STREAM_CHUNK_SIZE = 1024 * 1024  # 1 MiB streaming buffer for uncompressed blocks
+
+
 def cmd_verify(args: argparse.Namespace) -> int:
+    import hashlib
     from wshard.wshard import (
         HEADER_SIZE as _WS_HDR_SIZE,
         INDEX_ENTRY_SIZE as _WS_ES,
+        IDENTITY_BLOCK as _WS_IDENTITY_BLOCK,
+        SHARD_FLAG_HAS_CHECKSUMS as _WS_FLAG_HAS_CHECKSUMS,
         _parse_and_validate_header,
         _parse_and_validate_entries,
         _resolve_block_compression,
-        _verify_identity_from_blocks,
+        _verify_identity_from_leaves,
     )
     from wshard.compress import decompress as _ws_decompress, MAX_DECOMPRESS_SIZE
 
@@ -286,72 +292,116 @@ def cmd_verify(args: argparse.Namespace) -> int:
         print(f"error: file not found: {path}", file=sys.stderr)
         return 1
 
-    with open(path, "rb") as fh:
-        raw = fh.read()
-
-    # Parse & validate header against SECURITY.md limits
-    try:
-        hdr = _parse_and_validate_header(raw[:_WS_HDR_SIZE], len(raw), expected_role=None)
-    except ValueError as exc:
-        print(f"FAIL  header: {exc}", file=sys.stderr)
-        return 1
-
-    print(f"W-SHARD version={hdr['version']} role=0x{hdr['role']:02x}  "
-          f"entries={hdr['entry_count']}  file={len(raw):,} bytes")
-
-    try:
-        idx_end = _WS_HDR_SIZE + hdr["entry_count"] * _WS_ES
-        st = raw[hdr["string_table_offset"] : hdr["data_section_offset"]]
-        named = _parse_and_validate_entries(raw[_WS_HDR_SIZE:idx_end], st, hdr, len(raw))
-    except Exception as exc:
-        print(f"FAIL  index: {exc}", file=sys.stderr)
-        return 1
-
     import crc32c as _crc32c
 
-    compression_default = hdr["compression_default"]
     failures = 0
     checked  = 0
-    decoded_blocks: dict[str, bytes] = {}
     need_identity = bool(getattr(args, "identity", False) or getattr(args, "expected", None))
+    ident_bytes: bytes | None = None
+    leaf_hashes: dict[str, str] = {}
+    decoded_count = 0
 
-    for name, e in named:
-        off      = int(e["data_offset"])
-        disk_sz  = int(e["disk_size"])
-        orig_sz  = int(e["orig_size"])
-        checksum = e["checksum"]
+    with open(path, "rb") as fh:
+        file_size = os.fstat(fh.fileno()).st_size
+        header_bytes = fh.read(_WS_HDR_SIZE)
 
-        block_disk = raw[off : off + disk_sz]
-
-        # Decompress using flags (and header compression_default fallback)
+        # Parse & validate header against SECURITY.md limits
         try:
-            comp_type = _resolve_block_compression(e["flags"], compression_default, name)
-            if comp_type is not None:
-                if orig_sz > MAX_DECOMPRESS_SIZE:
-                    raise ValueError(
-                        f"orig_size {orig_sz} exceeds MAX_DECOMPRESS_SIZE ({MAX_DECOMPRESS_SIZE})"
-                    )
-                logical = _ws_decompress(block_disk, orig_sz, comp_type)
-            else:
-                logical = block_disk
+            hdr = _parse_and_validate_header(header_bytes, file_size, expected_role=None)
+        except ValueError as exc:
+            print(f"FAIL  header: {exc}", file=sys.stderr)
+            return 1
+
+        print(f"W-SHARD version={hdr['version']} role=0x{hdr['role']:02x}  "
+              f"entries={hdr['entry_count']}  file={file_size:,} bytes")
+
+        try:
+            index_size = hdr["entry_count"] * _WS_ES
+            index_bytes = fh.read(index_size)
+            st_off = hdr["string_table_offset"]
+            st_size = hdr["data_section_offset"] - st_off
+            fh.seek(st_off)
+            st = fh.read(st_size)
+            if len(st) != st_size:
+                raise ValueError(
+                    f"String table truncated: expected {st_size} bytes, got {len(st)}"
+                )
+            named = _parse_and_validate_entries(index_bytes, st, hdr, file_size)
         except Exception as exc:
-            print(f"FAIL  {name!r}: decompress error: {exc}")
-            failures += 1
-            checked  += 1
-            continue
+            print(f"FAIL  index: {exc}", file=sys.stderr)
+            return 1
 
-        if need_identity:
-            decoded_blocks[name] = logical
+        compression_default = hdr["compression_default"]
+        header_flags = hdr["flags"]
+        require_checksum = bool(header_flags & _WS_FLAG_HAS_CHECKSUMS)
 
-        if checksum == 0:
+        for name, e in named:
+            off      = int(e["data_offset"])
+            disk_sz  = int(e["disk_size"])
+            orig_sz  = int(e["orig_size"])
+            checksum = e["checksum"]
+
+            try:
+                comp_type = _resolve_block_compression(e["flags"], compression_default, name)
+                fh.seek(off)
+                if comp_type is not None:
+                    if orig_sz > MAX_DECOMPRESS_SIZE:
+                        raise ValueError(
+                            f"orig_size {orig_sz} exceeds MAX_DECOMPRESS_SIZE ({MAX_DECOMPRESS_SIZE})"
+                        )
+                    block_disk = fh.read(disk_sz)
+                    if len(block_disk) != disk_sz:
+                        raise ValueError(
+                            f"block truncated: expected {disk_sz} bytes, got {len(block_disk)}"
+                        )
+                    logical = _ws_decompress(block_disk, orig_sz, comp_type)
+                    actual = _crc32c.crc32c(logical)
+                    if need_identity:
+                        if name == _WS_IDENTITY_BLOCK:
+                            ident_bytes = logical
+                        else:
+                            leaf_hashes[name] = hashlib.sha256(logical).hexdigest()
+                else:
+                    # Stream uncompressed payloads in 1 MiB chunks so multi-GB
+                    # .wpack / video blocks never slurp into RAM.
+                    remaining = disk_sz
+                    actual = 0
+                    sha_h = (
+                        hashlib.sha256()
+                        if (need_identity and name != _WS_IDENTITY_BLOCK)
+                        else None
+                    )
+                    ident_chunks: list[bytes] | None = (
+                        [] if (need_identity and name == _WS_IDENTITY_BLOCK) else None
+                    )
+                    while remaining > 0:
+                        chunk = fh.read(min(_VERIFY_STREAM_CHUNK_SIZE, remaining))
+                        if not chunk:
+                            raise ValueError(
+                                f"block truncated: expected {disk_sz} bytes, got {disk_sz - remaining}"
+                            )
+                        actual = _crc32c.crc32c(chunk, actual)
+                        if sha_h is not None:
+                            sha_h.update(chunk)
+                        elif ident_chunks is not None:
+                            ident_chunks.append(chunk)
+                        remaining -= len(chunk)
+                    if sha_h is not None:
+                        leaf_hashes[name] = sha_h.hexdigest()
+                    elif ident_chunks is not None:
+                        ident_bytes = b"".join(ident_chunks)
+                decoded_count += 1
+            except Exception as exc:
+                print(f"FAIL  {name!r}: decompress error: {exc}")
+                failures += 1
+                checked  += 1
+                continue
+
+            if require_checksum or checksum != 0:
+                if actual != checksum:
+                    print(f"FAIL  {name!r}: CRC mismatch expected=0x{checksum:08x} got=0x{actual:08x}")
+                    failures += 1
             checked += 1
-            continue
-
-        actual = _crc32c.crc32c(logical)
-        if actual != checksum:
-            print(f"FAIL  {name!r}: CRC mismatch expected=0x{checksum:08x} got=0x{actual:08x}")
-            failures += 1
-        checked += 1
 
     if failures == 0:
         print(f"OK    {checked} block(s) verified — no errors")
@@ -377,12 +427,12 @@ def cmd_verify(args: argparse.Namespace) -> int:
 
     # --identity / --expected: cryptographic meta/identity verification
     if need_identity:
-        if failures > 0 and len(decoded_blocks) != len(named):
+        if failures > 0 and decoded_count != len(named):
             print("IDENTITY FAIL  cannot verify identity after block decode errors", file=sys.stderr)
             return 1
         try:
-            verified_id = _verify_identity_from_blocks(
-                decoded_blocks, expected=getattr(args, "expected", None)
+            verified_id = _verify_identity_from_leaves(
+                ident_bytes, leaf_hashes, expected=getattr(args, "expected", None)
             )
             print(f"IDENTITY OK  {verified_id}")
         except ValueError as exc:
