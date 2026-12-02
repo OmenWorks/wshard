@@ -61,8 +61,13 @@ func (m *MappedFile) Size() int64 {
 
 // Slice returns a slice of the mapped region at the given offset and size.
 // This is a zero-copy operation - the returned slice points into the mmap region.
+// Returns nil if m is nil or if offset/size are negative or exceed mapped bounds.
 func (m *MappedFile) Slice(offset, size int64) []byte {
-	if offset+size > int64(len(m.data)) {
+	if m == nil {
+		return nil
+	}
+	dataLen := int64(len(m.data))
+	if offset < 0 || size < 0 || offset > dataLen || size > dataLen-offset {
 		return nil
 	}
 	return m.data[offset : offset+size]

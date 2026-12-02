@@ -708,3 +708,317 @@ func TestVerifyIdentityAgainst(t *testing.T) {
 		t.Fatal("VerifyIdentityAgainst(short expected) = nil error; want length error")
 	}
 }
+
+func TestGoldenResavePreservesAllSixIdentities(t *testing.T) {
+	hashesPath := filepath.Join("..", "..", "golden", "golden_hashes.json")
+	raw, err := os.ReadFile(hashesPath)
+	if err != nil {
+		t.Fatalf("read golden_hashes.json: %v", err)
+	}
+	var hashes map[string]any
+	if err := json.Unmarshal(raw, &hashes); err != nil {
+		t.Fatalf("parse golden_hashes.json: %v", err)
+	}
+
+	count := 0
+	for k, v := range hashes {
+		if !strings.HasPrefix(k, "identity_") {
+			continue
+		}
+		count++
+		stem := strings.TrimPrefix(k, "identity_")
+		wantID := v.(string)
+		srcPath := filepath.Join("..", "..", "golden", stem+".wshard")
+
+		ep, err := OpenWShard(srcPath)
+		if err != nil {
+			t.Fatalf("OpenWShard(%s): %v", srcPath, err)
+		}
+
+		for _, comp := range []CompressType{CompressNone, CompressZstd, CompressLZ4} {
+			outPath := filepath.Join(t.TempDir(), stem+".wshard")
+			if err := CreateWShardWithOptions(outPath, ep, CreateWShardOptions{
+				Compression: comp,
+				Align:       Align32,
+			}); err != nil {
+				t.Fatalf("CreateWShardWithOptions(%s, comp=%d): %v", stem, comp, err)
+			}
+			gotID, err := VerifyIdentity(outPath)
+			if err != nil {
+				t.Fatalf("VerifyIdentity(%s, comp=%d): %v", stem, comp, err)
+			}
+			if gotID != wantID {
+				t.Fatalf("%s (comp=%d): resaved identity %s != golden %s", stem, comp, gotID, wantID)
+			}
+		}
+	}
+	if count != 6 {
+		t.Fatalf("expected 6 golden identity_* entries, checked %d", count)
+	}
+}
+
+func TestOptionalRewardAndDoneRoundtrip(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "obs_only.wshard")
+
+	ep := &WShardEpisode{
+		ID:       "obs-only-001",
+		EnvID:    "",
+		LengthT:  5,
+		Timebase: WShardTimebase{Type: "ticks", TickHz: 20},
+		Observations: map[string]*WShardChannel{
+			"proprio": {
+				Name:  "proprio",
+				DType: "f32",
+				Shape: []int{4},
+				Data:  make([]byte, 5*4*4),
+			},
+		},
+		Truncations: []bool{false, false, false, false, true},
+		// Rewards and Terminations intentionally nil
+	}
+
+	if err := CreateWShard(path, ep); err != nil {
+		t.Fatalf("CreateWShard: %v", err)
+	}
+	if _, err := VerifyIdentity(path); err != nil {
+		t.Fatalf("VerifyIdentity: %v", err)
+	}
+
+	// Ensure neither "reward" nor "done" block was emitted on disk
+	r, err := OpenShard(path)
+	if err != nil {
+		t.Fatalf("OpenShard: %v", err)
+	}
+	if r.Lookup("reward") >= 0 {
+		t.Error("unexpected reward block written when Rewards == nil")
+	}
+	if r.Lookup("done") >= 0 {
+		t.Error("unexpected done block written when Terminations == nil")
+	}
+	r.Close()
+
+	got, err := OpenWShard(path)
+	if err != nil {
+		t.Fatalf("OpenWShard on observation-only episode failed: %v", err)
+	}
+	if got.Rewards != nil {
+		t.Errorf("Rewards = %v, want nil", got.Rewards)
+	}
+	if got.Terminations != nil {
+		t.Errorf("Terminations = %v, want nil", got.Terminations)
+	}
+	if !reflect.DeepEqual(got.Truncations, ep.Truncations) {
+		t.Errorf("Truncations = %v, want %v", got.Truncations, ep.Truncations)
+	}
+}
+
+func TestOpenWShardWithOptionsLaneAndChannelPreSeekFilter(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "lanes.wshard")
+
+	const T = 32
+	heavyData := make([]byte, T*64*4)
+	for i := range heavyData {
+		heavyData[i] = byte(i % 7) // compressible
+	}
+	fastData := make([]byte, T*2*4)
+	for i := range fastData {
+		fastData[i] = byte((i * 11) % 256)
+	}
+
+	ep := &WShardEpisode{
+		ID:       "lane-filter-ep",
+		EnvID:    "FilterEnv-v0",
+		LengthT:  T,
+		Timebase: WShardTimebase{Type: "ticks", TickHz: 30},
+		Observations: map[string]*WShardChannel{
+			"heavy": {Name: "heavy", DType: "f32", Shape: []int{64}, Data: heavyData},
+			"fast":  {Name: "fast", DType: "f32", Shape: []int{2}, Data: fastData},
+		},
+		Actions: map[string]*WShardChannel{
+			"ctrl": {Name: "ctrl", DType: "f32", Shape: []int{2}, Data: make([]byte, T*2*4)},
+		},
+		Rewards:      make([]float32, T),
+		Terminations: make([]bool, T),
+		Omens: map[string]map[string]*WShardChannel{
+			"fast": {
+				"wm": {Name: "omen/fast/wm", DType: "f32", Shape: []int{2}, Data: make([]byte, T*2*4)},
+			},
+		},
+		Uncerts: map[string]*WShardChannel{
+			"uncert/fast/wm/std": {Name: "uncert/fast/wm/std", DType: "f32", Shape: []int{2}, Data: make([]byte, T*2*4)},
+		},
+		Residuals: map[string]*WShardResidual{
+			"fast": {ChannelID: "fast", Type: "sign2nddiff", Data: make([]byte, (T+7)/8)},
+		},
+	}
+
+	if err := CreateWShardWithOptions(path, ep, CreateWShardOptions{Compression: CompressZstd}); err != nil {
+		t.Fatalf("CreateWShardWithOptions: %v", err)
+	}
+
+	// 1. Unknown lane MUST fail closed immediately.
+	for _, bad := range []string{"", "obs", "meta", "signals", "unknown_lane"} {
+		if _, err := OpenWShardWithOptions(path, OpenWShardOptions{Lanes: []string{bad}}); err == nil {
+			t.Fatalf("expected error for unknown lane %q, got nil", bad)
+		}
+	}
+
+	// 2. Corrupt signal/heavy compressed bytes on disk to prove skipped blocks
+	//    are NEVER read or decompressed when excluded by Lanes or Channels!
+	r, err := OpenShard(path)
+	if err != nil {
+		t.Fatalf("OpenShard: %v", err)
+	}
+	heavyIdx := r.Lookup("signal/heavy")
+	if heavyIdx < 0 {
+		t.Fatal("signal/heavy missing")
+	}
+	heavyEntry := *r.GetEntryInfo(heavyIdx)
+	r.Close()
+
+	corruptPath := filepath.Join(dir, "corrupt_heavy.wshard")
+	rawBytes, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	for off := heavyEntry.DataOffset; off < heavyEntry.DataOffset+heavyEntry.DiskSize; off++ {
+		rawBytes[off] ^= 0xAA
+	}
+	if err := os.WriteFile(corruptPath, rawBytes, 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	// Unfiltered OpenWShard MUST fail on the corrupted signal/heavy block.
+	if _, err := OpenWShard(corruptPath); err == nil {
+		t.Fatal("expected unfiltered OpenWShard to fail on corrupted signal/heavy")
+	}
+
+	// Lane-filtered read (Lanes: ["residual", "omen"]) skips signal/heavy before reading!
+	gotLanes, err := OpenWShardWithOptions(corruptPath, OpenWShardOptions{
+		Lanes: []string{"residual", "omen"},
+	})
+	if err != nil {
+		t.Fatalf("OpenWShardWithOptions(Lanes=[residual, omen]) failed: %v", err)
+	}
+	if len(gotLanes.Observations) != 0 || len(gotLanes.Actions) != 0 {
+		t.Errorf("expected empty Observations/Actions, got %d/%d", len(gotLanes.Observations), len(gotLanes.Actions))
+	}
+	if gotLanes.Rewards != nil || gotLanes.Terminations != nil {
+		t.Errorf("expected nil Rewards/Terminations when excluded by Lanes")
+	}
+	if gotLanes.Residuals["fast"] == nil || gotLanes.Omens["fast"]["wm"] == nil {
+		t.Fatal("expected residual and omen for 'fast' to be loaded")
+	}
+
+	// Channel+Lane intersection read (Channels: ["fast"], Lanes: ["signal"]) skips signal/heavy!
+	gotChan, err := OpenWShardWithOptions(corruptPath, OpenWShardOptions{
+		Channels: []string{"fast"},
+		Lanes:    []string{"signal"},
+	})
+	if err != nil {
+		t.Fatalf("OpenWShardWithOptions(Channels=[fast], Lanes=[signal]) failed: %v", err)
+	}
+	if len(gotChan.Observations) != 1 || gotChan.Observations["fast"] == nil {
+		t.Fatalf("expected only 'fast' observation, got %v", gotChan.Observations)
+	}
+	if !reflect.DeepEqual(gotChan.Observations["fast"].Data, fastData) {
+		t.Error("fast observation data mismatch")
+	}
+}
+
+func TestRealWSRLLabPushTAndDerivedEpisodes(t *testing.T) {
+	const (
+		pushTPath   = "/home/omen/wsrl-lab/pusht-wshard/wshard/episode_000000.wshard"
+		derivedPath = "/home/omen/wsrl-lab/pusht-derived/episode_000000.wshard"
+	)
+	if _, err := os.Stat(pushTPath); err != nil {
+		t.Skipf("wsrl-lab fixture not present on this host: %v", err)
+	}
+	if _, err := os.Stat(derivedPath); err != nil {
+		t.Skipf("wsrl-lab derived fixture not present on this host: %v", err)
+	}
+
+	// 1. Verify and open real zstd-compressed PushT episode
+	pushTID, err := VerifyIdentity(pushTPath)
+	if err != nil {
+		t.Fatalf("VerifyIdentity(pusht): %v", err)
+	}
+	if len(pushTID) != 64 {
+		t.Fatalf("unexpected PushT identity %q", pushTID)
+	}
+
+	pushTEp, err := OpenWShard(pushTPath)
+	if err != nil {
+		t.Fatalf("OpenWShard(pusht): %v", err)
+	}
+	if pushTEp.ID != "lerobot_pusht_ep000000" || pushTEp.LengthT != 161 {
+		t.Fatalf("PushT episode meta mismatch: ID=%q LengthT=%d", pushTEp.ID, pushTEp.LengthT)
+	}
+	if len(pushTEp.Observations) != 4 || len(pushTEp.Actions) != 1 {
+		t.Fatalf("PushT channels: obs=%d act=%d", len(pushTEp.Observations), len(pushTEp.Actions))
+	}
+	if len(pushTEp.Rewards) != 161 || len(pushTEp.Terminations) != 161 {
+		t.Fatalf("PushT reward/done len: %d/%d", len(pushTEp.Rewards), len(pushTEp.Terminations))
+	}
+
+	// Selective read on PushT: load only state without decompressing 4.45 MB image block
+	stateOnly, err := OpenWShardWithOptions(pushTPath, OpenWShardOptions{
+		Channels: []string{"state"},
+		Lanes:    []string{"signal"},
+	})
+	if err != nil {
+		t.Fatalf("OpenWShardWithOptions(pusht state): %v", err)
+	}
+	if len(stateOnly.Observations) != 1 || stateOnly.Observations["state"] == nil {
+		t.Fatalf("expected only state observation, got %d", len(stateOnly.Observations))
+	}
+
+	// 2. Verify and open real derived PushT episode (no reward, no done, provenance link!)
+	derivedID, err := VerifyIdentity(derivedPath)
+	if err != nil {
+		t.Fatalf("VerifyIdentity(pusht-derived): %v", err)
+	}
+	if len(derivedID) != 64 {
+		t.Fatalf("unexpected derived identity %q", derivedID)
+	}
+
+	derivedEp, err := OpenWShard(derivedPath)
+	if err != nil {
+		t.Fatalf("OpenWShard(pusht-derived): %v", err)
+	}
+	if derivedEp.LengthT != 161 {
+		t.Fatalf("derived LengthT = %d, want 161", derivedEp.LengthT)
+	}
+	if derivedEp.Rewards != nil || derivedEp.Terminations != nil {
+		t.Fatalf("expected nil Rewards & Terminations on derived shard, got %v / %v", derivedEp.Rewards, derivedEp.Terminations)
+	}
+	if derivedEp.Provenance == nil || derivedEp.Provenance.PrevIdentity != pushTID {
+		t.Fatalf("derived Provenance.PrevIdentity = %v, want %q", derivedEp.Provenance, pushTID)
+	}
+	if derivedEp.Omens["latent"]["dyn_v1"] == nil || derivedEp.Omens["latent"]["dyn_v1"].DType != "f32" {
+		t.Fatalf("derived omen missing or wrong dtype: %+v", derivedEp.Omens["latent"])
+	}
+	if derivedEp.Uncerts["uncert/latent/dyn_v1/variance"] == nil {
+		t.Fatal("derived uncert missing")
+	}
+	if derivedEp.Residuals["latent"] == nil {
+		t.Fatal("derived residual missing")
+	}
+
+	// Lane-selective read for residual-only on pusht-derived
+	resOnly, err := OpenWShardWithOptions(derivedPath, OpenWShardOptions{
+		Lanes: []string{"residual"},
+	})
+	if err != nil {
+		t.Fatalf("OpenWShardWithOptions(derived residual): %v", err)
+	}
+	if len(resOnly.Observations) != 0 || len(resOnly.Omens) != 0 || len(resOnly.Uncerts) != 0 {
+		t.Fatalf("expected only residual lane loaded, got obs=%d omens=%d uncerts=%d",
+			len(resOnly.Observations), len(resOnly.Omens), len(resOnly.Uncerts))
+	}
+	if resOnly.Residuals["latent"] == nil || len(resOnly.Residuals["latent"].Data) != 800 {
+		t.Fatalf("expected 800-byte latent residual, got %+v", resOnly.Residuals["latent"])
+	}
+}
