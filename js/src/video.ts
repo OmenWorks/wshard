@@ -13,6 +13,8 @@ export const VIDEO_INDEX_RECORD_SIZE = 32;
 export const VIDEO_FLAG_KEYFRAME = 0x00000001;
 export const MAX_VIDEO_FRAMES = 1_000_000;
 export const MAX_VIDEO_PACKET_BYTES = 64 * 1024 * 1024; // 64 MiB
+export const MAX_VIDEO_PACKET_GAP_BYTES = 64;
+export const MAX_VIDEO_GOP_BYTES = 256 * 1024 * 1024; // 256 MiB
 
 const UINT64_MAX = 0xffffffffffffffffn;
 const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
@@ -142,7 +144,35 @@ export function enclosingGop(
   const startByte = entries[keyframeIdx].byteOffsetBigInt;
   const target = entries[frameIdx];
   const endByte = target.byteOffsetBigInt + BigInt(target.byteLen);
+  if (endByte < startByte) {
+    throw new Error(
+      `WVID: GOP endByte (${endByte}) < startByte (${startByte}) for frameIdx ${frameIdx}`
+    );
+  }
+
+  for (let k = keyframeIdx + 1; k <= frameIdx; k++) {
+    const prev = entries[k - 1];
+    const cur = entries[k];
+    const prevEnd = prev.byteOffsetBigInt + BigInt(prev.byteLen);
+    if (cur.byteOffsetBigInt < prevEnd) {
+      throw new Error(
+        `WVID: overlapping or non-monotonic byte_offset at record ${k}: ${cur.byteOffsetBigInt} < ${prevEnd}`
+      );
+    }
+    const gapBytes = cur.byteOffsetBigInt - prevEnd;
+    if (gapBytes > BigInt(MAX_VIDEO_PACKET_GAP_BYTES)) {
+      throw new Error(
+        `WVID: packet gap ${gapBytes} at record ${k} exceeds MAX_VIDEO_PACKET_GAP_BYTES (${MAX_VIDEO_PACKET_GAP_BYTES})`
+      );
+    }
+  }
+
   const spanLen = endByte - startByte;
+  if (spanLen > BigInt(MAX_VIDEO_GOP_BYTES)) {
+    throw new Error(
+      `WVID: GOP byteLen ${spanLen} exceeds MAX_VIDEO_GOP_BYTES (${MAX_VIDEO_GOP_BYTES})`
+    );
+  }
 
   return {
     keyframeIdx,
@@ -262,6 +292,7 @@ export function parseVideoIndex(
   const keyframeIndices: number[] = [];
   let prevPtsNs = 0n;
   let prevEndOffset = 0n;
+  let currentGopStartOffset = 0n;
 
   for (let i = 0; i < frameCount; i++) {
     const base = VIDEO_INDEX_HEADER_SIZE + i * VIDEO_INDEX_RECORD_SIZE;
@@ -312,6 +343,23 @@ export function parseVideoIndex(
           `WVID: overlapping or non-monotonic byte_offset at record ${i}: ${byteOffsetBigInt} < ${prevEndOffset}`
         );
       }
+      const gapBytes = byteOffsetBigInt - prevEndOffset;
+      if (gapBytes > BigInt(MAX_VIDEO_PACKET_GAP_BYTES)) {
+        throw new Error(
+          `WVID: packet gap ${gapBytes} at record ${i} exceeds MAX_VIDEO_PACKET_GAP_BYTES (${MAX_VIDEO_PACKET_GAP_BYTES})`
+        );
+      }
+    }
+
+    if (isKeyframe) {
+      currentGopStartOffset = byteOffsetBigInt;
+    }
+
+    const gopSpanBytes = byteOffsetBigInt + byteLenBig - currentGopStartOffset;
+    if (gopSpanBytes > BigInt(MAX_VIDEO_GOP_BYTES)) {
+      throw new Error(
+        `WVID: GOP span ${gopSpanBytes} at record ${i} exceeds MAX_VIDEO_GOP_BYTES (${MAX_VIDEO_GOP_BYTES})`
+      );
     }
 
     if (bsLen !== undefined) {

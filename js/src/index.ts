@@ -66,6 +66,7 @@ export {
   // Block names
   BLOCK_REWARD,
   BLOCK_DONE,
+  BLOCK_TRUNCATION,
   BLOCK_META_WSHARD,
   BLOCK_META_EPISODE,
   BLOCK_META_CHANNELS,
@@ -168,6 +169,9 @@ export {
 
 // Re-export compression & auto-init zstd
 export {
+  ZSTD_MAGIC,
+  parseZstdFrameHeader,
+  type ZstdFrameHeader,
   Compressor,
   compressBlock,
   compressBlockAsync,
@@ -189,6 +193,8 @@ export {
   VIDEO_FLAG_KEYFRAME,
   MAX_VIDEO_FRAMES,
   MAX_VIDEO_PACKET_BYTES,
+  MAX_VIDEO_PACKET_GAP_BYTES,
+  MAX_VIDEO_GOP_BYTES,
   parseVideoIndex,
   encodeVideoIndex,
   enclosingGop,

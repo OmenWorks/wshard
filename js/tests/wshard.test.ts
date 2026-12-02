@@ -13,6 +13,7 @@
 
 import { describe, it, expect } from 'vitest';
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 import { fileURLToPath } from 'url';
 import {
@@ -24,6 +25,7 @@ import {
   COMPRESS_LZ4,
   BLOCK_FLAG_COMPRESSED,
   BLOCK_FLAG_ZSTD,
+  BLOCK_TRUNCATION,
   CONTENT_TYPE_UNKNOWN,
   CONTENT_TYPE_JSON,
   CONTENT_TYPE_VIDEO,
@@ -35,6 +37,8 @@ import {
   VIDEO_FLAG_KEYFRAME,
   MAX_VIDEO_FRAMES,
   MAX_VIDEO_PACKET_BYTES,
+  MAX_VIDEO_PACKET_GAP_BYTES,
+  MAX_VIDEO_GOP_BYTES,
   createShardHeader,
   serializeHeader,
   serializeIndexEntry,
@@ -53,13 +57,17 @@ import {
   decodeBool,
   Compressor,
   initZstd,
+  parseZstdFrameHeader,
+  lz4CompressBlock,
   lz4DecompressBlock,
   unpackResidualBits,
   parseVideoIndex,
   encodeVideoIndex,
   enclosingGop,
+  minimalGopRuns,
   type DType,
   type IndexEntry,
+  type VideoFrameEntry,
 } from '../src/index.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -1027,5 +1035,479 @@ describe('Malformed container, crafted LZ4, and invalid WVID security suite', ()
       ])
     );
     await expect(WShardReader.openBuffer(traversalEvent)).rejects.toThrow(/path segment/i);
+  });
+});
+
+// ============================================================
+// 6. Hour 1 Adversarial Critique Regressions (P0-2, P0-4, P1-6, P1-7, P1-9d, P2-2, P2-3)
+// ============================================================
+
+describe('Hour 1 adversarial critique regressions', () => {
+  it('P0-2: rejects 531-byte 16 MiB ZSTD bomb (and unknown-size / concatenated bombs) BEFORE allocating in WASM', async () => {
+    await initZstd();
+
+    // Exact 531-byte RFC 8878 ZSTD frame expanding to 16 MiB (16,777,216 B) of zeros
+    const zstdBomb531 = Buffer.concat([
+      Buffer.from('28b52ffd8058000000015400001000000100fbff39c002', 'hex'),
+      ...Array.from({ length: 126 }, () => Buffer.from('02001000', 'hex')),
+      Buffer.from('03001000', 'hex'),
+    ]);
+    expect(zstdBomb531.byteLength).toBe(531);
+
+    const parsedHdr = parseZstdFrameHeader(zstdBomb531);
+    expect(parsedHdr.frameContentSize).toBe(16_777_216n);
+    expect(parsedHdr.singleSegment).toBe(false);
+
+    const comp = new Compressor('zstd');
+    // Warm up codec once so WASM module init pages are already resident
+    const valid16 = comp.compress(Buffer.alloc(16, 7));
+    expect(comp.decompress(valid16, 16)).toEqual(Buffer.alloc(16, 7));
+
+    const memBefore = process.memoryUsage();
+    for (let iter = 0; iter < 8; iter++) {
+      expect(() => comp.decompress(zstdBomb531, 16)).toThrow(/size mismatch/i);
+    }
+    const memAfter = process.memoryUsage();
+    expect(memAfter.external - memBefore.external).toBeLessThan(1024 * 1024);
+    expect(memAfter.rss - memBefore.rss).toBeLessThan(1024 * 1024);
+
+    // Also verify WShardReader rejects a Shard entry wrapping the 531B bomb with origSize=32
+    const blocks = minimalValidBlocks();
+    blocks[3] = {
+      name: 'signal/state',
+      data: zstdBomb531,
+      origSize: 32,
+      flags: BLOCK_FLAG_COMPRESSED | BLOCK_FLAG_ZSTD,
+      checksum: 0xdeadbeef,
+    };
+    const bombReader = await WShardReader.openBuffer(buildShardBuffer(blocks));
+    await expect(bombReader.getSignal('state')).rejects.toThrow(/size mismatch/i);
+    await bombReader.close();
+
+    // Unknown-content-size ZSTD bomb (FCS omitted) -> rejected cleanly before WASM
+    const unknownSizeBomb = Buffer.concat([
+      Buffer.from('28b52ffd00585400001000000100fbff39c002', 'hex'),
+      ...Array.from({ length: 126 }, () => Buffer.from('02001000', 'hex')),
+      Buffer.from('03001000', 'hex'),
+    ]);
+    expect(() => parseZstdFrameHeader(unknownSizeBomb)).toThrow(/Frame_Content_Size/i);
+    expect(() => comp.decompress(unknownSizeBomb, 16)).toThrow(/Frame_Content_Size/i);
+
+    // Concatenated multi-frame bomb (valid 16B ZSTD frame + trailing 531B 16 MiB ZSTD bomb)
+    const concatBomb = Buffer.concat([valid16, zstdBomb531]);
+    expect(() => parseZstdFrameHeader(concatBomb)).toThrow(/concatenated|trailing/i);
+    expect(() => comp.decompress(concatBomb, 16)).toThrow(/concatenated|trailing/i);
+
+    // Reserved bit 3 set in Frame_Header_Descriptor -> rejected
+    const reservedBitFrame = Buffer.from(valid16);
+    reservedBitFrame[4] |= 0x08;
+    expect(() => parseZstdFrameHeader(reservedBitFrame)).toThrow(/reserved bit/i);
+
+    // Crafted header lying FCS=16 while RLE block expands to 131072 B -> rejected before WASM
+    // Header: magic (4B) + FHD=0x20 (Single_Segment=1, FCS=1B) + FCS=0x10 (16) + RLE block (last=1, type=1, size=131072 -> (131072<<3)|3 = 0x100003 LE = 03 00 10) + payload 0x00
+    const lyingRleBomb = Buffer.from('28b52ffd201003001000', 'hex');
+    expect(() => parseZstdFrameHeader(lyingRleBomb)).toThrow(/exceeds Frame_Content_Size/i);
+  });
+
+  it('P0-4: rejects tampered payload with zeroed entry.checksum when SHARD_FLAG_HAS_CHECKSUMS is set', async () => {
+    const blocks = minimalValidBlocks();
+    const tamperedState = Buffer.from(blocks[3].data);
+    tamperedState[0] ^= 0xff;
+    blocks[3] = {
+      ...blocks[3],
+      data: tamperedState,
+      checksum: 0, // Attacker zeroes CRC while header still has SHARD_FLAG_HAS_CHECKSUMS
+    };
+
+    const shardBuf = buildShardBuffer(blocks, { headerFlags: SHARD_FLAG_HAS_CHECKSUMS });
+    const reader = await WShardReader.openBuffer(shardBuf);
+    await expect(reader.getSignal('state')).rejects.toThrow(/Checksum mismatch/i);
+    await reader.close();
+
+    // Also verify metadata block with checksum=0 & tampered bytes fails immediately on openBuffer()
+    const metaTampered = minimalValidBlocks();
+    metaTampered[1] = {
+      ...metaTampered[1],
+      checksum: 0,
+    };
+    await expect(
+      WShardReader.openBuffer(
+        buildShardBuffer(metaTampered, { headerFlags: SHARD_FLAG_HAS_CHECKSUMS })
+      )
+    ).rejects.toThrow(/Checksum mismatch/i);
+  });
+
+  it('P1-6: rejects non-canonical meta/identity (pretty-printed, unsorted keys, and UTF-16 vs UTF-8 key sort)', async () => {
+    const baseBlocks = minimalValidBlocks();
+    const entries: Record<string, string> = {};
+    for (const blk of baseBlocks) {
+      entries[blk.name] = sha256Hex(blk.data);
+    }
+
+    // (a) Pretty-printed meta/identity with valid leaf hashes and valid CRC32C
+    const prettyIdent = Buffer.from(
+      JSON.stringify({ entries, leaf: 'sha256', v: 1 }, null, 2),
+      'utf-8'
+    );
+    const rPretty = await WShardReader.openBuffer(
+      buildShardBuffer([
+        ...baseBlocks,
+        { name: 'meta/identity', data: prettyIdent, contentType: CONTENT_TYPE_JSON },
+      ])
+    );
+    await expect(rPretty.verifyIdentity()).rejects.toThrow(
+      'meta/identity is not canonical JSON'
+    );
+    await rPretty.close();
+
+    // (b) Compact JSON with wrong top-level key order ("v" before "entries")
+    const sortedEntryPairs = Object.keys(entries)
+      .sort()
+      .map((k) => `${JSON.stringify(k)}:${JSON.stringify(entries[k])}`)
+      .join(',');
+    const wrongTopOrder = Buffer.from(
+      `{"v":1,"leaf":"sha256","entries":{${sortedEntryPairs}}}`,
+      'utf-8'
+    );
+    const rTop = await WShardReader.openBuffer(
+      buildShardBuffer([
+        ...baseBlocks,
+        { name: 'meta/identity', data: wrongTopOrder, contentType: CONTENT_TYPE_JSON },
+      ])
+    );
+    await expect(rTop.verifyIdentity()).rejects.toThrow(
+      'meta/identity is not canonical JSON'
+    );
+    await rTop.close();
+
+    // (c) UTF-16 code unit order vs UTF-8 byte order trap:
+    // U+FF00 ('\uff00', UTF-8: ef bc 80) vs U+1F600 ('\ud83d\ude00', UTF-8: f0 9f 98 80).
+    // In JS UTF-16 `<`, '\ud83d\ude00' < '\uff00' (0xd83d < 0xff00),
+    // whereas in canonical UTF-8 byte order '\uff00' < '\ud83d\ude00' (0xef < 0xf0)!
+    const keyBmpHigh = 'aux/\uff00';
+    const keyAstral = 'aux/\ud83d\ude00';
+    expect(keyAstral < keyBmpHigh).toBe(true); // confirms UTF-16 `<` would mis-sort!
+
+    const unicodeBlocks: SyntheticBlockSpec[] = [
+      ...baseBlocks,
+      { name: keyBmpHigh, data: Buffer.from([1, 2, 3, 4]) },
+      { name: keyAstral, data: Buffer.from([5, 6, 7, 8]) },
+    ];
+    const uniEntries: Record<string, string> = {};
+    for (const blk of unicodeBlocks) {
+      uniEntries[blk.name] = sha256Hex(blk.data);
+    }
+
+    // UTF-16-sorted (NON-canonical!) meta/identity -> MUST be rejected!
+    const utf16SortedKeys = Object.keys(uniEntries).sort();
+    const utf16Ident = Buffer.from(
+      `{"entries":{${utf16SortedKeys.map((k) => `"${k}":"${uniEntries[k]}"`).join(',')}},"leaf":"sha256","v":1}`,
+      'utf-8'
+    );
+    const rUtf16 = await WShardReader.openBuffer(
+      buildShardBuffer([
+        ...unicodeBlocks,
+        { name: 'meta/identity', data: utf16Ident, contentType: CONTENT_TYPE_JSON },
+      ])
+    );
+    await expect(rUtf16.verifyIdentity()).rejects.toThrow(
+      'meta/identity is not canonical JSON'
+    );
+    await rUtf16.close();
+
+    // UTF-8 byte-sorted (canonical!) meta/identity -> MUST pass!
+    const utf8SortedKeys = Object.keys(uniEntries).sort((a, b) =>
+      Buffer.compare(Buffer.from(a, 'utf-8'), Buffer.from(b, 'utf-8'))
+    );
+    const utf8Ident = Buffer.from(
+      `{"entries":{${utf8SortedKeys.map((k) => `"${k}":"${uniEntries[k]}"`).join(',')}},"leaf":"sha256","v":1}`,
+      'utf-8'
+    );
+    const rUtf8 = await WShardReader.openBuffer(
+      buildShardBuffer([
+        ...unicodeBlocks,
+        { name: 'meta/identity', data: utf8Ident, contentType: CONTENT_TYPE_JSON },
+      ])
+    );
+    expect(await rUtf8.verifyIdentity()).toBe(sha256Hex(utf8Ident));
+    await rUtf8.close();
+  });
+
+  it('P1-7: supports BLOCK_TRUNCATION accessors + Episode.truncations and opens >1 GiB uncompressed video shards cleanly', async () => {
+    expect(BLOCK_TRUNCATION).toBe('truncation');
+
+    // 1. Shard without truncation -> null
+    const rNoTrunc = await WShardReader.openBuffer(buildShardBuffer(minimalValidBlocks()));
+    expect(rNoTrunc.hasTruncation()).toBe(false);
+    expect(await rNoTrunc.getTruncationOrNull()).toBeNull();
+    expect((await rNoTrunc.toEpisode()).truncations).toBeNull();
+    await rNoTrunc.close();
+
+    // 2. Shard with truncation -> decoded boolean[]
+    const rTrunc = await WShardReader.openBuffer(
+      buildShardBuffer(
+        minimalValidBlocks([
+          {
+            name: BLOCK_TRUNCATION,
+            data: encodeBool([false, false, true, false]),
+          },
+        ])
+      )
+    );
+    expect(rTrunc.hasTruncation()).toBe(true);
+    expect(await rTrunc.getTruncation()).toEqual([false, false, true, false]);
+    expect(await rTrunc.getTruncationOrNull()).toEqual([false, false, true, false]);
+    expect((await rTrunc.toEpisode()).truncations).toEqual([false, false, true, false]);
+    await rTrunc.close();
+
+    // 3. Sparse >1 GiB (1.1 GiB) uncompressed ContentTypeVideo block opens and seeks via getVideoPacketRange / getVideoGopPackets
+    const tmpPath = path.join(
+      os.tmpdir(),
+      `wshard-large-video-${process.pid}-${Date.now()}.wshard`
+    );
+    const videoOrigSize = 1_100_000_000n; // > MAX_DECOMPRESS_SIZE (1 GiB)
+    const pkt0 = Buffer.alloc(32, 0xaa);
+    const pkt1 = Buffer.alloc(24, 0xbb);
+    const wvid = Buffer.from(
+      encodeVideoIndex([
+        { frameIdx: 0, isKeyframe: true, ptsNs: 0n, byteOffset: 0n, byteLen: pkt0.length },
+        {
+          frameIdx: 1,
+          isKeyframe: false,
+          ptsNs: 33_333_333n,
+          byteOffset: BigInt(pkt0.length),
+          byteLen: pkt1.length,
+        },
+      ])
+    );
+
+    const metaWshard = Buffer.from(
+      JSON.stringify({ endianness: 'little', format: 'W-SHARD', version: '0.2' }),
+      'utf-8'
+    );
+    const metaEp = Buffer.from(
+      JSON.stringify({
+        episode_id: 'large_video_ep',
+        length_T: 2,
+        timebase: { type: 'ticks', tick_hz: 30, dt_ns: 33333333 },
+      }),
+      'utf-8'
+    );
+    const metaCh = Buffer.from(
+      JSON.stringify({
+        channels: [
+          {
+            id: 'cam_front',
+            dtype: 'u8',
+            shape: [1080, 1920, 3],
+            modality: 'video',
+            content_type: 'video/h264',
+            signal_block: 'signal/cam_front',
+            index_block: 'index/cam_front',
+            length: 2,
+            video: {
+              codec: 'h264',
+              pix_fmt: 'yuv420p',
+              width: 1920,
+              height: 1080,
+              gop_size: 30,
+              fps: 30,
+            },
+          },
+        ],
+      }),
+      'utf-8'
+    );
+
+    const smallBlocks = [
+      { name: 'meta/wshard', data: metaWshard, ct: CONTENT_TYPE_JSON },
+      { name: 'meta/episode', data: metaEp, ct: CONTENT_TYPE_JSON },
+      { name: 'meta/channels', data: metaCh, ct: CONTENT_TYPE_JSON },
+      { name: 'index/cam_front', data: wvid, ct: CONTENT_TYPE_BLOB },
+    ];
+    const allNames = [...smallBlocks.map((b) => b.name), 'signal/cam_front'];
+    const nameBufs = allNames.map((n) => Buffer.from(n, 'utf-8'));
+    const entryCount = allNames.length;
+    const stringTableOffset = SHARD_HEADER_SIZE + entryCount * SHARD_INDEX_ENTRY_SIZE;
+    const stringTable = Buffer.concat(nameBufs);
+    const align64 = (n: number) => (n % 64 === 0 ? n : n + (64 - (n % 64)));
+    const dataSectionOffset = align64(stringTableOffset + stringTable.length);
+
+    let curOff = dataSectionOffset;
+    let nameOff = 0;
+    const indexEntries: IndexEntry[] = [];
+    const prefixChunks: Buffer[] = [];
+
+    for (let i = 0; i < smallBlocks.length; i++) {
+      curOff = align64(curOff);
+      const b = smallBlocks[i];
+      indexEntries.push({
+        nameHash: nameHash64(b.name),
+        nameOffset: nameOff,
+        nameLen: nameBufs[i].length,
+        flags: 0,
+        dataOffset: BigInt(curOff),
+        diskSize: BigInt(b.data.length),
+        origSize: BigInt(b.data.length),
+        checksum: crc32C(b.data),
+        contentType: b.ct,
+        name: b.name,
+      });
+      nameOff += nameBufs[i].length;
+      curOff += b.data.length;
+    }
+
+    const videoOffset = BigInt(align64(curOff));
+    indexEntries.push({
+      nameHash: nameHash64('signal/cam_front'),
+      nameOffset: nameOff,
+      nameLen: nameBufs[nameBufs.length - 1].length,
+      flags: 0,
+      dataOffset: videoOffset,
+      diskSize: videoOrigSize,
+      origSize: videoOrigSize,
+      checksum: 0,
+      contentType: CONTENT_TYPE_VIDEO,
+      name: 'signal/cam_front',
+    });
+
+    const totalFileSize = videoOffset + videoOrigSize;
+    const hdr = createShardHeader();
+    hdr.alignment = 64;
+    hdr.flags = SHARD_FLAG_HAS_CONTENT_TYPES;
+    hdr.entryCount = entryCount;
+    hdr.stringTableOffset = BigInt(stringTableOffset);
+    hdr.dataSectionOffset = BigInt(dataSectionOffset);
+    hdr.totalFileSize = totalFileSize;
+
+    prefixChunks.push(serializeHeader(hdr));
+    prefixChunks.push(Buffer.concat(indexEntries.map((e) => serializeIndexEntry(e))));
+    prefixChunks.push(stringTable);
+
+    const fd = fs.openSync(tmpPath, 'w');
+    try {
+      const prefix = Buffer.concat(prefixChunks);
+      fs.writeSync(fd, prefix, 0, prefix.length, 0);
+      for (let i = 0; i < smallBlocks.length; i++) {
+        const d = smallBlocks[i].data;
+        fs.writeSync(fd, d, 0, d.length, Number(indexEntries[i].dataOffset));
+      }
+      // Write pkt0 + pkt1 at start of >1 GiB video block and sparse-truncate total file size
+      const firstGop = Buffer.concat([pkt0, pkt1]);
+      fs.writeSync(fd, firstGop, 0, firstGop.length, Number(videoOffset));
+      fs.ftruncateSync(fd, Number(totalFileSize));
+    } finally {
+      fs.closeSync(fd);
+    }
+
+    try {
+      const vReader = await WShardReader.open(tmpPath);
+      expect(vReader.getEntry('signal/cam_front')?.origSize).toBe(videoOrigSize);
+
+      const { gop, packets } = await vReader.getVideoGopPackets('cam_front', 1);
+      expect(gop.byteLen).toBe(pkt0.length + pkt1.length);
+      expect(Buffer.from(packets[0].data)).toEqual(pkt0);
+      expect(Buffer.from(packets[1].data)).toEqual(pkt1);
+
+      // Full-block readBlock() MUST still fail closed at MAX_DECOMPRESS_SIZE
+      await expect(vReader.readBlock('signal/cam_front')).rejects.toThrow(
+        /MAX_DECOMPRESS_SIZE/i
+      );
+      await vReader.close();
+    } finally {
+      fs.unlinkSync(tmpPath);
+    }
+  });
+
+  it('P1-9d: rejects WVID GOP gap amplification (two 16B packets separated by a 500 MB gap)', () => {
+    expect(MAX_VIDEO_PACKET_GAP_BYTES).toBe(64);
+    expect(MAX_VIDEO_GOP_BYTES).toBe(256 * 1024 * 1024);
+
+    // Build raw WVID buffer: record 0 = [0, 16) keyframe, record 1 = [500_000_000, 500_000_016)
+    const gap500MB = Buffer.alloc(16 + 2 * 32);
+    gap500MB.write('WVID', 0, 'ascii');
+    gap500MB.writeUInt16LE(1, 4);  // version
+    gap500MB.writeUInt16LE(32, 6); // entry_size
+    gap500MB.writeUInt32LE(2, 8);  // frame_count
+    // Record 0: frame 0, keyframe, pts 0, offset 0, len 16
+    gap500MB.writeUInt32LE(0, 16);
+    gap500MB.writeUInt32LE(VIDEO_FLAG_KEYFRAME, 16 + 4);
+    gap500MB.writeBigInt64LE(0n, 16 + 8);
+    gap500MB.writeBigUint64LE(0n, 16 + 16);
+    gap500MB.writeUInt32LE(16, 16 + 24);
+    // Record 1: frame 1, P-frame, pts 33ms, offset 500_000_000, len 16
+    gap500MB.writeUInt32LE(1, 48);
+    gap500MB.writeUInt32LE(0, 48 + 4);
+    gap500MB.writeBigInt64LE(33_000_000n, 48 + 8);
+    gap500MB.writeBigUint64LE(500_000_000n, 48 + 16);
+    gap500MB.writeUInt32LE(16, 48 + 24);
+
+    expect(() => parseVideoIndex(gap500MB)).toThrow(/MAX_VIDEO_PACKET_GAP_BYTES/i);
+    expect(() =>
+      encodeVideoIndex([
+        { frameIdx: 0, isKeyframe: true, ptsNs: 0n, byteOffset: 0, byteLen: 16 },
+        { frameIdx: 1, isKeyframe: false, ptsNs: 33_000_000n, byteOffset: 500_000_000, byteLen: 16 },
+      ])
+    ).toThrow(/MAX_VIDEO_PACKET_GAP_BYTES/i);
+
+    // Direct enclosingGop / minimalGopRuns calls on synthetic structs also fail closed
+    const syntheticEntries: VideoFrameEntry[] = [
+      {
+        frameIdx: 0,
+        flags: VIDEO_FLAG_KEYFRAME,
+        isKeyframe: true,
+        ptsNs: 0n,
+        byteOffset: 0,
+        byteOffsetBigInt: 0n,
+        byteLen: 16,
+      },
+      {
+        frameIdx: 1,
+        flags: 0,
+        isKeyframe: false,
+        ptsNs: 33_000_000n,
+        byteOffset: 500_000_000,
+        byteOffsetBigInt: 500_000_000n,
+        byteLen: 16,
+      },
+    ];
+    expect(() =>
+      enclosingGop({ entries: syntheticEntries, keyframeIndices: [0] }, 1)
+    ).toThrow(/MAX_VIDEO_PACKET_GAP_BYTES/i);
+    expect(() =>
+      minimalGopRuns({ entries: syntheticEntries, keyframeIndices: [0] }, [1])
+    ).toThrow(/MAX_VIDEO_PACKET_GAP_BYTES/i);
+
+    // Valid <=64B alignment padding (e.g. 48B gap to 64B boundary) still succeeds
+    const padded = encodeVideoIndex([
+      { frameIdx: 0, isKeyframe: true, ptsNs: 0n, byteOffset: 0, byteLen: 16 },
+      { frameIdx: 1, isKeyframe: false, ptsNs: 33_000_000n, byteOffset: 64, byteLen: 16 },
+    ]);
+    expect(parseVideoIndex(padded).enclosingGop(1).byteLen).toBe(80);
+  });
+
+  it('P2-2 & P2-3: lz4CompressBlock roundtrips incompressible inputs cleanly and package.json omits fflate', () => {
+    for (const len of [0, 1, 4, 15, 16, 64, 256, 4096]) {
+      const incomp = Buffer.alloc(len);
+      // Multiplicative PRNG sequence with no 4-byte repeats in small buffers
+      let state = 0x12345679;
+      for (let i = 0; i < len; i++) {
+        state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+        incomp[i] = (state >>> 24) & 0xff;
+      }
+
+      const compressed = lz4CompressBlock(incomp);
+      if (len > 0) {
+        // Must NEVER silently return raw uncompressed bytes
+        expect(compressed.equals(incomp)).toBe(false);
+      }
+      const roundtrip = lz4DecompressBlock(compressed, len);
+      expect(roundtrip).toEqual(incomp);
+    }
+
+    const pkgJson = JSON.parse(
+      fs.readFileSync(path.resolve(__dirname, '..', 'package.json'), 'utf-8')
+    ) as { dependencies?: Record<string, string> };
+    expect(pkgJson.dependencies?.fflate).toBeUndefined();
   });
 });

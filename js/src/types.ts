@@ -149,6 +149,7 @@ export const NS_DEBUG = 'debug';
 // Special block names (no namespace)
 export const BLOCK_REWARD = 'reward';
 export const BLOCK_DONE = 'done';
+export const BLOCK_TRUNCATION = 'truncation';
 
 // Metadata block names
 export const BLOCK_META_WSHARD = 'meta/wshard';
@@ -480,6 +481,7 @@ export interface Episode {
   events: Record<string, EventTrack>;
   rewards: number[] | null;
   terminations: boolean[] | null;
+  truncations: boolean[] | null;
   ticks: number[] | null;
   timestampsNs: bigint[] | null;
 }
