@@ -39,6 +39,7 @@ import (
 	"hash/crc32"
 	"io"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 
@@ -1065,15 +1066,70 @@ func (sw *ShardStreamWriter) Close() error {
 // ShardReader - Reader with fast index lookup
 // ============================================================
 
+type cachedByteSpan struct {
+	offset uint64
+	data   []byte
+}
+
 // ShardReader provides reading of v2 shard files.
 type ShardReader struct {
 	file        *os.File
+	ra          io.ReaderAt
 	data        MMap
+	spanCache   []cachedByteSpan
 	header      *ShardHeader
 	index       []*IndexEntry
 	stringTable []byte
 	nameMap     map[uint64][]int // hash -> candidate indices (collision-safe)
 	closed      bool
+}
+
+// readFullAt reads exactly len(buf) bytes from ra starting at off.
+// Unlike io.ReaderAt.ReadAt alone, it accepts io.EOF when n == len(buf).
+func readFullAt(ra io.ReaderAt, buf []byte, off int64) error {
+	if len(buf) == 0 {
+		return nil
+	}
+	n, err := ra.ReadAt(buf, off)
+	if n == len(buf) && (err == nil || err == io.EOF) {
+		return nil
+	}
+	if err == nil {
+		return io.ErrUnexpectedEOF
+	}
+	return err
+}
+
+// parseShardHeaderBytes parses and validates a 64-byte v2 header.
+func parseShardHeaderBytes(buf []byte) (*ShardHeader, error) {
+	if len(buf) < ShardHeaderSize {
+		return nil, fmt.Errorf("%w: got %d bytes", ErrHeaderTooShort, len(buf))
+	}
+	h := &ShardHeader{}
+	copy(h.Magic[:], buf[0:4])
+	if h.Magic != ShardMagic {
+		return nil, fmt.Errorf("%w: got %q", ErrInvalidShardMagic, string(h.Magic[:]))
+	}
+	h.Version = buf[4]
+	if h.Version != ShardVersion2 {
+		return nil, fmt.Errorf("%w: expected v2, got v%d", ErrUnsupportedVersion, h.Version)
+	}
+	h.Role = ShardRole(buf[5])
+	h.Flags = ShardFlags(binary.LittleEndian.Uint16(buf[6:8]))
+	h.Alignment = buf[8]
+	h.CompressionDefault = buf[9]
+	h.IndexEntrySize = binary.LittleEndian.Uint16(buf[10:12])
+	if h.IndexEntrySize != ShardIndexEntrySize {
+		return nil, fmt.Errorf("%w: index entry size %d != expected %d",
+			ErrIndexCorrupt, h.IndexEntrySize, ShardIndexEntrySize)
+	}
+	h.EntryCount = binary.LittleEndian.Uint32(buf[12:16])
+	h.StringTableOffset = binary.LittleEndian.Uint64(buf[16:24])
+	h.DataSectionOffset = binary.LittleEndian.Uint64(buf[24:32])
+	h.SchemaOffset = binary.LittleEndian.Uint64(buf[32:40])
+	h.TotalFileSize = binary.LittleEndian.Uint64(buf[40:48])
+	copy(h.Reserved[:], buf[48:64])
+	return h, nil
 }
 
 // OpenShard opens a v2 shard file for reading.
@@ -1082,15 +1138,72 @@ func OpenShard(path string) (*ShardReader, error) {
 	if err != nil {
 		return nil, err
 	}
-
-	header, err := ReadShardHeader(f)
+	info, err := f.Stat()
 	if err != nil {
 		f.Close()
 		return nil, err
 	}
+	r, err := openShardFromRange(f, info.Size(), 0)
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	r.file = f
+	return r, nil
+}
+
+// OpenShardRange opens a v2 shard backed by an io.ReaderAt of exact byte length size.
+// Close on the returned reader does not close ra.
+func OpenShardRange(ra io.ReaderAt, size int64) (*ShardReader, error) {
+	return openShardFromRange(ra, size, 0)
+}
+
+// openShardFromRange opens a v2 shard from ra with exact byte length size.
+// If headerHint >= ShardHeaderSize, it reads [0, min(headerHint, size)) in a
+// single ReadAt call so embedded shards with known header_bytes require 1 RTT.
+func openShardFromRange(ra io.ReaderAt, size int64, headerHint uint64) (*ShardReader, error) {
+	if ra == nil {
+		return nil, fmt.Errorf("%w: nil reader", ErrHeaderTooShort)
+	}
+	if size < ShardHeaderSize {
+		return nil, fmt.Errorf("%w: size %d < %d", ErrHeaderTooShort, size, ShardHeaderSize)
+	}
+
+	var prefetched []byte
+	var headerBuf []byte
+	if headerHint >= ShardHeaderSize {
+		hint := headerHint
+		if hint > uint64(size) {
+			hint = uint64(size)
+		}
+		// Cap speculative prefetch to safe header+index+string-table ceiling.
+		const maxHint = uint64(ShardHeaderSize) + uint64(MaxIndexSize) + uint64(MaxStringTableSize)
+		if hint > maxHint {
+			hint = maxHint
+		}
+		hintInt, ok := uint64ToInt(hint)
+		if ok {
+			prefetched = make([]byte, hintInt)
+			if err := readFullAt(ra, prefetched, 0); err != nil {
+				return nil, fmt.Errorf("%w: %v", ErrHeaderTooShort, err)
+			}
+			headerBuf = prefetched[:ShardHeaderSize]
+		}
+	}
+	if headerBuf == nil {
+		headerBuf = make([]byte, ShardHeaderSize)
+		if err := readFullAt(ra, headerBuf, 0); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrHeaderTooShort, err)
+		}
+	}
+
+	header, err := parseShardHeaderBytes(headerBuf)
+	if err != nil {
+		return nil, err
+	}
 
 	r := &ShardReader{
-		file:   f,
+		ra:     ra,
 		header: header,
 	}
 
@@ -1098,7 +1211,6 @@ func OpenShard(path string) (*ShardReader, error) {
 	switch header.Alignment {
 	case AlignNone, Align16, Align32, Align64:
 	default:
-		f.Close()
 		return nil, fmt.Errorf("%w: got %d", ErrInvalidAlignment, header.Alignment)
 	}
 
@@ -1106,67 +1218,70 @@ func OpenShard(path string) (*ShardReader, error) {
 	switch header.CompressionDefault {
 	case CompressNone, CompressZstd, CompressLZ4:
 	default:
-		f.Close()
 		return nil, fmt.Errorf("%w: unsupported compression_default %d", ErrCompressionFailed, header.CompressionDefault)
 	}
 
 	// Validate IndexEntrySize is exactly 48 bytes for v2
 	if header.IndexEntrySize != ShardIndexEntrySize {
-		f.Close()
 		return nil, fmt.Errorf("%w: IndexEntrySize %d != expected %d", ErrIndexCorrupt, header.IndexEntrySize, ShardIndexEntrySize)
 	}
 
 	// Security: validate entry count
 	if header.EntryCount > MaxEntryCount {
-		f.Close()
 		return nil, fmt.Errorf("%w: entry count %d exceeds limit %d", ErrIndexCorrupt, header.EntryCount, MaxEntryCount)
 	}
 
 	// Security: calculate index size with overflow protection
 	indexSize := int64(header.EntryCount) * int64(header.IndexEntrySize)
 	if indexSize > MaxIndexSize {
-		f.Close()
 		return nil, fmt.Errorf("%w: index size %d exceeds limit %d", ErrIndexCorrupt, indexSize, MaxIndexSize)
 	}
 
-	// Validate TotalFileSize matches actual file size before reading variable sections
-	info, err := f.Stat()
-	if err != nil {
-		f.Close()
-		return nil, err
-	}
+	// Validate TotalFileSize matches actual size before reading variable sections
 	totalFileSize, ok := uint64ToInt64(header.TotalFileSize)
 	if !ok {
-		f.Close()
 		return nil, fmt.Errorf("%w: total file size %d exceeds int64 range", ErrIndexCorrupt, header.TotalFileSize)
 	}
-	if totalFileSize != info.Size() {
-		f.Close()
-		return nil, fmt.Errorf("%w: TotalFileSize %d != actual file size %d", ErrIndexCorrupt, header.TotalFileSize, info.Size())
+	if totalFileSize != size {
+		return nil, fmt.Errorf("%w: TotalFileSize %d != actual file size %d", ErrIndexCorrupt, header.TotalFileSize, size)
 	}
 
 	// Security: validate section ordering and bounds
 	minStringTableOffset := uint64(ShardHeaderSize) + uint64(indexSize)
 	if header.StringTableOffset < minStringTableOffset {
-		f.Close()
 		return nil, fmt.Errorf("%w: string table offset %d < end of index %d",
 			ErrIndexCorrupt, header.StringTableOffset, minStringTableOffset)
 	}
 	if header.DataSectionOffset < header.StringTableOffset {
-		f.Close()
 		return nil, fmt.Errorf("%w: invalid section offsets", ErrIndexCorrupt)
 	}
 	if header.DataSectionOffset > header.TotalFileSize {
-		f.Close()
 		return nil, fmt.Errorf("%w: data section offset %d exceeds file size %d",
 			ErrIndexCorrupt, header.DataSectionOffset, header.TotalFileSize)
 	}
 
-	// Read index
-	indexData := make([]byte, indexSize)
-	if _, err := io.ReadFull(f, indexData); err != nil {
-		f.Close()
-		return nil, fmt.Errorf("%w: %v", ErrIndexCorrupt, err)
+	stringTableSize := header.DataSectionOffset - header.StringTableOffset
+	if stringTableSize > uint64(MaxStringTableSize) {
+		return nil, fmt.Errorf("%w: string table size %d invalid or exceeds limit %d", ErrIndexCorrupt, stringTableSize, MaxStringTableSize)
+	}
+	stringTableSizeInt, ok := uint64ToInt(stringTableSize)
+	if !ok {
+		return nil, fmt.Errorf("%w: string table size %d exceeds int range", ErrIndexCorrupt, stringTableSize)
+	}
+	stringTableOffset, ok := uint64ToInt64(header.StringTableOffset)
+	if !ok {
+		return nil, fmt.Errorf("%w: string table offset %d exceeds int64 range", ErrIndexCorrupt, header.StringTableOffset)
+	}
+
+	// Read index (from prefetched buffer if covered, else ReadAt)
+	var indexData []byte
+	if uint64(len(prefetched)) >= minStringTableOffset {
+		indexData = prefetched[ShardHeaderSize:minStringTableOffset]
+	} else {
+		indexData = make([]byte, indexSize)
+		if err := readFullAt(ra, indexData, ShardHeaderSize); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrIndexCorrupt, err)
+		}
 	}
 
 	r.index = make([]*IndexEntry, header.EntryCount)
@@ -1175,31 +1290,15 @@ func OpenShard(path string) (*ShardReader, error) {
 		r.index[i] = ParseIndexEntry(indexData[offset:])
 	}
 
-	stringTableSize := header.DataSectionOffset - header.StringTableOffset
-	if stringTableSize > uint64(MaxStringTableSize) {
-		f.Close()
-		return nil, fmt.Errorf("%w: string table size %d invalid or exceeds limit %d", ErrIndexCorrupt, stringTableSize, MaxStringTableSize)
-	}
-	stringTableSizeInt, ok := uint64ToInt(stringTableSize)
-	if !ok {
-		f.Close()
-		return nil, fmt.Errorf("%w: string table size %d exceeds int range", ErrIndexCorrupt, stringTableSize)
-	}
-	stringTableOffset, ok := uint64ToInt64(header.StringTableOffset)
-	if !ok {
-		f.Close()
-		return nil, fmt.Errorf("%w: string table offset %d exceeds int64 range", ErrIndexCorrupt, header.StringTableOffset)
-	}
-
-	// Read string table
-	r.stringTable = make([]byte, stringTableSizeInt)
-	if _, err := f.Seek(stringTableOffset, io.SeekStart); err != nil {
-		f.Close()
-		return nil, err
-	}
-	if _, err := io.ReadFull(f, r.stringTable); err != nil {
-		f.Close()
-		return nil, err
+	// Read string table (from prefetched buffer if covered, else ReadAt)
+	if uint64(len(prefetched)) >= header.DataSectionOffset {
+		r.stringTable = make([]byte, stringTableSizeInt)
+		copy(r.stringTable, prefetched[header.StringTableOffset:header.DataSectionOffset])
+	} else {
+		r.stringTable = make([]byte, stringTableSizeInt)
+		if err := readFullAt(ra, r.stringTable, stringTableOffset); err != nil {
+			return nil, err
+		}
 	}
 
 	// Validate entry offsets, string table spans, and duplicate names
@@ -1211,39 +1310,32 @@ func OpenShard(path string) (*ShardReader, error) {
 		// non-NUL-terminated string tables because NameLen excludes any NUL).
 		if uint64(e.NameOffset) > uint64(len(r.stringTable)) ||
 			uint64(e.NameLen) > uint64(len(r.stringTable))-uint64(e.NameOffset) {
-			f.Close()
 			return nil, fmt.Errorf("%w: entry %d name [%d:%d] exceeds string table length %d",
 				ErrIndexCorrupt, i, e.NameOffset, uint64(e.NameOffset)+uint64(e.NameLen), len(r.stringTable))
 		}
 		name := string(r.stringTable[e.NameOffset : uint32(e.NameOffset)+uint32(e.NameLen)])
 		if _, dup := seenNames[name]; dup {
-			f.Close()
 			return nil, fmt.Errorf("%w: duplicate entry name %q at index %d", ErrIndexCorrupt, name, i)
 		}
 		seenNames[name] = struct{}{}
 
 		// Check offset is within data section
 		if e.DataOffset < header.DataSectionOffset {
-			f.Close()
 			return nil, fmt.Errorf("%w: entry %d offset %d < data section offset %d", ErrIndexCorrupt, i, e.DataOffset, header.DataSectionOffset)
 		}
 		// Check offset + size doesn't exceed file (overflow-safe)
 		if e.DataOffset > header.TotalFileSize || e.DiskSize > header.TotalFileSize-e.DataOffset {
-			f.Close()
 			return nil, fmt.Errorf("%w: entry %d extends past file end", ErrIndexCorrupt, i)
 		}
 		// Check monotonically increasing (entries are ordered by offset)
 		if i > 0 && e.DataOffset < prevOffset {
-			f.Close()
 			return nil, fmt.Errorf("%w: entry %d offset %d < previous offset %d (not monotonic)", ErrIndexCorrupt, i, e.DataOffset, prevOffset)
 		}
 		if !e.IsCompressed() {
 			if e.Flags&(EntryFlagZstd|EntryFlagLZ4) != 0 {
-				f.Close()
 				return nil, fmt.Errorf("%w: entry %d has codec flags 0x%04x without EntryFlagCompressed", ErrIndexCorrupt, i, e.Flags)
 			}
 			if e.DiskSize != e.OrigSize {
-				f.Close()
 				return nil, fmt.Errorf("%w: uncompressed entry %d disk_size %d != orig_size %d", ErrIndexCorrupt, i, e.DiskSize, e.OrigSize)
 			}
 		}
@@ -1253,6 +1345,91 @@ func OpenShard(path string) (*ShardReader, error) {
 	}
 
 	return r, nil
+}
+
+// lookupCachedSpan returns a slice from r.spanCache covering [offset, offset+length)
+// if one was prefetched, or nil otherwise.
+func (r *ShardReader) lookupCachedSpan(offset, length uint64) []byte {
+	for _, s := range r.spanCache {
+		if offset < s.offset {
+			continue
+		}
+		rel := offset - s.offset
+		spanLen := uint64(len(s.data))
+		if rel <= spanLen && length <= spanLen-rel {
+			return s.data[rel : rel+length]
+		}
+	}
+	return nil
+}
+
+// prefetchEntryRanges reads the raw disk bytes for the given entry indices using
+// range coalescing (merging adjacent spans separated by <= coalesceGap bytes).
+func (r *ShardReader) prefetchEntryRanges(indices []int, coalesceGap uint64) error {
+	if r.closed {
+		return ErrShardClosed
+	}
+	if len(indices) == 0 || r.data != nil {
+		return nil
+	}
+	type byteRange struct {
+		start uint64
+		end   uint64
+	}
+	ranges := make([]byteRange, 0, len(indices))
+	for _, idx := range indices {
+		if idx < 0 || idx >= len(r.index) {
+			continue
+		}
+		e := r.index[idx]
+		if e.DiskSize == 0 {
+			continue
+		}
+		ranges = append(ranges, byteRange{start: e.DataOffset, end: e.DataOffset + e.DiskSize})
+	}
+	if len(ranges) == 0 {
+		return nil
+	}
+	sort.Slice(ranges, func(i, j int) bool {
+		if ranges[i].start != ranges[j].start {
+			return ranges[i].start < ranges[j].start
+		}
+		return ranges[i].end < ranges[j].end
+	})
+
+	merged := make([]byteRange, 0, len(ranges))
+	cur := ranges[0]
+	for _, rg := range ranges[1:] {
+		if rg.start <= cur.end || rg.start-cur.end <= coalesceGap {
+			if rg.end > cur.end {
+				cur.end = rg.end
+			}
+		} else {
+			merged = append(merged, cur)
+			cur = rg
+		}
+	}
+	merged = append(merged, cur)
+
+	spans := make([]cachedByteSpan, 0, len(merged))
+	for _, rg := range merged {
+		spanLen := rg.end - rg.start
+		sizeInt, ok := uint64ToInt(spanLen)
+		if !ok {
+			return io.ErrUnexpectedEOF
+		}
+		offInt64, ok := uint64ToInt64(rg.start)
+		if !ok {
+			return io.ErrUnexpectedEOF
+		}
+		buf := make([]byte, sizeInt)
+		if err := readFullAt(r.ra, buf, offInt64); err != nil {
+			return err
+		}
+		spans = append(spans, cachedByteSpan{offset: rg.start, data: buf})
+	}
+	r.spanCache = append(r.spanCache, spans...)
+	return nil
 }
 
 // Header returns the v2 header.
@@ -1316,6 +1493,44 @@ func (r *ShardReader) ReadEntry(i int) ([]byte, error) {
 	return r.ReadEntryWithVerify(i, true)
 }
 
+// readRawRange reads exact bytes [offset, offset+length) from mmap, spanCache, or r.ra.
+func (r *ShardReader) readRawRange(offset, length uint64) ([]byte, error) {
+	if length == 0 {
+		return []byte{}, nil
+	}
+	if r.data != nil {
+		dataLen := uint64(len(r.data))
+		if offset > dataLen || length > dataLen-offset {
+			return nil, io.ErrUnexpectedEOF
+		}
+		start, ok := uint64ToInt(offset)
+		if !ok {
+			return nil, io.ErrUnexpectedEOF
+		}
+		end, ok := uint64ToInt(offset + length)
+		if !ok {
+			return nil, io.ErrUnexpectedEOF
+		}
+		return r.data[start:end], nil
+	}
+	if cached := r.lookupCachedSpan(offset, length); cached != nil {
+		return cached, nil
+	}
+	size, ok := uint64ToInt(length)
+	if !ok {
+		return nil, io.ErrUnexpectedEOF
+	}
+	off, ok := uint64ToInt64(offset)
+	if !ok {
+		return nil, io.ErrUnexpectedEOF
+	}
+	buf := make([]byte, size)
+	if err := readFullAt(r.ra, buf, off); err != nil {
+		return nil, err
+	}
+	return buf, nil
+}
+
 // ReadEntryWithVerify reads entry data with optional checksum verification.
 //
 // Checksum policy:
@@ -1336,40 +1551,10 @@ func (r *ShardReader) ReadEntryWithVerify(i int, verify bool) ([]byte, error) {
 
 	e := r.index[i]
 
-	// Read raw data
-	var rawData []byte
-	if r.data != nil {
-		// mmap path
-		dataLen := uint64(len(r.data))
-		if e.DataOffset > dataLen || e.DiskSize > dataLen-e.DataOffset {
-			return nil, io.ErrUnexpectedEOF
-		}
-		start, ok := uint64ToInt(e.DataOffset)
-		if !ok {
-			return nil, io.ErrUnexpectedEOF
-		}
-		endOffset := e.DataOffset + e.DiskSize
-		end, ok := uint64ToInt(endOffset)
-		if !ok {
-			return nil, io.ErrUnexpectedEOF
-		}
-		rawData = r.data[start:end]
-	} else {
-		// file read path — use ReadAt (pread) for concurrent safety.
-		// Unlike Seek+Read, ReadAt does not mutate the file offset,
-		// so multiple goroutines can call it simultaneously.
-		size, ok := uint64ToInt(e.DiskSize)
-		if !ok {
-			return nil, io.ErrUnexpectedEOF
-		}
-		offset, ok := uint64ToInt64(e.DataOffset)
-		if !ok {
-			return nil, io.ErrUnexpectedEOF
-		}
-		rawData = make([]byte, size)
-		if _, err := r.file.ReadAt(rawData, offset); err != nil {
-			return nil, err
-		}
+	// Read raw data via mmap, prefetched span cache, or ReadAt (concurrent-safe).
+	rawData, err := r.readRawRange(e.DataOffset, e.DiskSize)
+	if err != nil {
+		return nil, err
 	}
 
 	// Decompress if needed — decompressData uses a sync.Pool of bounded
@@ -1473,37 +1658,9 @@ func (r *ShardReader) ReadEntryPrefix(i int, maxBytes int64) ([]byte, error) {
 		readSize = uint64(maxBytes)
 	}
 
-	var rawData []byte
-	if r.data != nil {
-		// mmap path - just slice
-		dataLen := uint64(len(r.data))
-		if e.DataOffset > dataLen || readSize > dataLen-e.DataOffset {
-			return nil, io.ErrUnexpectedEOF
-		}
-		start, ok := uint64ToInt(e.DataOffset)
-		if !ok {
-			return nil, io.ErrUnexpectedEOF
-		}
-		endOffset := e.DataOffset + readSize
-		end, ok := uint64ToInt(endOffset)
-		if !ok {
-			return nil, io.ErrUnexpectedEOF
-		}
-		rawData = r.data[start:end]
-	} else {
-		// file read path — use ReadAt (pread) for concurrent safety
-		size, ok := uint64ToInt(readSize)
-		if !ok {
-			return nil, io.ErrUnexpectedEOF
-		}
-		offset, ok := uint64ToInt64(e.DataOffset)
-		if !ok {
-			return nil, io.ErrUnexpectedEOF
-		}
-		rawData = make([]byte, size)
-		if _, err := r.file.ReadAt(rawData, offset); err != nil {
-			return nil, err
-		}
+	rawData, err := r.readRawRange(e.DataOffset, readSize)
+	if err != nil {
+		return nil, err
 	}
 
 	return rawData, nil
@@ -1513,6 +1670,9 @@ func (r *ShardReader) ReadEntryPrefix(i int, maxBytes int64) ([]byte, error) {
 func (r *ShardReader) EnableMmap() error {
 	if r.data != nil {
 		return nil
+	}
+	if r.file == nil {
+		return fmt.Errorf("shard: mmap is only supported for file-backed readers")
 	}
 
 	info, err := r.file.Stat()
@@ -1538,13 +1698,18 @@ func (r *ShardReader) Close() error {
 
 	if r.data != nil {
 		if err := r.data.Unmap(); err != nil {
-			r.file.Close()
+			if r.file != nil {
+				r.file.Close()
+			}
 			return err
 		}
 		r.data = nil
 	}
 
-	return r.file.Close()
+	if r.file != nil {
+		return r.file.Close()
+	}
+	return nil
 }
 
 // GetEntryInfo returns the index entry for entry i.

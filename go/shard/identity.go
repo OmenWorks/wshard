@@ -46,6 +46,10 @@ func EpisodeIdentity(path string) (string, error) {
 		return "", err
 	}
 	defer r.Close()
+	return episodeIdentityReader(r)
+}
+
+func episodeIdentityReader(r *ShardReader) (string, error) {
 	ident, err := r.ReadEntryByName(IdentityBlock)
 	if err != nil {
 		return "", fmt.Errorf("wshard: no %s (written before identity existed?): %w", IdentityBlock, err)
@@ -93,6 +97,10 @@ func VerifyIdentity(path string) (string, error) {
 		return "", err
 	}
 	defer r.Close()
+	return verifyIdentityReader(r)
+}
+
+func verifyIdentityReader(r *ShardReader) (string, error) {
 	leaves := map[string]string{}
 	var ident []byte
 	for i := 0; i < r.EntryCount(); i++ {
