@@ -568,7 +568,8 @@ def test_frozen_frames_non_multiple_of_8_and_video_stride(tmp_path: Path, monkey
     rep_vid = run_qa(_MemWPack(), config=QAConfig(video_stride=2))
     assert decoded_calls == [list(range(0, 30, 2))]
     assert rep_vid.episodes[0].checks["frozen_frames"].status == "FAIL"
-    assert rep_vid.episodes[0].checks["frozen_frames"].metrics["max_frozen_run"] == 14
+    # 14 frozen consecutive strided pairs * stride 2 = 28 frames
+    assert rep_vid.episodes[0].checks["frozen_frames"].metrics["max_frozen_run"] == 28
 
 
 def test_timestamps_epoch_1e18_precision_and_wvid_pts(tmp_path: Path):

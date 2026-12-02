@@ -124,9 +124,9 @@ class _CdrReader:
             )
         encap_hi = data[0]
         encap_lo = data[1]
-        if encap_hi != 0x00 or encap_lo not in (0x00, 0x01, 0x02, 0x03):
+        if encap_hi != 0x00 or encap_lo not in (0x00, 0x01):
             raise ValueError(
-                f"Unsupported CDR encapsulation header: {data[:4].hex()}"
+                f"Unsupported CDR encapsulation header (only XCDR1 CDR_BE/CDR_LE supported): {data[:4].hex()}"
             )
         self._endian = "<" if (encap_lo & 0x01) else ">"
         self._buf = memoryview(data)
@@ -289,7 +289,7 @@ def _normalize_schema_name(schema_name: str) -> str:
     return s
 
 
-def _read_multiarray_dims(r: _CdrReader) -> List[int]:
+def _read_multiarray_dims(r: _CdrReader) -> Tuple[List[int], int]:
     dim_len = r.read_u32()
     sizes: List[int] = []
     for _ in range(dim_len):
@@ -297,8 +297,8 @@ def _read_multiarray_dims(r: _CdrReader) -> List[int]:
         size = r.read_u32()
         _stride = r.read_u32()
         sizes.append(size)
-    _data_offset = r.read_u32()
-    return sizes
+    data_offset = r.read_u32()
+    return sizes, data_offset
 
 
 def _decode_ros_raw_image(
@@ -409,15 +409,27 @@ def _decode_cdr_message(data: bytes, schema_name: str) -> _DecodedItem:
         return _DecodedNumeric(array=vals, modality=Modality.PROPRIOCEPTION)
 
     if norm == "std_msgs/msg/Float32MultiArray":
-        dims = _read_multiarray_dims(r)
+        dims, data_offset = _read_multiarray_dims(r)
         vals = r.read_f32_array(r.read_u32())
+        if data_offset > vals.size:
+            raise ValueError(
+                f"Float32MultiArray layout.data_offset ({data_offset}) exceeds data length ({vals.size})"
+            )
+        if data_offset > 0:
+            vals = vals[data_offset:]
         if len(dims) > 1 and math.prod(dims) == vals.size:
             vals = vals.reshape(dims)
         return _DecodedNumeric(array=vals, modality=None)
 
     if norm == "std_msgs/msg/Float64MultiArray":
-        dims = _read_multiarray_dims(r)
+        dims, data_offset = _read_multiarray_dims(r)
         vals = r.read_f64_array(r.read_u32())
+        if data_offset > vals.size:
+            raise ValueError(
+                f"Float64MultiArray layout.data_offset ({data_offset}) exceeds data length ({vals.size})"
+            )
+        if data_offset > 0:
+            vals = vals[data_offset:]
         if len(dims) > 1 and math.prod(dims) == vals.size:
             vals = vals.reshape(dims)
         return _DecodedNumeric(array=vals, modality=None)
@@ -536,12 +548,19 @@ def _decode_json_value(obj: Any, schema_name: str, forced_event: bool) -> _Decod
             array=np.asarray(vals, dtype=dtype), modality=Modality.PROPRIOCEPTION
         )
 
-    # Twist in JSON
-    if norm in ("geometry_msgs/msg/Twist", "geometry_msgs/msg/TwistStamped") or (
-        "linear" in obj and "angular" in obj
+    # Twist / TwistStamped in JSON
+    if (
+        norm in ("geometry_msgs/msg/Twist", "geometry_msgs/msg/TwistStamped")
+        or ("linear" in obj and "angular" in obj)
+        or (
+            isinstance(obj.get("twist"), dict)
+            and "linear" in obj["twist"]
+            and "angular" in obj["twist"]
+        )
     ):
-        lin = _extract_xyz_or_seq(obj["linear"], 3, ("x", "y", "z"))
-        ang = _extract_xyz_or_seq(obj["angular"], 3, ("x", "y", "z"))
+        twist_obj = obj["twist"] if isinstance(obj.get("twist"), dict) else obj
+        lin = _extract_xyz_or_seq(twist_obj["linear"], 3, ("x", "y", "z"))
+        ang = _extract_xyz_or_seq(twist_obj["angular"], 3, ("x", "y", "z"))
         return _DecodedNumeric(
             array=np.asarray(lin + ang, dtype=np.float64),
             modality=Modality.PROPRIOCEPTION,

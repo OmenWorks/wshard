@@ -104,6 +104,11 @@ WPACK_SCHEMA = "wshard.pack.v1"
 WPACK_ALIGNMENT = 64
 MAX_PACK_EPISODES = 1_000_000
 MAX_PACK_INDEX_BYTES = 512 * 1024 * 1024  # 512 MiB
+# Upper bound on any valid inner .wshard header+index+string-table size (P1-2).
+MAX_WPACK_HEADER_BYTES = HEADER_SIZE + MAX_INDEX_SIZE + MAX_STRING_TABLE_SIZE + 4096
+# Speculative single-RTT prefetch cap; larger header_bytes validate the 64B inner
+# Shard header FIRST before allocating/fetching the remainder (prevents OOM DoS).
+MAX_HEADER_PREFETCH_BYTES = 1 * 1024 * 1024  # 1 MiB
 
 PACK_INDEX_BLOCK = "meta/pack_index"
 PACK_EPISODE_PREFIX = "ep/"
@@ -135,6 +140,26 @@ def _align64(offset: int) -> int:
 def _is_strict_int(val: Any) -> bool:
     """Return True iff *val* is an ``int`` and not a ``bool``."""
     return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _read_exact(
+    reader: "RangeReader",
+    offset: int,
+    length: int,
+    label: str = "range",
+) -> bytes:
+    """Read exactly *length* bytes from *reader* at *offset*, failing closed on short/oversized reads."""
+    buf = reader.read_range(offset, length)
+    if not isinstance(buf, (bytes, bytearray, memoryview)):
+        raise ValueError(
+            f"RangeReader returned non-bytes ({type(buf).__name__}) for {label}"
+        )
+    if len(buf) != length:
+        raise ValueError(
+            f"Range read length mismatch for {label} at [{offset}, {offset + length}): "
+            f"expected {length} bytes, got {len(buf)}"
+        )
+    return buf if isinstance(buf, bytes) else bytes(buf)
 
 
 # ============================================================
@@ -928,7 +953,7 @@ def pack_wshards(
 
 
 def _validate_safe_episode_filename(episode_id: str) -> str:
-    """Validate *episode_id* produces a single safe filename with zero traversal."""
+    """Validate *episode_id* produces a single safe, non-hidden filename with zero traversal."""
     if (
         not isinstance(episode_id, str)
         or not episode_id
@@ -936,13 +961,21 @@ def _validate_safe_episode_filename(episode_id: str) -> str:
         or "\x00" in episode_id
         or "/" in episode_id
         or "\\" in episode_id
+        or episode_id.startswith(".")
+        or ".." in episode_id
         or episode_id in (".", "..")
     ):
         raise ValueError(f"Unsafe episode_id for unpack_wpack: {episode_id!r}")
 
     fname = episode_id if episode_id.endswith(".wshard") else f"{episode_id}.wshard"
     rel = Path(fname)
-    if rel.is_absolute() or len(rel.parts) != 1 or rel.name in ("", ".", ".."):
+    if (
+        rel.is_absolute()
+        or len(rel.parts) != 1
+        or rel.name in ("", ".", "..", ".wshard")
+        or rel.name.startswith(".")
+        or ".." in rel.name
+    ):
         raise ValueError(f"Unsafe episode_id for unpack_wpack: {episode_id!r}")
     return rel.name
 
@@ -954,6 +987,8 @@ def _safe_unpack_target(out_dir: Path, episode_id: str) -> Path:
     candidate = out_dir / safe_name
     if candidate.is_symlink():
         raise ValueError(f"Refusing to overwrite symlink during unpack: {candidate}")
+    if candidate.is_dir():
+        raise ValueError(f"Refusing to overwrite directory during unpack: {candidate}")
     resolved = candidate.resolve()
     if resolved.parent != base_resolved:
         raise ValueError(f"Unpack target escapes output_dir: {episode_id!r}")
@@ -1006,7 +1041,9 @@ def unpack_wpack(
                     pos = entry.offset
                     while rem > 0:
                         step = min(_STREAM_CHUNK_SIZE, rem)
-                        chunk = reader._reader.read_range(pos, step)
+                        chunk = _read_exact(
+                            reader._reader, pos, step, f"episode {entry.episode_id!r}"
+                        )
                         out_fh.write(chunk)
                         pos += len(chunk)
                         rem -= len(chunk)
@@ -1019,6 +1056,8 @@ def unpack_wpack(
                     else:
                         _read_blocks(tmp_path.read_bytes())
 
+                if dst.is_symlink():
+                    raise ValueError(f"Refusing to overwrite symlink during unpack: {dst}")
                 os.replace(str(tmp_path), str(dst))
                 tmp_path = None
                 written.append(dst)
@@ -1372,11 +1411,9 @@ class WPackReader:
     ]:
         # Range-GET #1: read [0, 112) FIRST so HttpRangeReader learns total file size
         # from Content-Range without an extra HEAD roundtrip!
-        prefix = self._reader.read_range(0, _STARTUP_PREFIX_BYTES)
-        if len(prefix) != _STARTUP_PREFIX_BYTES:
-            raise ValueError(
-                f"Truncated .wpack prefix: expected {_STARTUP_PREFIX_BYTES} bytes, got {len(prefix)}"
-            )
+        prefix = _read_exact(
+            self._reader, 0, _STARTUP_PREFIX_BYTES, ".wpack startup prefix"
+        )
         file_size = self._reader.size()
 
         hdr = _parse_and_validate_header(
@@ -1419,7 +1456,7 @@ class WPackReader:
             )
 
         # Range-GET #2: read meta/pack_index payload
-        e0_raw = self._reader.read_range(e0_offset, e0_disk_size)
+        e0_raw = _read_exact(self._reader, e0_offset, e0_disk_size, PACK_INDEX_BLOCK)
         pack_index_bytes = _decode_block_payload(
             e0_raw,
             entry0,
@@ -1509,6 +1546,7 @@ class WPackReader:
                 not _is_strict_int(header_bytes)
                 or header_bytes < HEADER_SIZE
                 or header_bytes > size
+                or header_bytes > MAX_WPACK_HEADER_BYTES
             ):
                 raise ValueError(
                     f"Episode {ep_id!r} invalid header_bytes ({header_bytes}) for size ({size})"
@@ -1577,32 +1615,69 @@ class WPackReader:
         if self._closed:
             raise ValueError("WPackReader is closed")
         meta = self.get_entry(episode_id)
-        raw = self._reader.read_range(meta.offset, meta.size)
-        if len(raw) != meta.size:
-            raise ValueError(
-                f"Short read for episode {episode_id!r}: expected {meta.size}, got {len(raw)}"
-            )
-        return raw
+        return _read_exact(
+            self._reader, meta.offset, meta.size, f"episode {episode_id!r}"
+        )
 
     def _parse_inner_header_and_entries(
         self, meta: PackEpisodeEntry
     ) -> Tuple[Dict[str, Any], List[Tuple[str, Dict[str, Any]]]]:
-        """Range-GET #1: read ``[meta.offset, meta.offset + meta.header_bytes)`` and parse inner index."""
-        hdr_buf = self._reader.read_range(meta.offset, meta.header_bytes)
-        if len(hdr_buf) != meta.header_bytes:
+        """Range-GET #1: read ``[meta.offset, meta.offset + meta.header_bytes)`` and parse inner index.
+
+        Bounds speculative single-RTT prefetch to ``MAX_HEADER_PREFETCH_BYTES`` (1 MiB):
+        when ``meta.header_bytes`` exceeds that cap, reads ONLY the 64-byte inner Shard
+        header first to verify ``entry_count``, ``string_table_offset``, and
+        ``data_section_offset == meta.header_bytes`` before allocating the remainder.
+        """
+        if meta.header_bytes < HEADER_SIZE or meta.header_bytes > min(
+            meta.size, MAX_WPACK_HEADER_BYTES
+        ):
             raise ValueError(
-                f"Truncated inner header for {meta.episode_id!r}: "
-                f"expected {meta.header_bytes}, got {len(hdr_buf)}"
+                f"Invalid header_bytes ({meta.header_bytes}) for {meta.episode_id!r}"
             )
-        inner_hdr = _parse_and_validate_header(
-            hdr_buf[:HEADER_SIZE], meta.size, expected_role=ROLE_WSHARD
-        )
-        ds_off = int(inner_hdr["data_section_offset"])
-        if ds_off != meta.header_bytes:
-            raise ValueError(
-                f"Inner data_section_offset ({ds_off}) != recorded header_bytes "
-                f"({meta.header_bytes}) for {meta.episode_id!r}"
+
+        if meta.header_bytes <= MAX_HEADER_PREFETCH_BYTES:
+            hdr_buf = _read_exact(
+                self._reader,
+                meta.offset,
+                meta.header_bytes,
+                f"inner header for {meta.episode_id!r}",
             )
+            inner_hdr = _parse_and_validate_header(
+                hdr_buf[:HEADER_SIZE], meta.size, expected_role=ROLE_WSHARD
+            )
+            ds_off = int(inner_hdr["data_section_offset"])
+            if ds_off != meta.header_bytes:
+                raise ValueError(
+                    f"Inner data_section_offset ({ds_off}) != recorded header_bytes "
+                    f"({meta.header_bytes}) for {meta.episode_id!r}"
+                )
+        else:
+            # Two-step safe read: validate 64B inner header BEFORE allocating >1 MiB!
+            inner_hdr_raw = _read_exact(
+                self._reader,
+                meta.offset,
+                HEADER_SIZE,
+                f"inner 64B header for {meta.episode_id!r}",
+            )
+            inner_hdr = _parse_and_validate_header(
+                inner_hdr_raw, meta.size, expected_role=ROLE_WSHARD
+            )
+            ds_off = int(inner_hdr["data_section_offset"])
+            if ds_off != meta.header_bytes:
+                raise ValueError(
+                    f"Inner data_section_offset ({ds_off}) != recorded header_bytes "
+                    f"({meta.header_bytes}) for {meta.episode_id!r}"
+                )
+            rem = meta.header_bytes - HEADER_SIZE
+            rest = _read_exact(
+                self._reader,
+                meta.offset + HEADER_SIZE,
+                rem,
+                f"inner index/string table for {meta.episode_id!r}",
+            )
+            hdr_buf = inner_hdr_raw + rest
+
         idx_end = HEADER_SIZE + int(inner_hdr["entry_count"]) * INDEX_ENTRY_SIZE
         st_off = int(inner_hdr["string_table_offset"])
         named_entries = _parse_and_validate_entries(
@@ -1653,7 +1728,10 @@ class WPackReader:
                 len(raw_ep),
             )
             all_blocks: Dict[str, bytes] = {}
+            all_compressed: Set[str] = set()
             for bname, bentry in named:
+                if _resolve_block_compression(bentry["flags"], inner_hdr["compression_default"], bname) is not None:
+                    all_compressed.add(bname)
                 boff = int(bentry["data_offset"])
                 bsz = int(bentry["disk_size"])
                 all_blocks[bname] = _decode_block_payload(
@@ -1682,7 +1760,7 @@ class WPackReader:
                 }
             else:
                 filtered = all_blocks
-            return _episode_from_blocks(filtered)
+            return _episode_from_blocks(filtered, compressed_blocks=all_compressed)
 
         # Minimal Range-GET path (§4.3):
         # 1. Range-GET #1: inner header + index + string table
@@ -1706,20 +1784,30 @@ class WPackReader:
         enforced_flags = int(inner_hdr["flags"]) | SHARD_FLAG_HAS_CHECKSUMS
 
         blocks: Dict[str, bytes] = {}
+        compressed_names: Set[str] = set()
         for name, entry in empty_entries:
+            if _resolve_block_compression(entry["flags"], comp_default, name) is not None:
+                compressed_names.add(name)
             blocks[name] = _decode_block_payload(
                 b"", entry, name, comp_default, enforced_flags
             )
 
         for span_start, span_end, items in spans:
-            span_buf = self._reader.read_range(span_start, span_end - span_start)
+            span_buf = _read_exact(
+                self._reader,
+                span_start,
+                span_end - span_start,
+                f"episode {episode_id!r} span",
+            )
             for name, entry, abs_s, abs_e in items:
+                if _resolve_block_compression(entry["flags"], comp_default, name) is not None:
+                    compressed_names.add(name)
                 raw_block = span_buf[abs_s - span_start : abs_e - span_start]
                 blocks[name] = _decode_block_payload(
                     raw_block, entry, name, comp_default, enforced_flags
                 )
 
-        return _episode_from_blocks(blocks)
+        return _episode_from_blocks(blocks, compressed_blocks=compressed_names)
 
     def read_video_frames(
         self,
@@ -1764,7 +1852,12 @@ class WPackReader:
                 b"", entry, name, comp_default, enforced_flags
             )
         for s, e, items in init_spans:
-            buf = self._reader.read_range(s, e - s)
+            buf = _read_exact(
+                self._reader,
+                s,
+                e - s,
+                f"episode {episode_id!r} video meta/index span",
+            )
             for name, entry, abs_s, abs_e in items:
                 fetched[name] = _decode_block_payload(
                     buf[abs_s - s : abs_e - s],
@@ -1798,9 +1891,11 @@ class WPackReader:
 
         if idx_name not in fetched:
             idx_entry = entry_by_name[idx_name]
-            raw_idx = self._reader.read_range(
+            raw_idx = _read_exact(
+                self._reader,
                 meta.offset + int(idx_entry["data_offset"]),
                 int(idx_entry["disk_size"]),
+                f"video index {idx_name!r}",
             )
             fetched[idx_name] = _decode_block_payload(
                 raw_idx, idx_entry, idx_name, comp_default, enforced_flags
@@ -1852,7 +1947,12 @@ class WPackReader:
             )
             span_len = end_byte - start_byte
             # Issue ONLY 1 Range-GET for this enclosing GOP!
-            gop_buf = self._reader.read_range(sig_abs_base + start_byte, span_len)
+            gop_buf = _read_exact(
+                self._reader,
+                sig_abs_base + start_byte,
+                span_len,
+                f"video GOP [{kf}..{end_idx}]",
+            )
             decoded_by_idx.update(
                 _decode_gop_slice(
                     gop_buf,
@@ -1884,7 +1984,7 @@ class WPackReader:
         ds_off = int(self._hdr["data_section_offset"])
         outer_by_name: Dict[str, Dict[str, Any]] = {}
         try:
-            outer_prefix = self._reader.read_range(0, ds_off)
+            outer_prefix = _read_exact(self._reader, 0, ds_off, "outer header/index")
             idx_end = HEADER_SIZE + int(self._hdr["entry_count"]) * INDEX_ENTRY_SIZE
             st_off = int(self._hdr["string_table_offset"])
             outer_named = _parse_and_validate_entries(

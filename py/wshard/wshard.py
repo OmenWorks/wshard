@@ -835,6 +835,10 @@ def _parse_and_validate_entries(
         comp_type = _resolve_block_compression(
             entry["flags"], compression_default, name
         )
+        if entry["content_type"] == CONTENT_TYPE_VIDEO and comp_type is not None:
+            raise ValueError(
+                f"Video block {name!r} must be stored uncompressed (Spec §1.1)"
+            )
         if comp_type is not None:
             if orig_size > MAX_DECOMPRESS_SIZE:
                 raise ValueError(
@@ -896,18 +900,13 @@ def _decode_block_payload(
     return block_data
 
 
-def _read_blocks(
+def _read_blocks_with_flags(
     data: bytes,
     channels: Optional[List[str]] = None,
     lanes: Optional[List[str]] = None,
     block_names: Optional[Set[str]] = None,
-) -> Dict[str, bytes]:
-    """Read blocks of W-SHARD binary data, uncompressed and CRC-verified.
-
-    When ``channels`` and/or ``lanes`` is provided, only blocks passing both
-    filters (plus ``meta/*``) are decoded. When ``block_names`` is provided,
-    only those exact block names are decoded.
-    """
+) -> Tuple[Dict[str, bytes], Set[str]]:
+    """Read blocks of W-SHARD binary data, returning ``(blocks, compressed_names)``."""
     lane_filter = _validate_lanes(lanes)
     channel_filter = set(channels) if channels is not None else None
     file_size = len(data)
@@ -924,6 +923,7 @@ def _read_blocks(
     header_flags = hdr["flags"]
 
     blocks: Dict[str, bytes] = {}
+    compressed_names: Set[str] = set()
     for name, entry in named_entries:
         if block_names is not None:
             if name not in block_names:
@@ -932,6 +932,9 @@ def _read_blocks(
             if not _block_filter_keep(name, channel_filter, lane_filter):
                 continue
 
+        if _resolve_block_compression(entry["flags"], compression_default, name) is not None:
+            compressed_names.add(name)
+
         block_offset = int(entry["data_offset"])
         disk_size = int(entry["disk_size"])
         raw_block = data[block_offset : block_offset + disk_size]
@@ -939,6 +942,24 @@ def _read_blocks(
             raw_block, entry, name, compression_default, header_flags
         )
 
+    return blocks, compressed_names
+
+
+def _read_blocks(
+    data: bytes,
+    channels: Optional[List[str]] = None,
+    lanes: Optional[List[str]] = None,
+    block_names: Optional[Set[str]] = None,
+) -> Dict[str, bytes]:
+    """Read blocks of W-SHARD binary data, uncompressed and CRC-verified.
+
+    When ``channels`` and/or ``lanes`` is provided, only blocks passing both
+    filters (plus ``meta/*``) are decoded. When ``block_names`` is provided,
+    only those exact block names are decoded.
+    """
+    blocks, _ = _read_blocks_with_flags(
+        data, channels=channels, lanes=lanes, block_names=block_names
+    )
     return blocks
 
 
@@ -948,7 +969,10 @@ def _decode_wshard(
     lanes: Optional[List[str]] = None,
 ) -> Episode:
     """Decode W-SHARD binary data to Episode."""
-    return _episode_from_blocks(_read_blocks(data, channels=channels, lanes=lanes))
+    blocks, compressed_names = _read_blocks_with_flags(
+        data, channels=channels, lanes=lanes
+    )
+    return _episode_from_blocks(blocks, compressed_blocks=compressed_names)
 
 
 # glyph SPEC-CANON.md §4 makes an integer past this an error rather than a
@@ -1436,7 +1460,11 @@ def verify_identity(
     return _verify_identity_from_blocks(blocks, expected=expected)
 
 
-def _episode_from_blocks(blocks: Dict[str, bytes]) -> Episode:
+def _episode_from_blocks(
+    blocks: Dict[str, bytes],
+    *,
+    compressed_blocks: Optional[Set[str]] = None,
+) -> Episode:
     """Build an Episode from a fully-decoded ``blocks`` dict.
 
     Shared by the in-memory and streaming decoders. Assumes blocks have already
@@ -1532,6 +1560,20 @@ def _episode_from_blocks(blocks: Dict[str, bytes]) -> Episode:
                     )
             ch.timestamps_ns = ts_arr
 
+    def _apply_channel_meta(ch: Channel, ch_def: Optional[Dict[str, Any]]) -> None:
+        if not ch_def:
+            return
+        modality_str = ch_def.get("modality")
+        if modality_str:
+            try:
+                ch.modality = Modality(modality_str)
+            except ValueError:
+                pass
+        if "sampling_rate_hz" in ch_def:
+            ch.sampling_rate_hz = ch_def["sampling_rate_hz"]
+        if "content_type" in ch_def:
+            ch.content_type = ch_def["content_type"]
+
     channels_list = meta_channels.get("channels", [])
     meta_parsed_actions = set()
     for ch_def in channels_list:
@@ -1540,6 +1582,10 @@ def _episode_from_blocks(blocks: Dict[str, bytes]) -> Episode:
 
         if signal_block in blocks:
             if "video" in ch_def:
+                if compressed_blocks is not None and signal_block in compressed_blocks:
+                    raise ValueError(
+                        f"Video block {signal_block!r} must be stored uncompressed (Spec §1.1)"
+                    )
                 vmeta = _parse_video_meta(ch_def["video"])
                 idx_block = ch_def.get("index_block", f"index/{ch_id}")
                 if idx_block not in blocks:
@@ -1570,16 +1616,7 @@ def _episode_from_blocks(blocks: Dict[str, bytes]) -> Episode:
 
             ch = _parse_tensor_block(blocks[signal_block], ch_def)
             if ch:
-                modality_str = ch_def.get("modality")
-                if modality_str:
-                    try:
-                        ch.modality = Modality(modality_str)
-                    except ValueError:
-                        pass
-                if "sampling_rate_hz" in ch_def:
-                    ch.sampling_rate_hz = ch_def["sampling_rate_hz"]
-                if "content_type" in ch_def:
-                    ch.content_type = ch_def["content_type"]
+                _apply_channel_meta(ch, ch_def)
                 if signal_block.startswith(("omen/", "uncert/")):
                     continue  # routed below, into ep.omens / ep.uncerts
                 _attach_channel_time(ch, signal_block, ch_def)
@@ -1651,8 +1688,8 @@ def _episode_from_blocks(blocks: Dict[str, bytes]) -> Episode:
     for name, block_data in blocks.items():
         if not name.startswith("omen/"):
             continue
-        parts = name[5:].split("/", 1)
-        if len(parts) != 2:
+        parts = name[5:].rsplit("/", 1)
+        if len(parts) != 2 or not parts[0] or not parts[1]:
             continue
         ch_id, model_id = parts
         omen_def = chan_defs.get(name)
@@ -1665,6 +1702,7 @@ def _episode_from_blocks(blocks: Dict[str, bytes]) -> Episode:
                     "shape": omen_def.get("shape", []),
                 },
             )
+            _apply_channel_meta(ch, omen_def)
         else:
             ch = Channel(
                 name=name,
@@ -1676,12 +1714,12 @@ def _episode_from_blocks(blocks: Dict[str, bytes]) -> Episode:
         ep.omens.setdefault(ch_id, {})[model_id] = ch
 
     # Uncert blocks: uncert/{channel_id}/{model_id}/{uncert_type}. Same
-    # dtype/shape story as omens.
+    # dtype/shape story as omens; rsplit("/", 2) preserves hierarchical channel_id.
     for name, block_data in blocks.items():
         if not name.startswith("uncert/"):
             continue
-        parts = name[len("uncert/") :].split("/")
-        if len(parts) != 3:
+        parts = name[len("uncert/") :].rsplit("/", 2)
+        if len(parts) != 3 or any(not p for p in parts):
             continue
         ch_id, model_id, uncert_type = parts
         d = chan_defs.get(name)
@@ -1694,6 +1732,7 @@ def _episode_from_blocks(blocks: Dict[str, bytes]) -> Episode:
                     "shape": d.get("shape", []),
                 },
             )
+            _apply_channel_meta(ch, d)
         else:
             ch = Channel(
                 name=name,
@@ -1764,9 +1803,13 @@ def _decode_wshard_streaming(
         header_flags = hdr["flags"]
 
         blocks: Dict[str, bytes] = {}
+        compressed_names: Set[str] = set()
         for name, entry in named_entries:
             if not _block_filter_keep(name, channel_filter, lane_filter):
                 continue
+
+            if _resolve_block_compression(entry["flags"], compression_default, name) is not None:
+                compressed_names.add(name)
 
             block_offset = int(entry["data_offset"])
             disk_size = int(entry["disk_size"])
@@ -1780,7 +1823,7 @@ def _decode_wshard_streaming(
                 raw_block, entry, name, compression_default, header_flags
             )
 
-    return _episode_from_blocks(blocks)
+    return _episode_from_blocks(blocks, compressed_blocks=compressed_names)
 
 
 def _encode_wshard_with_identity(
@@ -1833,10 +1876,22 @@ def _encode_wshard_with_identity(
         }
         if ch.is_video:
             assert ch.video is not None and ch.video_index is not None
+            n_entries = len(ch.video_index.entries)
+            if ch.aligned_frame_indices is not None and ch.timestamps_ns is None:
+                if n_entries != ep.length or not np.array_equal(
+                    ch.aligned_frame_indices, np.arange(n_entries, dtype=np.int64)
+                ):
+                    raise ValueError(
+                        f"Cannot save lazily-aligned video channel '{ch_id}' "
+                        f"(aligned length {len(ch.aligned_frame_indices)}, native video frames "
+                        f"{n_entries}, episode length {ep.length}) without native timestamps_ns: "
+                        f"lazily-aligned video channels must either keep their native timestamps_ns "
+                        f"or be decoded before saving"
+                    )
             d["modality"] = Modality.VIDEO.value
             d["content_type"] = ch.content_type or VIDEO_CODEC_CONTENT_TYPE[ch.video.codec]
             d["index_block"] = f"index/{ch_id}"
-            d["length"] = len(ch.video_index.entries)
+            d["length"] = n_entries
             vdoc: Dict[str, Any] = {
                 "codec": ch.video.codec,
                 "fps": ch.video.fps,
@@ -1859,7 +1914,11 @@ def _encode_wshard_with_identity(
 
         if ch.timestamps_ns is not None:
             d["time_block"] = f"time/{block}"
-            d["length"] = ch.length
+            d["length"] = (
+                len(ch.video_index.entries)
+                if ch.is_video and ch.video_index is not None
+                else ch.length
+            )
         elif not ch.is_video and ch.length != ep.length:
             d["length"] = ch.length
         return d

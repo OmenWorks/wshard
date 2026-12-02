@@ -439,7 +439,7 @@ def convert_dataset(
         for key in keys:
             stacked = np.stack([_as_numpy(f[key], key, meta) for f in frames])
             name = block_name(key)
-            ch_short = name.rsplit("/", 1)[-1]
+            ch_short = channel_id(key)
 
             if name == "reward":
                 ep.rewards = Channel(
