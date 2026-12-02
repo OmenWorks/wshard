@@ -121,20 +121,86 @@ func TestMarshalCanonJSONSortingAndStructs(t *testing.T) {
 		t.Fatalf("struct canon:\n got %s\nwant %s", got, want)
 	}
 
-	// Map UTF-8 byte order check
+	// Map UTF-8 byte order check (valid UTF-8 keys, including BMP U+FF00 vs
+	// non-BMP U+1F600 where UTF-8 byte order sorts U+FF00 before U+1F600,
+	// unlike UTF-16 JCS).
 	m := map[string]any{
-		"b":    1,
-		"a":    2,
-		"a<b":  "raw&tag",
-		"\xc3": "utf8",
+		"\U0001f600": 2,
+		"b":          1,
+		"a":          2,
+		"a<b":        "raw&tag",
+		"\xc3\xa9":   "utf8",
+		"\uff00":     1,
 	}
 	gotMap, err := MarshalCanonJSON(m)
 	if err != nil {
 		t.Fatalf("MarshalCanonJSON(map): %v", err)
 	}
-	wantMap := "{\"a\":2,\"a<b\":\"raw&tag\",\"b\":1,\"\xc3\":\"utf8\"}"
+	wantMap := "{\"a\":2,\"a<b\":\"raw&tag\",\"b\":1,\"\xc3\xa9\":\"utf8\",\"\uff00\":1,\"\U0001f600\":2}"
 	if string(gotMap) != wantMap {
 		t.Fatalf("map canon:\n got %q\nwant %q", string(gotMap), wantMap)
+	}
+}
+
+func TestMarshalCanonJSONRejectsInvalidUTF8AndHostileRawMessage(t *testing.T) {
+	// 1. Invalid UTF-8 rejected across strings, map keys/values, structs, RawMessage, and identity map.
+	invalidStrings := []string{
+		"\xc3",
+		"\xff\xfe",
+		"valid_prefix_\x80_suffix",
+		"\xed\xa0\x80", // UTF-8 encoded surrogate half U+D800
+	}
+	for _, bad := range invalidStrings {
+		if got, err := MarshalCanonJSON(bad); err == nil {
+			t.Errorf("expected invalid UTF-8 string %x to fail, got %s", []byte(bad), got)
+		}
+		if got, err := MarshalCanonJSON(map[string]any{bad: 1}); err == nil {
+			t.Errorf("expected invalid UTF-8 map key %x to fail, got %s", []byte(bad), got)
+		}
+		if got, err := MarshalCanonJSON(map[string]any{"k": bad}); err == nil {
+			t.Errorf("expected invalid UTF-8 map val %x to fail, got %s", []byte(bad), got)
+		}
+		type s struct {
+			V string `json:"v"`
+		}
+		if got, err := MarshalCanonJSON(s{V: bad}); err == nil {
+			t.Errorf("expected invalid UTF-8 struct field %x to fail, got %s", []byte(bad), got)
+		}
+		if _, err := identityBlockBytes(map[string]string{bad: "00"}); err == nil {
+			t.Errorf("expected invalid UTF-8 identity key %x to fail", []byte(bad))
+		}
+	}
+
+	// 2. json.RawMessage trailing garbage & duplicate object keys rejected.
+	badRaw := []struct {
+		name string
+		raw  json.RawMessage
+	}{
+		{"empty", json.RawMessage(``)},
+		{"trailing_garbage", json.RawMessage(`{"a":1} GARBAGE`)},
+		{"two_objects", json.RawMessage(`{"a":1}{"b":2}`)},
+		{"trailing_number", json.RawMessage(`123 456`)},
+		{"dup_key_top", json.RawMessage(`{"a":1,"a":2}`)},
+		{"dup_key_escaped", json.RawMessage(`{"a":1,"\u0061":2}`)},
+		{"dup_key_nested", json.RawMessage(`{"arr":[{"k":1,"k":2}]}`)},
+		{"invalid_utf8_raw", json.RawMessage("{\"a\":\"\xff\"}")},
+		{"safe_int_overflow_raw", json.RawMessage(`{"n":9007199254740992}`)},
+	}
+	for _, tc := range badRaw {
+		if got, err := MarshalCanonJSON(tc.raw); err == nil {
+			t.Errorf("RawMessage(%s): expected error, got %s", tc.name, got)
+		}
+	}
+
+	// 3. Valid json.RawMessage (including sibling objects sharing key names) succeeds.
+	validRaw := json.RawMessage(` { "b" : 30.0 , "arr" : [ {"k":1}, {"k":2} ] , "a" : "x<y" } `)
+	gotRaw, err := MarshalCanonJSON(validRaw)
+	if err != nil {
+		t.Fatalf("MarshalCanonJSON(validRaw): %v", err)
+	}
+	wantRaw := `{"a":"x<y","arr":[{"k":1},{"k":2}],"b":30}`
+	if string(gotRaw) != wantRaw {
+		t.Fatalf("validRaw canon:\n got %s\nwant %s", gotRaw, wantRaw)
 	}
 }
 

@@ -30,7 +30,9 @@ func leafHex(data []byte) string {
 func identityBlockBytes(leaves map[string]string) ([]byte, error) {
 	var b bytes.Buffer
 	b.WriteString(`{"entries":`)
-	writeCanonStringMap(&b, leaves)
+	if err := writeCanonStringMap(&b, leaves); err != nil {
+		return nil, err
+	}
 	b.WriteString(`,"leaf":"sha256","v":1}`)
 	return b.Bytes(), nil
 }

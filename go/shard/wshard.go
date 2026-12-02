@@ -31,25 +31,26 @@ import (
 
 // WShardEpisode is the top-level structure for a single episode.
 type WShardEpisode struct {
-	ID            string
-	EnvID         string
-	LengthT       int
-	Timebase      WShardTimebase
-	Observations  map[string]*WShardChannel
-	Actions       map[string]*WShardChannel
-	Rewards       []float32
-	Terminations  []bool
-	Truncations   []bool                               // optional "truncation" block
-	Omens         map[string]map[string]*WShardChannel // [channelID][modelID] → data
-	Uncerts       map[string]*WShardChannel            // full block name → data
-	Residuals     map[string]*WShardResidual           // channelID → packed bits
-	Ticks         []int32                              // optional explicit tick indices (defaults to 0..LengthT-1)
-	TimestampsNS  []int64                              // optional time/timestamps_ns
-	ChunkIndex    *int                                 // nil if not chunked
-	TotalChunks   *int
-	TimestepRange [2]int
-	Metadata      map[string]any
-	Provenance    *WShardProvenance // nil means the block is not written
+	ID               string
+	EnvID            string
+	LengthT          int
+	Timebase         WShardTimebase
+	Observations     map[string]*WShardChannel
+	Actions          map[string]*WShardChannel
+	Rewards          []float32
+	Terminations     []bool
+	Truncations      []bool                               // optional "truncation" block
+	Omens            map[string]map[string]*WShardChannel // [channelID][modelID] → data
+	Uncerts          map[string]*WShardChannel            // full block name → data
+	Residuals        map[string]*WShardResidual           // channelID → packed bits
+	Ticks            []int32                              // optional explicit tick indices (defaults to 0..LengthT-1)
+	TimestampsNS     []int64                              // optional time/timestamps_ns
+	ChunkIndex       *int                                 // nil if not chunked
+	TotalChunks      *int
+	TimestepRange    [2]int
+	hasTimestepRange bool
+	Metadata         map[string]any
+	Provenance       *WShardProvenance // nil means the block is not written
 }
 
 // WShardResidual holds a compact residual encoding for a channel.
@@ -142,9 +143,9 @@ func MultiModalSignalBlockName(group string, mod Modality) string {
 	return JoinPath("signal", JoinPath(group, string(mod)))
 }
 
-// canonicalJSON marshals a metadata block to RFC 8785 / glyph SPEC-CANON
-// canonical JSON so Go and Python never diverge on escaping (<, >, &, U+2028,
-// \b, \f), key order, or safe-integer bounds.
+// canonicalJSON marshals a metadata block to glyph SPEC-CANON (with RFC 8785
+// §3.2.2.2 string escaping) canonical JSON so Go and Python never diverge on
+// escaping (<, >, &, U+2028, \b, \f), UTF-8 byte key order, or safe-integer bounds.
 func canonicalJSON(v any) ([]byte, error) {
 	return MarshalCanonJSON(v)
 }
@@ -341,7 +342,7 @@ func CreateWShardWithOptions(path string, ep *WShardEpisode, opts CreateWShardOp
 
 	// meta/episode
 	var tsRange *[2]int
-	if ep.TimestepRange != [2]int{0, 0} {
+	if ep.hasTimestepRange || ep.ChunkIndex != nil || ep.TimestepRange != [2]int{0, 0} {
 		tsRange = &ep.TimestepRange
 	}
 	epJSON, err := canonicalJSON(wshardEpisodeMetaWrite{
@@ -930,25 +931,26 @@ func OpenWShardWithOptions(path string, opts OpenWShardOptions) (*WShardEpisode,
 	}
 
 	return &WShardEpisode{
-		ID:            epMeta.resolvedID(),
-		EnvID:         epMeta.EnvID,
-		LengthT:       lengthT,
-		Timebase:      resolvedEpisodeTimebase(&metaBlock, &epMeta),
-		Observations:  observations,
-		Actions:       actions,
-		Rewards:       rewards,
-		Terminations:  terminations,
-		Truncations:   truncations,
-		Omens:         omens,
-		Uncerts:       uncerts,
-		Residuals:     residuals,
-		Ticks:         ticks,
-		TimestampsNS:  timestampsNS,
-		ChunkIndex:    epMeta.ChunkIndex,
-		TotalChunks:   epMeta.TotalChunks,
-		TimestepRange: readTsRange,
-		Metadata:      epMeta.Metadata,
-		Provenance:    provenance,
+		ID:               epMeta.resolvedID(),
+		EnvID:            epMeta.EnvID,
+		LengthT:          lengthT,
+		Timebase:         resolvedEpisodeTimebase(&metaBlock, &epMeta),
+		Observations:     observations,
+		Actions:          actions,
+		Rewards:          rewards,
+		Terminations:     terminations,
+		Truncations:      truncations,
+		Omens:            omens,
+		Uncerts:          uncerts,
+		Residuals:        residuals,
+		Ticks:            ticks,
+		TimestampsNS:     timestampsNS,
+		ChunkIndex:       epMeta.ChunkIndex,
+		TotalChunks:      epMeta.TotalChunks,
+		TimestepRange:    readTsRange,
+		hasTimestepRange: epMeta.TimestepRange != nil,
+		Metadata:         epMeta.Metadata,
+		Provenance:       provenance,
 	}, nil
 }
 
@@ -1069,7 +1071,7 @@ func episodeTimebaseMeta(tb WShardTimebase) *wshardTimebaseJ {
 	}
 	if tbType == "ticks" && tb.TickHz > 0 {
 		meta.TickHz = tb.TickHz
-		meta.DtNS = int64(math.Round(1e9 / tb.TickHz))
+		meta.DtNS = int64(math.RoundToEven(1e9 / tb.TickHz))
 	}
 	return meta
 }

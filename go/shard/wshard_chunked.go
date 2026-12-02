@@ -146,6 +146,7 @@ func (w *ChunkedEpisodeWriter) WriteChunk(ep *WShardEpisode) (string, error) {
 	// Copy episode struct and wire prev_identity into meta/provenance before sealing.
 	chunkEp := *ep
 	chunkEp.ChunkIndex = &chunkIndex
+	chunkEp.TimestepRange = tsRange
 	if ep.Provenance != nil {
 		provCopy := *ep.Provenance
 		if ep.Provenance.Source != nil {
@@ -394,10 +395,22 @@ func resolveChunkPath(baseDir, uri string) (string, error) {
 	cleanBase := filepath.Clean(baseDir)
 	joined := filepath.Clean(filepath.Join(cleanBase, uri))
 	rel, err := filepath.Rel(cleanBase, joined)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return "", fmt.Errorf("wshard chunked: chunk URI %q escapes manifest directory", uri)
 	}
-	return joined, nil
+	realBase, err := filepath.EvalSymlinks(cleanBase)
+	if err != nil {
+		return "", fmt.Errorf("wshard chunked: resolve manifest directory %q: %w", cleanBase, err)
+	}
+	realTarget, err := filepath.EvalSymlinks(joined)
+	if err != nil {
+		return "", fmt.Errorf("wshard chunked: resolve chunk URI %q: %w", uri, err)
+	}
+	realRel, err := filepath.Rel(realBase, realTarget)
+	if err != nil || realRel == "." || realRel == ".." || strings.HasPrefix(realRel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("wshard chunked: chunk URI %q escapes manifest directory", uri)
+	}
+	return realTarget, nil
 }
 
 func verifyChunkEntryOnDisk(chunkPath string, chunk ChunkEntry) (string, error) {

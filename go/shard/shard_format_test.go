@@ -3,14 +3,20 @@ package shard
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
+	"io"
 	"math/rand"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/klauspost/compress/zstd"
+	"github.com/pierrec/lz4/v4"
 )
 
 // ============================================================
@@ -2053,5 +2059,339 @@ func TestShardSecurityBoundsAndDuplicateNames(t *testing.T) {
 	if r, err := OpenShard(wrapPath); err == nil {
 		r.Close()
 		t.Fatal("expected OpenShard to reject uint64 DataOffset+DiskSize wraparound")
+	}
+}
+
+// buildUnknownSizeZstdRLEBomb constructs a valid RFC 8878 ZSTD frame without
+// Frame_Content_Size that expands to numBlocks * 128 KiB of zeros. When
+// padToLen > 0, prepends a valid ZSTD skippable frame so total byte length
+// equals padToLen (e.g. 530 bytes for 128 blocks = 16 MiB).
+func buildUnknownSizeZstdRLEBomb(windowDesc byte, numBlocks int, padToLen int) []byte {
+	var out bytes.Buffer
+	const baseLen = 6 // 4B magic + 1B FHD + 1B Window_Descriptor
+	rawLen := baseLen + numBlocks*4
+	if padToLen > rawLen {
+		skipPayload := padToLen - rawLen - 8
+		if skipPayload >= 0 {
+			out.Write([]byte{0x50, 0x2A, 0x4D, 0x18})
+			var sl [4]byte
+			binary.LittleEndian.PutUint32(sl[:], uint32(skipPayload))
+			out.Write(sl[:])
+			out.Write(make([]byte, skipPayload))
+		}
+	}
+	// ZSTD frame magic (LE 0xFD2FB528)
+	out.Write([]byte{0x28, 0xB5, 0x2F, 0xFD})
+	// FHD = 0x00: FCS_Field_Size=0, Single_Segment=0 -> unknown content size
+	out.WriteByte(0x00)
+	// Window_Descriptor (0x58 => 2 MiB window; 0x38 => 128 KiB window)
+	out.WriteByte(windowDesc)
+	const blockSize = 128 << 10 // 131072 bytes per RLE block
+	for i := 0; i < numBlocks; i++ {
+		var last uint32
+		if i == numBlocks-1 {
+			last = 1
+		}
+		// Block_Header: Last_Block (bit 0) | Block_Type=RLE=1 (bits 1..2) | Block_Size (bits 3..23)
+		hdr := last | (1 << 1) | (uint32(blockSize) << 3)
+		out.WriteByte(byte(hdr))
+		out.WriteByte(byte(hdr >> 8))
+		out.WriteByte(byte(hdr >> 16))
+		out.WriteByte(0x00) // repeated RLE byte
+	}
+	return out.Bytes()
+}
+
+// buildUnknownSizeZstdRaw constructs a valid unknown-content-size ZSTD frame
+// containing a single uncompressed Raw_Block of literal payload bytes.
+func buildUnknownSizeZstdRaw(windowDesc byte, literal []byte) []byte {
+	var out bytes.Buffer
+	out.Write([]byte{0x28, 0xB5, 0x2F, 0xFD})
+	out.WriteByte(0x00)       // unknown content size, non-single-segment
+	out.WriteByte(windowDesc) // e.g. 0x00 => 1 KiB window
+	// Last_Block=1 | Block_Type=Raw=0 | Block_Size=len(literal)
+	hdr := uint32(1) | (uint32(len(literal)) << 3)
+	out.WriteByte(byte(hdr))
+	out.WriteByte(byte(hdr >> 8))
+	out.WriteByte(byte(hdr >> 16))
+	out.Write(literal)
+	return out.Bytes()
+}
+
+func TestShardDecompressionBombAndPreallocLimits(t *testing.T) {
+	dir := t.TempDir()
+
+	// Sanity-verify our 530-byte unknown-size 16 MiB ZSTD bomb genuinely expands
+	// to 16 MiB under an uncapped klauspost reader.
+	bomb530 := buildUnknownSizeZstdRLEBomb(0x58, 128, 530) // 2 MiB window, 128 * 128 KiB = 16 MiB
+	if len(bomb530) != 530 {
+		t.Fatalf("bomb530 length = %d, want 530", len(bomb530))
+	}
+	rawDec, err := zstd.NewReader(bytes.NewReader(bomb530))
+	if err != nil {
+		t.Fatalf("zstd.NewReader: %v", err)
+	}
+	expandedLen, err := io.Copy(io.Discard, rawDec)
+	rawDec.Close()
+	if err != nil || expandedLen != 16<<20 {
+		t.Fatalf("bomb530 sanity decode = (%d, %v), want (%d, nil)", expandedLen, err, 16<<20)
+	}
+
+	// Also build a small-window (128 KiB) unknown-size 16 MiB RLE bomb that passes
+	// per-call window checks and exercises io.LimitReader(zr, origSize+1).
+	bombSmallWin := buildUnknownSizeZstdRLEBomb(0x38, 128, 530)
+
+	// Known-size 16 MiB ZSTD bomb (~531 bytes) via standard encoder.
+	knownBomb, err := compressData(make([]byte, 16<<20), CompressZstd)
+	if err != nil {
+		t.Fatalf("compressData(16MiB): %v", err)
+	}
+
+	// Concatenated 8 B valid frame + 16 MiB bomb with origSize=16.
+	frame8B, err := compressData([]byte("12345678"), CompressZstd)
+	if err != nil {
+		t.Fatalf("compressData(8B): %v", err)
+	}
+	concatBomb := append(append([]byte(nil), frame8B...), bomb530...)
+
+	// 20-byte unknown-size ZSTD frame (6B header + 3B block header + 11B literal = 20B exact).
+	smallUnkZstd20 := buildUnknownSizeZstdRaw(0x00, []byte("hello world"))
+	if len(smallUnkZstd20) != 20 {
+		t.Fatalf("smallUnkZstd20 len = %d, want 20", len(smallUnkZstd20))
+	}
+
+	// 20-byte known-size ZSTD frame (padded with skippable or exact literal).
+	smallKnownZstd, err := compressData([]byte("hello world"), CompressZstd)
+	if err != nil {
+		t.Fatalf("compressData(small): %v", err)
+	}
+
+	// 9 KB unknown-size ZSTD frame (with skippable padding so it passes theoretical
+	// RFC 8878 RLE ratio bound for 256 MiB and exercises streaming bounded preGrow!).
+	var skippable9KB bytes.Buffer
+	skippable9KB.Write([]byte{0x50, 0x2A, 0x4D, 0x18})
+	var skip9Len [4]byte
+	binary.LittleEndian.PutUint32(skip9Len[:], 9000)
+	skippable9KB.Write(skip9Len[:])
+	skippable9KB.Write(make([]byte, 9000))
+	skippable9KB.Write(smallUnkZstd20)
+	unk9KBFor256MiB := skippable9KB.Bytes()
+
+	// 20-byte valid LZ4 block frame.
+	lz4Src := []byte("0123456789abcdef012") // 19 bytes -> 1 token byte + 19 literals = 20 bytes LZ4 block!
+	lz4Buf := make([]byte, lz4.CompressBlockBound(len(lz4Src)))
+	lz4N, err := lz4.CompressBlock(lz4Src, lz4Buf, nil)
+	if err != nil {
+		t.Fatalf("lz4.CompressBlock: %v", err)
+	}
+	var smallLZ420 []byte
+	if lz4N == 20 {
+		smallLZ420 = lz4Buf[:lz4N]
+	} else {
+		// Construct canonical 20-byte literal-only LZ4 block: token=0xF0, ext=0x03 (18 literals) -> 1+1+18 = 20 bytes!
+		smallLZ420 = append([]byte{0xF0, 0x03}, []byte("0123456789abcdefgh")...)
+	}
+	if len(smallLZ420) != 20 {
+		t.Fatalf("smallLZ420 len = %d, want 20", len(smallLZ420))
+	}
+
+	measureReadEntry := func(name string, payload []byte, origSize uint64, flags uint16) (uint64, error) {
+		shardBytes := buildSingleEntryShardBytes(name, payload, origSize, 0, flags, CompressNone, false)
+		p := filepath.Join(dir, name+".wshard")
+		if err := os.WriteFile(p, shardBytes, 0o644); err != nil {
+			t.Fatalf("WriteFile(%s): %v", name, err)
+		}
+		r, err := OpenShard(p)
+		if err != nil {
+			t.Fatalf("OpenShard(%s): %v", name, err)
+		}
+		defer r.Close()
+
+		runtime.GC()
+		var mBefore, mAfter runtime.MemStats
+		runtime.ReadMemStats(&mBefore)
+		_, readErr := r.ReadEntry(0)
+		runtime.ReadMemStats(&mAfter)
+		return mAfter.TotalAlloc - mBefore.TotalAlloc, readErr
+	}
+
+	cases := []struct {
+		name     string
+		payload  []byte
+		origSize uint64
+		flags    uint16
+		maxAlloc uint64
+	}{
+		{
+			name:     "zstd_530B_unk_16MiB_bomb_2MiB_win",
+			payload:  bomb530,
+			origSize: 16,
+			flags:    EntryFlagCompressed | EntryFlagZstd,
+			maxAlloc: 2 << 20, // < 2 MiB
+		},
+		{
+			name:     "zstd_530B_unk_16MiB_bomb_128KiB_win",
+			payload:  bombSmallWin,
+			origSize: 16,
+			flags:    EntryFlagCompressed | EntryFlagZstd,
+			maxAlloc: 2 << 20, // < 2 MiB
+		},
+		{
+			name:     "zstd_known_16MiB_bomb",
+			payload:  knownBomb,
+			origSize: 16,
+			flags:    EntryFlagCompressed | EntryFlagZstd,
+			maxAlloc: 2 << 20, // < 2 MiB
+		},
+		{
+			name:     "zstd_concat_8B_plus_16MiB_bomb",
+			payload:  concatBomb,
+			origSize: 16,
+			flags:    EntryFlagCompressed | EntryFlagZstd,
+			maxAlloc: 2 << 20, // < 2 MiB
+		},
+		{
+			name:     "zstd_20B_unk_origSize_256MiB",
+			payload:  smallUnkZstd20,
+			origSize: 256 << 20,
+			flags:    EntryFlagCompressed | EntryFlagZstd,
+			maxAlloc: 2 << 20, // < 2 MiB
+		},
+		{
+			name:     "zstd_small_known_origSize_256MiB",
+			payload:  smallKnownZstd,
+			origSize: 256 << 20,
+			flags:    EntryFlagCompressed | EntryFlagZstd,
+			maxAlloc: 2 << 20, // < 2 MiB
+		},
+		{
+			name:     "zstd_9KB_unk_origSize_256MiB_streaming_pregrow",
+			payload:  unk9KBFor256MiB,
+			origSize: 256 << 20,
+			flags:    EntryFlagCompressed | EntryFlagZstd,
+			maxAlloc: 2 << 20, // < 2 MiB
+		},
+		{
+			name:     "lz4_20B_origSize_256MiB",
+			payload:  smallLZ420,
+			origSize: 256 << 20,
+			flags:    EntryFlagCompressed | EntryFlagLZ4,
+			maxAlloc: 1 << 20, // < 1 MiB
+		},
+		{
+			name:     "zstd_short_8B_for_origSize_16",
+			payload:  frame8B,
+			origSize: 16,
+			flags:    EntryFlagCompressed | EntryFlagZstd,
+			maxAlloc: 1 << 20,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			allocDelta, err := measureReadEntry(tc.name, tc.payload, tc.origSize, tc.flags)
+			if err == nil {
+				t.Fatalf("%s: expected error, got nil", tc.name)
+			}
+			if !errors.Is(err, ErrCompressionFailed) {
+				t.Fatalf("%s: expected ErrCompressionFailed, got: %v", tc.name, err)
+			}
+			if allocDelta >= tc.maxAlloc {
+				t.Fatalf("%s: allocated %d bytes (%.2f MiB), exceeds limit %d bytes (%.2f MiB)",
+					tc.name, allocDelta, float64(allocDelta)/(1<<20), tc.maxAlloc, float64(tc.maxAlloc)/(1<<20))
+			}
+			t.Logf("%s: REJECTED (%v) | TotalAlloc delta = %d bytes (%.3f MiB)",
+				tc.name, err, allocDelta, float64(allocDelta)/(1<<20))
+		})
+	}
+}
+
+func TestShardStructuralHeaderAndEntryFlagValidation(t *testing.T) {
+	dir := t.TempDir()
+	payload := []byte("0123456789abcdef")
+	crc := ComputeChecksum(payload)
+
+	// 1. Unknown header CompressionDefault (99) MUST be rejected by OpenShard.
+	badCompDef := buildSingleEntryShardBytes("signal/s", payload, uint64(len(payload)), crc, 0, 99, false)
+	pCompDef := filepath.Join(dir, "bad_comp_default.wshard")
+	_ = os.WriteFile(pCompDef, badCompDef, 0o644)
+	if r, err := OpenShard(pCompDef); err == nil {
+		r.Close()
+		t.Fatal("expected OpenShard to reject CompressionDefault=99")
+	}
+
+	// 2. EntryFlagZstd / EntryFlagLZ4 without EntryFlagCompressed MUST be rejected.
+	for _, flag := range []uint16{EntryFlagZstd, EntryFlagLZ4} {
+		raw := buildSingleEntryShardBytes("signal/s", payload, uint64(len(payload)), crc, flag, CompressNone, false)
+		p := filepath.Join(dir, "codec_without_compressed.wshard")
+		_ = os.WriteFile(p, raw, 0o644)
+		if r, err := OpenShard(p); err == nil {
+			r.Close()
+			t.Fatalf("expected OpenShard to reject flag 0x%04x without EntryFlagCompressed", flag)
+		}
+	}
+
+	// 3. Uncompressed entry with DiskSize != OrigSize MUST be rejected.
+	badSizes := buildSingleEntryShardBytes("signal/s", payload, uint64(len(payload))+8, crc, 0, CompressNone, false)
+	pSizes := filepath.Join(dir, "uncompressed_size_mismatch.wshard")
+	_ = os.WriteFile(pSizes, badSizes, 0o644)
+	if r, err := OpenShard(pSizes); err == nil {
+		r.Close()
+		t.Fatal("expected OpenShard to reject uncompressed entry with DiskSize != OrigSize")
+	}
+}
+
+func TestShardConcurrentCompressedReads(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "concurrent-zstd.shard")
+	const entries = 16
+	w, err := NewShardWriter(path, ShardRoleWShard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.SetCompression(CompressZstd)
+	want := make([][]byte, entries)
+	for i := 0; i < entries; i++ {
+		// Vary sizes from 512 B up to 512 KiB so pooled decoders switch window bounds concurrently.
+		sz := 512 << (i % 11)
+		buf := bytes.Repeat([]byte{byte(i + 1), byte(i * 7)}, sz/2)
+		want[i] = buf
+		if err := w.WriteEntryCompressed("entry_"+strconv.Itoa(i), buf); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	r, err := OpenShard(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 8*entries)
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(gid int) {
+			defer wg.Done()
+			for step := 0; step < entries*2; step++ {
+				idx := (gid + step) % entries
+				got, err := r.ReadEntry(idx)
+				if err != nil {
+					errCh <- err
+					return
+				}
+				if !bytes.Equal(got, want[idx]) {
+					errCh <- errors.New("concurrent compressed payload mismatch")
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent compressed read failed: %v", err)
 	}
 }

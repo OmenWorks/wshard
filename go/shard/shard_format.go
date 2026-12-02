@@ -32,6 +32,7 @@
 package shard
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -126,16 +127,16 @@ const (
 
 // Content types for entry.Reserved[0:2] (lower 16 bits)
 const (
-	ContentTypeUnknown uint16 = 0
-	ContentTypeTensor  uint16 = 1  // TensorV1 encoded tensor
-	ContentTypeJSON    uint16 = 2  // Standard JSON
-	ContentTypeCowrie  uint16 = 3  // Cowrie binary format
-	ContentTypeGLYPH   uint16 = 4  // GLYPH text format
-	ContentTypeText    uint16 = 5  // Plain text (UTF-8)
-	ContentTypeImage   uint16 = 6  // Image (PNG, JPEG, etc.)
-	ContentTypeAudio   uint16 = 7  // Audio (WAV, MP3, etc.)
-	ContentTypeVideo   uint16 = 8  // Video (MP4, WebM, etc.)
-	ContentTypeProto   uint16 = 9  // Protocol Buffers
+	ContentTypeUnknown        uint16 = 0
+	ContentTypeTensor         uint16 = 1  // TensorV1 encoded tensor
+	ContentTypeJSON           uint16 = 2  // Standard JSON
+	ContentTypeCowrie         uint16 = 3  // Cowrie binary format
+	ContentTypeGLYPH          uint16 = 4  // GLYPH text format
+	ContentTypeText           uint16 = 5  // Plain text (UTF-8)
+	ContentTypeImage          uint16 = 6  // Image (PNG, JPEG, etc.)
+	ContentTypeAudio          uint16 = 7  // Audio (WAV, MP3, etc.)
+	ContentTypeVideo          uint16 = 8  // Video (MP4, WebM, etc.)
+	ContentTypeProto          uint16 = 9  // Protocol Buffers
 	ContentTypeBlob           uint16 = 10 // Opaque binary blob
 	ContentTypeQMLN           uint16 = 11 // QMLN encoded
 	ContentTypeTensorV3       uint16 = 12 // TensorV3 encoded tensor
@@ -143,7 +144,7 @@ const (
 	ContentTypeDeltaExpert    uint16 = 14 // Delta expert data
 	ContentTypeCodebookShared uint16 = 15 // Shared codebook
 	ContentTypeExpertIndices  uint16 = 16 // Expert indices
-	ContentTypeColumn        uint16 = 17 // Column chunk data
+	ContentTypeColumn         uint16 = 17 // Column chunk data
 	// User-defined: >= 0x8000
 	ContentTypeUserBase uint16 = 0x8000
 )
@@ -1101,6 +1102,14 @@ func OpenShard(path string) (*ShardReader, error) {
 		return nil, fmt.Errorf("%w: got %d", ErrInvalidAlignment, header.Alignment)
 	}
 
+	// Validate CompressionDefault is one of the documented codecs (0, 1, 2)
+	switch header.CompressionDefault {
+	case CompressNone, CompressZstd, CompressLZ4:
+	default:
+		f.Close()
+		return nil, fmt.Errorf("%w: unsupported compression_default %d", ErrCompressionFailed, header.CompressionDefault)
+	}
+
 	// Validate IndexEntrySize is exactly 48 bytes for v2
 	if header.IndexEntrySize != ShardIndexEntrySize {
 		f.Close()
@@ -1228,6 +1237,16 @@ func OpenShard(path string) (*ShardReader, error) {
 			f.Close()
 			return nil, fmt.Errorf("%w: entry %d offset %d < previous offset %d (not monotonic)", ErrIndexCorrupt, i, e.DataOffset, prevOffset)
 		}
+		if !e.IsCompressed() {
+			if e.Flags&(EntryFlagZstd|EntryFlagLZ4) != 0 {
+				f.Close()
+				return nil, fmt.Errorf("%w: entry %d has codec flags 0x%04x without EntryFlagCompressed", ErrIndexCorrupt, i, e.Flags)
+			}
+			if e.DiskSize != e.OrigSize {
+				f.Close()
+				return nil, fmt.Errorf("%w: uncompressed entry %d disk_size %d != orig_size %d", ErrIndexCorrupt, i, e.DiskSize, e.OrigSize)
+			}
+		}
 		prevOffset = e.DataOffset + e.DiskSize
 
 		r.nameMap[e.NameHash] = append(r.nameMap[e.NameHash], i)
@@ -1353,9 +1372,9 @@ func (r *ShardReader) ReadEntryWithVerify(i int, verify bool) ([]byte, error) {
 		}
 	}
 
-	// Decompress if needed — decompressData allocates per-call buffers,
-	// and zstd.Decoder.DecodeAll / lz4.UncompressBlock are both safe
-	// for concurrent use, so no additional synchronization is needed.
+	// Decompress if needed — decompressData uses a sync.Pool of bounded
+	// streaming zstd.Decoder instances and per-call destination buffers,
+	// so concurrent ReadEntry calls are safe without locks.
 	const knownEntryFlags = EntryFlagCompressed | EntryFlagZstd | EntryFlagLZ4 | EntryFlagChunked
 	if e.Flags&^knownEntryFlags != 0 {
 		return nil, fmt.Errorf("%w: unsupported entry flags 0x%04x", ErrCompressionFailed, e.Flags)
@@ -1377,6 +1396,12 @@ func (r *ShardReader) ReadEntryWithVerify(i int, verify bool) ([]byte, error) {
 			return nil, err
 		}
 	} else {
+		if e.Flags&(EntryFlagZstd|EntryFlagLZ4) != 0 {
+			return nil, fmt.Errorf("%w: entry %d has codec flags 0x%04x without EntryFlagCompressed", ErrCompressionFailed, i, e.Flags)
+		}
+		if e.DiskSize != e.OrigSize {
+			return nil, fmt.Errorf("%w: uncompressed entry %d disk_size %d != orig_size %d", ErrIndexCorrupt, i, e.DiskSize, e.OrigSize)
+		}
 		data = rawData
 	}
 
@@ -1432,7 +1457,17 @@ func (r *ShardReader) ReadEntryPrefix(i int, maxBytes int64) ([]byte, error) {
 		return data[:maxBytes], nil
 	}
 
-	// For uncompressed entries, read only what we need
+	// For uncompressed entries, validate flags/sizes and read only what we need
+	const knownEntryFlags = EntryFlagCompressed | EntryFlagZstd | EntryFlagLZ4 | EntryFlagChunked
+	if e.Flags&^knownEntryFlags != 0 {
+		return nil, fmt.Errorf("%w: unsupported entry flags 0x%04x", ErrCompressionFailed, e.Flags)
+	}
+	if e.Flags&(EntryFlagZstd|EntryFlagLZ4) != 0 {
+		return nil, fmt.Errorf("%w: entry %d has codec flags 0x%04x without EntryFlagCompressed", ErrCompressionFailed, i, e.Flags)
+	}
+	if e.DiskSize != e.OrigSize {
+		return nil, fmt.Errorf("%w: uncompressed entry %d disk_size %d != orig_size %d", ErrIndexCorrupt, i, e.DiskSize, e.OrigSize)
+	}
 	readSize := e.DiskSize
 	if uint64(maxBytes) < readSize {
 		readSize = uint64(maxBytes)
@@ -1599,11 +1634,18 @@ var (
 	zstdEncoderErr  error
 )
 
-// zstdDecoder is a reusable zstd decoder (created lazily, thread-safe)
+// MaxZstdWindowSize caps ZSTD decoder window memory (128 MiB).
+const MaxZstdWindowSize = 128 << 20
+
+// zstdDecoder is a reusable stateless zstd decoder (created lazily, thread-safe)
 var (
 	zstdDecoder     *zstd.Decoder
 	zstdDecoderOnce sync.Once
 	zstdDecoderErr  error
+
+	// zstdStreamDecoderPool pools per-call streaming *zstd.Decoder instances
+	// because Decoder.Reset + Read is stateful and cannot be shared concurrently.
+	zstdStreamDecoderPool sync.Pool
 )
 
 // getZstdEncoder returns a reusable zstd encoder (thread-safe initialization)
@@ -1620,17 +1662,132 @@ func getZstdEncoder() (*zstd.Encoder, error) {
 	return zstdEncoder, zstdEncoderErr
 }
 
-// getZstdDecoder returns a reusable zstd decoder (thread-safe initialization)
+// getZstdDecoder returns a reusable zstd decoder configured with strict memory
+// and window caps (thread-safe initialization).
 func getZstdDecoder() (*zstd.Decoder, error) {
 	zstdDecoderOnce.Do(func() {
 		zstdDecoder, zstdDecoderErr = zstd.NewReader(nil,
 			zstd.WithDecoderConcurrency(1),
+			zstd.WithDecoderMaxMemory(MaxDecompressSize),
+			zstd.WithDecoderMaxWindow(MaxZstdWindowSize),
+			zstd.WithDecodeBuffersBelow(0),
 		)
 		if zstdDecoderErr != nil {
 			zstdDecoderErr = fmt.Errorf("failed to create zstd decoder: %w", zstdDecoderErr)
 		}
 	})
 	return zstdDecoder, zstdDecoderErr
+}
+
+func acquireZstdStreamDecoder() (*zstd.Decoder, error) {
+	if v := zstdStreamDecoderPool.Get(); v != nil {
+		return v.(*zstd.Decoder), nil
+	}
+	dec, err := zstd.NewReader(nil,
+		zstd.WithDecoderConcurrency(1),
+		zstd.WithDecoderMaxMemory(MaxDecompressSize),
+		zstd.WithDecoderMaxWindow(MaxZstdWindowSize),
+		zstd.WithDecodeBuffersBelow(0),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("%w: failed to create zstd decoder: %v", ErrCompressionFailed, err)
+	}
+	// Initialize dec.frame while maxWindowSize == MaxZstdWindowSize so frameDec
+	// does not latch a smaller per-call maxWindowSize on its first ResetWithOptions.
+	_ = dec.Reset(bytes.NewReader(nil))
+	_ = dec.Reset(nil)
+	return dec, nil
+}
+
+func releaseZstdStreamDecoder(dec *zstd.Decoder) {
+	_ = dec.Reset(nil)
+	zstdStreamDecoderPool.Put(dec)
+}
+
+// checkZstdFrameHeader performs zero-allocation pre-validation on the leading
+// ZSTD frame header per RFC 8878 §3.1.1.1 before streaming decode begins.
+func checkZstdFrameHeader(data []byte, origSize uint64) error {
+	p := data
+	for len(p) >= 8 {
+		magic := binary.LittleEndian.Uint32(p[:4])
+		if magic&0xFFFFFFF0 != 0x184D2A50 {
+			break
+		}
+		skipLen := binary.LittleEndian.Uint32(p[4:8])
+		if uint64(len(p)-8) < uint64(skipLen) {
+			return fmt.Errorf("%w: truncated zstd skippable frame", ErrCompressionFailed)
+		}
+		p = p[8+skipLen:]
+	}
+	if len(p) < 5 {
+		return fmt.Errorf("%w: zstd frame too short (%d bytes)", ErrCompressionFailed, len(p))
+	}
+	if binary.LittleEndian.Uint32(p[:4]) != 0xFD2FB528 {
+		return fmt.Errorf("%w: invalid zstd frame magic", ErrCompressionFailed)
+	}
+	fhd := p[4]
+	if fhd&(1<<3) != 0 {
+		return fmt.Errorf("%w: reserved bit set in zstd frame header", ErrCompressionFailed)
+	}
+	singleSegment := fhd&(1<<5) != 0
+	pos := 5
+	if !singleSegment {
+		if pos >= len(p) {
+			return fmt.Errorf("%w: truncated zstd window descriptor", ErrCompressionFailed)
+		}
+		wd := p[pos]
+		pos++
+		windowLog := 10 + uint(wd>>3)
+		if windowLog > 41 {
+			return fmt.Errorf("%w: zstd window log %d too large", ErrCompressionFailed, windowLog)
+		}
+		windowBase := uint64(1) << windowLog
+		windowSize := windowBase + (windowBase/8)*uint64(wd&0x7)
+		if windowSize > MaxZstdWindowSize {
+			return fmt.Errorf("%w: zstd window size %d exceeds limit %d", ErrCompressionFailed, windowSize, MaxZstdWindowSize)
+		}
+	}
+	switch fhd & 3 {
+	case 1:
+		pos += 1
+	case 2:
+		pos += 2
+	case 3:
+		pos += 4
+	}
+	var fcsLen int
+	switch fhd >> 6 {
+	case 0:
+		if singleSegment {
+			fcsLen = 1
+		}
+	case 1:
+		fcsLen = 2
+	case 2:
+		fcsLen = 4
+	case 3:
+		fcsLen = 8
+	}
+	if pos+fcsLen > len(p) {
+		return fmt.Errorf("%w: truncated zstd frame header", ErrCompressionFailed)
+	}
+	if fcsLen > 0 {
+		var fcs uint64
+		switch fcsLen {
+		case 1:
+			fcs = uint64(p[pos])
+		case 2:
+			fcs = uint64(binary.LittleEndian.Uint16(p[pos:pos+2])) + 256
+		case 4:
+			fcs = uint64(binary.LittleEndian.Uint32(p[pos : pos+4]))
+		case 8:
+			fcs = binary.LittleEndian.Uint64(p[pos : pos+8])
+		}
+		if fcs > MaxDecompressSize || fcs > origSize {
+			return fmt.Errorf("%w: zstd frame content size %d exceeds origSize %d", ErrCompressionFailed, fcs, origSize)
+		}
+	}
+	return nil
 }
 
 // compressData compresses data using the specified algorithm.
@@ -1675,31 +1832,91 @@ func decompressData(data []byte, compType uint8, origSize uint64) ([]byte, error
 
 	switch compType {
 	case CompressZstd:
-		dec, err := getZstdDecoder()
+		// Per RFC 8878 §3.1.1.2, every non-empty ZSTD block requires >= 4 bytes
+		// (3-byte Block_Header + >= 1 byte payload) and emits <= 128 KiB.
+		if len(data) == 0 {
+			return nil, fmt.Errorf("%w: empty zstd input", ErrCompressionFailed)
+		}
+		maxPossibleOut := (uint64(len(data))/4 + 1) * (128 << 10)
+		if origSize > maxPossibleOut {
+			return nil, fmt.Errorf("%w: zstd origSize %d exceeds max ratio for %d compressed bytes",
+				ErrCompressionFailed, origSize, len(data))
+		}
+		if err := checkZstdFrameHeader(data, origSize); err != nil {
+			return nil, err
+		}
+
+		zr, err := acquireZstdStreamDecoder()
 		if err != nil {
 			return nil, err
 		}
-		// Pre-allocate based on origSize for efficiency
-		dst := make([]byte, 0, origSize)
-		result, err := dec.DecodeAll(data, dst)
+
+		// Bound per-call window size proportionally to origSize (floor 256 KiB,
+		// ceiling 128 MiB) so an unknown-content-size bomb claiming origSize=16
+		// cannot force multi-MiB LZ77 history allocation.
+		perCallMaxWin := uint64(256 << 10)
+		if origSize > perCallMaxWin/4 {
+			if origSize > MaxZstdWindowSize/4 {
+				perCallMaxWin = MaxZstdWindowSize
+			} else {
+				perCallMaxWin = origSize * 4
+			}
+		}
+		if err := zr.ResetWithOptions(bytes.NewReader(data), zstd.WithDecoderMaxWindow(perCallMaxWin)); err != nil {
+			releaseZstdStreamDecoder(zr)
+			return nil, fmt.Errorf("%w: zstd decoder reset failed: %v", ErrCompressionFailed, err)
+		}
+
+		preGrow := min(origSize, max(uint64(len(data))*8, 64*1024))
+		var buf bytes.Buffer
+		if preGrow > 0 {
+			buf.Grow(int(preGrow))
+		}
+
+		n, err := buf.ReadFrom(io.LimitReader(zr, int64(origSize)+1))
+		releaseZstdStreamDecoder(zr)
 		if err != nil {
-			return nil, fmt.Errorf("zstd decompression failed: %w", err)
+			return nil, fmt.Errorf("%w: zstd decompression failed: %v", ErrCompressionFailed, err)
 		}
-		if uint64(len(result)) != origSize {
-			return nil, fmt.Errorf("zstd size mismatch: got %d, expected %d", len(result), origSize)
+		if uint64(n) > origSize {
+			return nil, fmt.Errorf("%w: zstd decompressed size exceeds expected %d", ErrCompressionFailed, origSize)
 		}
-		return result, nil
+		if uint64(n) != origSize {
+			return nil, fmt.Errorf("%w: zstd size mismatch: got %d, expected %d", ErrCompressionFailed, n, origSize)
+		}
+		if origSize == 0 {
+			return []byte{}, nil
+		}
+		return buf.Bytes(), nil
+
 	case CompressLZ4:
-		// LZ4 block decompression requires exact destination size
+		if len(data) == 0 && origSize > 0 {
+			return nil, fmt.Errorf("%w: empty lz4 input for origSize %d", ErrCompressionFailed, origSize)
+		}
+		// Reject impossible LZ4 block compression ratio (~255x theoretical max)
+		// BEFORE allocating origSize bytes.
+		if uint64(len(data)) <= MaxDecompressSize && origSize > uint64(len(data))*255+16 {
+			return nil, fmt.Errorf("%w: lz4 origSize %d exceeds max ratio for %d compressed bytes",
+				ErrCompressionFailed, origSize, len(data))
+		}
+		if origSize == 0 {
+			var empty [0]byte
+			n, err := lz4.UncompressBlock(data, empty[:])
+			if err != nil || n != 0 {
+				return nil, fmt.Errorf("%w: lz4 decompression failed for empty output: %v", ErrCompressionFailed, err)
+			}
+			return []byte{}, nil
+		}
 		decompressed := make([]byte, origSize)
 		n, err := lz4.UncompressBlock(data, decompressed)
 		if err != nil {
-			return nil, fmt.Errorf("lz4 decompression failed: %w", err)
+			return nil, fmt.Errorf("%w: lz4 decompression failed: %v", ErrCompressionFailed, err)
 		}
 		if uint64(n) != origSize {
-			return nil, fmt.Errorf("lz4 size mismatch: got %d, expected %d", n, origSize)
+			return nil, fmt.Errorf("%w: lz4 size mismatch: got %d, expected %d", ErrCompressionFailed, n, origSize)
 		}
 		return decompressed[:n], nil
+
 	default:
 		return nil, fmt.Errorf("%w: unsupported compression type %d", ErrCompressionFailed, compType)
 	}

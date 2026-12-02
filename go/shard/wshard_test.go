@@ -1022,3 +1022,63 @@ func TestRealWSRLLabPushTAndDerivedEpisodes(t *testing.T) {
 		t.Fatalf("expected 800-byte latent residual, got %+v", resOnly.Residuals["latent"])
 	}
 }
+
+func TestTickHz1024BankersRoundingIdentityParity(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "hz1024.wshard")
+
+	// 1e9 / 1024.0 == 976562.5 exact in IEEE-754 float64.
+	// Round-half-to-even MUST produce dt_ns = 976562 (matching Python round()), NOT 976563.
+	ep := &WShardEpisode{
+		ID:       "hz1024",
+		EnvID:    "imu",
+		LengthT:  2,
+		Timebase: WShardTimebase{Type: "ticks", TickHz: 1024.0},
+		Observations: map[string]*WShardChannel{
+			"acc": {Name: "acc", DType: "f32", Shape: []int{3}, Data: make([]byte, 2*3*4)},
+		},
+	}
+	if err := CreateWShard(path, ep); err != nil {
+		t.Fatalf("CreateWShard: %v", err)
+	}
+
+	r, err := OpenShard(path)
+	if err != nil {
+		t.Fatalf("OpenShard: %v", err)
+	}
+	epRaw, err := r.ReadEntryByName("meta/episode")
+	r.Close()
+	if err != nil {
+		t.Fatalf("read meta/episode: %v", err)
+	}
+	wantMeta := `{"env_id":"imu","episode_id":"hz1024","length_T":2,"timebase":{"dt_ns":976562,"tick_hz":1024,"type":"ticks"}}`
+	if string(epRaw) != wantMeta {
+		t.Fatalf("meta/episode:\n got %s\nwant %s", epRaw, wantMeta)
+	}
+
+	id1, err := VerifyIdentity(path)
+	if err != nil {
+		t.Fatalf("VerifyIdentity: %v", err)
+	}
+	const wantPyIdentity = "c53a2fd49ee70a33c00dedf4dbf54b21d859fbeff2c288cdccdccaa204cbab89"
+	if id1 != wantPyIdentity {
+		t.Fatalf("1024 Hz identity %s != Python canonical identity %s", id1, wantPyIdentity)
+	}
+	loaded, err := OpenWShard(path)
+	if err != nil {
+		t.Fatalf("OpenWShard: %v", err)
+	}
+	resaved := filepath.Join(dir, "hz1024_resaved.wshard")
+	if err := CreateWShard(resaved, loaded); err != nil {
+		t.Fatalf("CreateWShard(resaved): %v", err)
+	}
+	id2, err := VerifyIdentity(resaved)
+	if err != nil || id1 != id2 {
+		t.Fatalf("resaved identity = (%s, %v), want (%s, nil)", id2, err, id1)
+	}
+
+	// Also verify 5120.0 Hz (1e9 / 5120 == 195312.5 -> 195312).
+	if tb := episodeTimebaseMeta(WShardTimebase{Type: "ticks", TickHz: 5120.0}); tb.DtNS != 195312 {
+		t.Fatalf("5120 Hz DtNS = %d, want 195312", tb.DtNS)
+	}
+}
