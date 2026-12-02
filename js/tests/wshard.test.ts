@@ -25,6 +25,7 @@ import {
   COMPRESS_LZ4,
   BLOCK_FLAG_COMPRESSED,
   BLOCK_FLAG_ZSTD,
+  BLOCK_FLAG_LZ4,
   BLOCK_TRUNCATION,
   CONTENT_TYPE_UNKNOWN,
   CONTENT_TYPE_JSON,
@@ -1509,5 +1510,117 @@ describe('Hour 1 adversarial critique regressions', () => {
       fs.readFileSync(path.resolve(__dirname, '..', 'package.json'), 'utf-8')
     ) as { dependencies?: Record<string, string> };
     expect(pkgJson.dependencies?.fflate).toBeUndefined();
+  });
+
+  it('Hour 2 P0-1: rejects non-numeric/XSS video.fps, sampling_rate_hz, invalid video.codec, and compressed video blocks', async () => {
+    const xssPayload = '<img src=x onerror=alert(1)>';
+    const wvid = Buffer.from(
+      encodeVideoIndex([
+        { frameIdx: 0, isKeyframe: true, ptsNs: 0n, byteOffset: 0, byteLen: 8 },
+      ])
+    );
+    const bitstream = Buffer.from([0, 0, 0, 1, 0x65, 1, 2, 3]);
+
+    const makeBuf = (
+      chEntry: Record<string, unknown>,
+      sigOpts: { flags?: number; diskData?: Buffer } = {}
+    ) =>
+      buildShardBuffer(
+        [
+          {
+            name: 'meta/wshard',
+            data: Buffer.from(
+              JSON.stringify({ endianness: 'little', format: 'W-SHARD', residual_edges: 'pad', version: '0.2' })
+            ),
+            contentType: CONTENT_TYPE_JSON,
+          },
+          {
+            name: 'meta/episode',
+            data: Buffer.from(JSON.stringify({ episode_id: 'xss_test', env_id: 'test', length_T: 1 })),
+            contentType: CONTENT_TYPE_JSON,
+          },
+          {
+            name: 'meta/channels',
+            data: Buffer.from(JSON.stringify({ channels: [chEntry] })),
+            contentType: CONTENT_TYPE_JSON,
+          },
+          {
+            name: 'index/cam',
+            data: wvid,
+            contentType: CONTENT_TYPE_BLOB,
+          },
+          {
+            name: 'signal/cam',
+            data: bitstream,
+            diskData: sigOpts.diskData,
+            flags: sigOpts.flags,
+            contentType: CONTENT_TYPE_VIDEO,
+          },
+        ],
+        { headerFlags: SHARD_FLAG_HAS_CHECKSUMS | SHARD_FLAG_HAS_CONTENT_TYPES }
+      );
+
+    // 1. XSS string in video.fps -> rejected
+    const badFps = makeBuf({
+      id: 'cam',
+      dtype: 'u8',
+      shape: [8, 8, 3],
+      modality: 'video',
+      content_type: 'video/h264',
+      signal_block: 'signal/cam',
+      index_block: 'index/cam',
+      length: 1,
+      video: { codec: 'h264', pix_fmt: 'yuv420p', width: 8, height: 8, gop_size: 1, fps: xssPayload },
+    });
+    await expect(WShardReader.openBuffer(badFps)).rejects.toThrow(/video\.fps/i);
+
+    // 2. XSS string in sampling_rate_hz -> rejected
+    const badRate = makeBuf({
+      id: 'cam',
+      dtype: 'u8',
+      shape: [8, 8, 3],
+      modality: 'video',
+      content_type: 'video/h264',
+      signal_block: 'signal/cam',
+      index_block: 'index/cam',
+      length: 1,
+      sampling_rate_hz: xssPayload,
+      video: { codec: 'h264', pix_fmt: 'yuv420p', width: 8, height: 8, gop_size: 1, fps: 30 },
+    });
+    await expect(WShardReader.openBuffer(badRate)).rejects.toThrow(/sampling_rate_hz/i);
+
+    // 3. Invalid / non-string video.codec -> rejected
+    const badCodec = makeBuf({
+      id: 'cam',
+      dtype: 'u8',
+      shape: [8, 8, 3],
+      modality: 'video',
+      content_type: 'video/h264',
+      signal_block: 'signal/cam',
+      index_block: 'index/cam',
+      length: 1,
+      video: { codec: 12345, pix_fmt: 'yuv420p', width: 8, height: 8, gop_size: 1, fps: 30 },
+    });
+    await expect(WShardReader.openBuffer(badCodec)).rejects.toThrow(/video\.codec/i);
+
+    // 4. Spec §1.1: compressed ContentTypeVideo block -> rejected
+    const compVideo = makeBuf(
+      {
+        id: 'cam',
+        dtype: 'u8',
+        shape: [8, 8, 3],
+        modality: 'video',
+        content_type: 'video/h264',
+        signal_block: 'signal/cam',
+        index_block: 'index/cam',
+        length: 1,
+        video: { codec: 'h264', pix_fmt: 'yuv420p', width: 8, height: 8, gop_size: 1, fps: 30 },
+      },
+      {
+        flags: BLOCK_FLAG_COMPRESSED | BLOCK_FLAG_LZ4,
+        diskData: lz4CompressBlock(bitstream),
+      }
+    );
+    await expect(WShardReader.openBuffer(compVideo)).rejects.toThrow(/uncompressed|compressed/i);
   });
 });
