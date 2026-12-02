@@ -41,7 +41,7 @@ except ImportError:
     sys.exit(0)
 
 from wshard import load_wshard, save_wshard
-from wshard.types import Channel, DType, Episode, Format
+from wshard.types import Channel, DType, Episode
 
 
 # ---------------------------------------------------------------------------
@@ -79,7 +79,6 @@ def _minari_episode_to_wshard(h5_path: Path, episode_key: str = "episode_0") -> 
     act_dim = acts.shape[1] if acts.ndim > 1 else 1
 
     ep = Episode(id=episode_key, length=T)
-    ep.source_format = Format.MINARI
 
     ep.observations["state"] = Channel(
         name="state",

@@ -1,7 +1,7 @@
 {
   "name": "@wshard/core",
   "version": "0.1.0",
-  "description": "WShard - one-file episodes for robots, RL, and world models",
+  "description": "WShard - read-only TypeScript/JavaScript reader for W-SHARD episodes",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "files": [
@@ -15,8 +15,7 @@
     "test:watch": "vitest",
     "lint": "eslint src",
     "prepare": "tsc",
-    "prepublishOnly": "npm run build",
-    "bench:node": "tsx bench/bench_node.ts"
+    "prepublishOnly": "npm run build"
   },
   "keywords": [
     "machine-learning",

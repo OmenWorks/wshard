@@ -355,10 +355,6 @@ _FORMAT_NAMES = {
     "dreamer": "DREAMER_V3",
     "dreamerv3": "DREAMER_V3",
     "npz": "DREAMER_V3",
-    "tdmpc2": "TDMPC2",
-    "tdmpc": "TDMPC2",
-    "minari": "MINARI",
-    "d4rl": "D4RL",
 }
 
 
@@ -376,15 +372,11 @@ def _parse_format(name: str):
         if member.name.upper() == canonical:
             return member
     raise ValueError(f"Unknown format {name!r}. "
-                     f"Choices: wshard, dreamerv3/npz, tdmpc2, minari, d4rl")
-
-
-_NOT_IMPLEMENTED_FORMATS = {"TDMPC2", "MINARI", "D4RL"}
+                     f"Choices: wshard, dreamerv3/npz")
 
 
 def cmd_convert(args: argparse.Namespace) -> int:
     from wshard.convert import detect_format, load, save
-    from wshard.types import Format
 
     in_path  = Path(args.input)
     out_path = Path(args.output)
@@ -397,41 +389,18 @@ def cmd_convert(args: argparse.Namespace) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
-    # Check for unimplemented save targets
-    if out_fmt.name in _NOT_IMPLEMENTED_FORMATS:
-        print(
-            f"not implemented: saving to {out_fmt.name} format is not yet supported.\n"
-            f"Currently working save paths: wshard (.wshard), dreamerv3 (.npz).",
-            file=sys.stderr,
-        )
-        return 2
-
-    if in_fmt.name in _NOT_IMPLEMENTED_FORMATS:
-        print(
-            f"not implemented: loading from {in_fmt.name} format is not yet supported.\n"
-            f"Currently working load paths: wshard (.wshard), dreamerv3 (.npz).",
-            file=sys.stderr,
-        )
-        return 2
-
     if not in_path.exists():
         print(f"error: input file not found: {in_path}", file=sys.stderr)
         return 1
 
     try:
         ep = load(in_path, format=in_fmt)
-    except NotImplementedError as exc:
-        print(f"not implemented: {exc}", file=sys.stderr)
-        return 2
     except Exception as exc:
         print(f"error loading {in_path}: {exc}", file=sys.stderr)
         return 1
 
     try:
         save(ep, out_path, format=out_fmt)
-    except NotImplementedError as exc:
-        print(f"not implemented: {exc}", file=sys.stderr)
-        return 2
     except Exception as exc:
         print(f"error saving {out_path}: {exc}", file=sys.stderr)
         return 1
@@ -448,14 +417,11 @@ def cmd_convert(args: argparse.Namespace) -> int:
 _FORMAT_EXT = {
     "WSHARD":    ".wshard",
     "DREAMER_V3": ".npz",
-    "TDMPC2":    ".pt",
-    "MINARI":    ".hdf5",
-    "D4RL":      ".hdf5",
 }
 
 
 def cmd_export(args: argparse.Namespace) -> int:
-    from wshard.convert import detect_format, load, save
+    from wshard.convert import load, save
     from wshard.types import Format
 
     in_path = Path(args.path)
@@ -467,14 +433,6 @@ def cmd_export(args: argparse.Namespace) -> int:
         out_fmt = _parse_format(args.format)
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
-        return 2
-
-    if out_fmt.name in _NOT_IMPLEMENTED_FORMATS:
-        print(
-            f"not implemented: exporting to {out_fmt.name} is not yet supported.\n"
-            f"Currently working export formats: wshard, dreamerv3/npz.",
-            file=sys.stderr,
-        )
         return 2
 
     if args.output:
@@ -491,9 +449,6 @@ def cmd_export(args: argparse.Namespace) -> int:
 
     try:
         save(ep, out_path, format=out_fmt)
-    except NotImplementedError as exc:
-        print(f"not implemented: {exc}", file=sys.stderr)
-        return 2
     except Exception as exc:
         print(f"error saving {out_path}: {exc}", file=sys.stderr)
         return 1
@@ -507,7 +462,7 @@ def cmd_export(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 
 _REQUIRED_DEPS = ["numpy", "crc32c", "xxhash", "zstandard", "lz4"]
-_OPTIONAL_DEPS = ["ml_dtypes", "h5py", "torch", "pyarrow", "huggingface_hub"]
+_OPTIONAL_DEPS = ["ml_dtypes", "h5py", "torch", "pyarrow"]
 
 # Mapping from install name -> importable name (where they differ)
 _IMPORT_NAME = {
@@ -516,7 +471,6 @@ _IMPORT_NAME = {
     "xxhash":    "xxhash",
     "crc32c":    "crc32c",
     "ml_dtypes": "ml_dtypes",
-    "huggingface_hub": "huggingface_hub",
 }
 
 
@@ -647,9 +601,7 @@ def _build_parser() -> argparse.ArgumentParser:
         description=(
             "Convert an episode file from one format to another. Format is auto-detected "
             "from the file extension unless overridden.\n\n"
-            "Fully supported round-trips: wshard <-> dreamerv3 (NPZ).\n"
-            "Unimplemented save targets (tdmpc2, minari, d4rl): print 'not implemented' "
-            "and exit with code 2 instead of crashing."
+            "Supported round-trips: wshard <-> dreamerv3 (NPZ)."
         ),
     )
     p_convert.add_argument("input",  metavar="<input>",  help="Input file path")
@@ -657,12 +609,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p_convert.add_argument(
         "--input-format", metavar="FMT", default=None,
         dest="input_format",
-        help="Override input format (wshard, dreamerv3, npz, tdmpc2, minari, d4rl)",
+        help="Override input format (wshard, dreamerv3, npz)",
     )
     p_convert.add_argument(
         "--output-format", metavar="FMT", default=None,
         dest="output_format",
-        help="Override output format (wshard, dreamerv3, npz, tdmpc2, minari, d4rl)",
+        help="Override output format (wshard, dreamerv3, npz)",
     )
 
     # ---- export ----
@@ -672,14 +624,13 @@ def _build_parser() -> argparse.ArgumentParser:
         description=(
             "Sugar over 'wshard convert' with the input fixed to W-SHARD format. "
             "Default output path is <input-stem>.<ext-for-format>.\n\n"
-            "Currently working export formats: wshard, dreamerv3 / npz.\n"
-            "Others (tdmpc2, minari, d4rl) print 'not implemented' and exit 2."
+            "Supported export formats: wshard, dreamerv3 / npz."
         ),
     )
     p_export.add_argument("path", metavar="<path.wshard>", help="Source W-SHARD file")
     p_export.add_argument(
         "--format", "-f", metavar="FMT", required=True,
-        help="Target format: wshard, dreamerv3/npz, tdmpc2, minari, d4rl",
+        help="Target format: wshard, dreamerv3/npz",
     )
     p_export.add_argument(
         "-o", "--output", metavar="OUTPUT", default=None,

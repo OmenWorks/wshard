@@ -1,8 +1,8 @@
 /**
  * W-SHARD - World-Model Episode Shard format
  *
- * TypeScript implementation for action-conditioned world modeling.
- * Compatible with Go and Python implementations.
+ * Read-only TypeScript/JavaScript reader for W-SHARD episodes.
+ * Compatible with Go and Python writers.
  */
 
 // Re-export types
@@ -95,6 +95,8 @@ export {
   residualSign2ndDiffBlock,
   crc32C,
   crc32IEEE,
+  initXxHash,
+  nameHash64,
   simpleHash64,
   encodeFloat32,
   encodeFloat32_2D,
@@ -122,9 +124,3 @@ export {
 
 // Re-export reader
 export { WShardReader } from './reader.js';
-
-// Re-export writer
-export { WShardWriter } from './writer.js';
-
-// Re-export stream writer (Gap 4)
-export { WShardStreamWriter, type StreamChannelDef } from './stream-writer.js';

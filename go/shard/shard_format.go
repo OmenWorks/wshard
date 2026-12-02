@@ -472,13 +472,7 @@ type ShardWriter struct {
 	tempFileOffset int64    // Current write position in temp file
 	header         *ShardHeader
 	entries        []pendingEntry
-	metadata       *ShardMetadata // Optional schema metadata
 	closed         bool
-}
-
-// SetMetadata sets the shard metadata to be written to the schema section.
-func (w *ShardWriter) SetMetadata(meta *ShardMetadata) {
-	w.metadata = meta
 }
 
 // NewShardWriter creates a new v2 shard writer.
@@ -648,46 +642,11 @@ func (w *ShardWriter) Close() error {
 
 	totalSize := currentDataOffset
 
-	// Prepare metadata section if present
-	var metadataBytes []byte
-	schemaOffset := uint64(0)
-	if w.metadata != nil {
-		metadata := *w.metadata
-		if metadata.SchemaVersion == "" {
-			metadata.SchemaVersion = "shard-v2.1"
-		}
-		if metadata.Profile == "sampleshard.v1" {
-			profile := &SampleProfile{}
-			if metadata.SampleShard != nil {
-				copyProfile := *metadata.SampleShard
-				profile = &copyProfile
-			}
-			if profile.SampleIDType == "" {
-				profile.SampleIDType = "uint64"
-			}
-			if profile.KeyEncoding == "" {
-				profile.KeyEncoding = "decimal-string"
-			}
-			profile.SampleCount = uint64(entryCount)
-			metadata.SampleShard = profile
-		}
-		var err error
-		metadataBytes, err = metadata.Marshal()
-		if err != nil {
-			return fmt.Errorf("failed to marshal metadata: %w", err)
-		}
-		schemaOffset = uint64(totalSize)
-		totalSize += int64(len(metadataBytes))
-	}
-
 	// Update header
 	w.header.EntryCount = entryCount
 	w.header.StringTableOffset = uint64(stringTableOffset)
 	w.header.DataSectionOffset = uint64(dataSectionOffset)
-	w.header.SchemaOffset = schemaOffset
-	if w.metadata != nil {
-		w.header.Flags |= ShardFlagHasSchema
-	}
+	w.header.SchemaOffset = 0
 	w.header.TotalFileSize = uint64(totalSize)
 
 	// Write header
@@ -763,14 +722,6 @@ func (w *ShardWriter) Close() error {
 			return err
 		}
 		currentPos += e.diskSize
-	}
-
-	// Write metadata section if present
-	if len(metadataBytes) > 0 {
-		if _, err := w.file.Write(metadataBytes); err != nil {
-			return err
-		}
-		currentPos += int64(len(metadataBytes))
 	}
 
 	// VALIDATION: Assert final file size matches header
@@ -1520,62 +1471,6 @@ func (r *ShardReader) GetEntryInfo(i int) *IndexEntry {
 	return r.index[i]
 }
 
-// ReadMetadata reads and parses the schema metadata from the shard.
-// Returns nil, nil if no metadata is present.
-func (r *ShardReader) ReadMetadata() (*ShardMetadata, error) {
-	if r.closed {
-		return nil, ErrShardClosed
-	}
-	if r.header.SchemaOffset == 0 {
-		return nil, nil // No metadata
-	}
-	if r.header.SchemaOffset > r.header.TotalFileSize {
-		return nil, fmt.Errorf("%w: schema offset %d exceeds total file size %d", ErrIndexCorrupt, r.header.SchemaOffset, r.header.TotalFileSize)
-	}
-
-	// Calculate metadata size: from SchemaOffset to TotalFileSize
-	metadataSize := r.header.TotalFileSize - r.header.SchemaOffset
-	if metadataSize == 0 {
-		return nil, nil
-	}
-
-	// Read metadata bytes
-	var metadataBytes []byte
-	if r.data != nil {
-		// mmap path
-		dataLen := uint64(len(r.data))
-		if r.header.SchemaOffset > dataLen || metadataSize > dataLen-r.header.SchemaOffset {
-			return nil, io.ErrUnexpectedEOF
-		}
-		start, ok := uint64ToInt(r.header.SchemaOffset)
-		if !ok {
-			return nil, io.ErrUnexpectedEOF
-		}
-		endOffset := r.header.SchemaOffset + metadataSize
-		end, ok := uint64ToInt(endOffset)
-		if !ok {
-			return nil, io.ErrUnexpectedEOF
-		}
-		metadataBytes = r.data[start:end]
-	} else {
-		// file read path — use ReadAt (pread) for concurrent safety
-		size, ok := uint64ToInt(metadataSize)
-		if !ok {
-			return nil, io.ErrUnexpectedEOF
-		}
-		offset, ok := uint64ToInt64(r.header.SchemaOffset)
-		if !ok {
-			return nil, io.ErrUnexpectedEOF
-		}
-		metadataBytes = make([]byte, size)
-		if _, err := r.file.ReadAt(metadataBytes, offset); err != nil {
-			return nil, err
-		}
-	}
-
-	return ParseShardMetadata(metadataBytes)
-}
-
 // ListPrefix returns all entry names that start with the given prefix.
 func (r *ShardReader) ListPrefix(prefix string) []string {
 	var matches []string
@@ -1620,31 +1515,6 @@ func (r *ShardReader) ListChildren(prefix string) []string {
 	return children
 }
 
-// ListWithTag returns entry names that have the given tag in their per-entry metadata.
-// Requires metadata to be present in the schema section.
-func (r *ShardReader) ListWithTag(tag string) ([]string, error) {
-	meta, err := r.ReadMetadata()
-	if err != nil {
-		return nil, err
-	}
-	if meta == nil {
-		return nil, nil
-	}
-	var matches []string
-	for name, em := range meta.EntryMetadata {
-		if em == nil {
-			continue
-		}
-		for _, t := range em.Tags {
-			if t == tag {
-				matches = append(matches, name)
-				break
-			}
-		}
-	}
-	return matches, nil
-}
-
 // ListWithTagBit returns entry names where the given tag bit (0-15) is set in the index.
 // This is O(n) over the index but does not require loading metadata — pure index scan.
 func (r *ShardReader) ListWithTagBit(bit int) []string {
@@ -1658,24 +1528,6 @@ func (r *ShardReader) ListWithTagBit(bit int) []string {
 		}
 	}
 	return matches
-}
-
-// ListWithTagFast combines tag_dictionary lookup with tag bitmask for fast O(n) filtering.
-// Returns nil, nil if no tag_dictionary is present or tag not found in dictionary.
-func (r *ShardReader) ListWithTagFast(tag string) ([]string, error) {
-	meta, err := r.ReadMetadata()
-	if err != nil {
-		return nil, err
-	}
-	if meta == nil || len(meta.TagDictionary) == 0 {
-		return nil, nil
-	}
-	for i, t := range meta.TagDictionary {
-		if t == tag {
-			return r.ListWithTagBit(i), nil
-		}
-	}
-	return nil, nil // Tag not in dictionary
 }
 
 // ============================================================

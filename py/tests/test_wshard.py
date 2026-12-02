@@ -525,8 +525,8 @@ class TestConvert:
         """Test format detection by extension."""
         assert detect_format("episode.wshard") == Format.WSHARD
         assert detect_format("episode.npz") == Format.DREAMER_V3
-        assert detect_format("buffer.pt") == Format.TDMPC2
-        assert detect_format("data.hdf5") == Format.MINARI
+        assert detect_format("buffer.pt") == Format.UNKNOWN
+        assert detect_format("data.hdf5") == Format.UNKNOWN
 
     def test_convert_dreamer_to_wshard(self):
         """Test converting DreamerV3 to W-SHARD."""

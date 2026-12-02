@@ -354,7 +354,7 @@ func TestOpenWShardReadsCanonicalGoldenFixtures(t *testing.T) {
 	}{
 		{
 			name:         "simple",
-			path:         filepath.Join("..", "..", "wshard", "golden", "simple_episode.wshard"),
+			path:         filepath.Join("..", "..", "golden", "simple_episode.wshard"),
 			wantID:       "golden_simple",
 			wantLength:   10,
 			wantObsCount: 1,
@@ -362,7 +362,7 @@ func TestOpenWShardReadsCanonicalGoldenFixtures(t *testing.T) {
 		},
 		{
 			name:         "compressed",
-			path:         filepath.Join("..", "..", "wshard", "golden", "per_block_compressed.wshard"),
+			path:         filepath.Join("..", "..", "golden", "per_block_compressed.wshard"),
 			wantID:       "golden_compressed",
 			wantLength:   100,
 			wantObsCount: 1,
@@ -397,7 +397,7 @@ func TestOpenWShardReadsCanonicalGoldenFixtures(t *testing.T) {
 }
 
 func TestOpenWShardGoldenOmenUncert(t *testing.T) {
-	path := filepath.Join("..", "..", "wshard", "golden", "omen_uncert.wshard")
+	path := filepath.Join("..", "..", "golden", "omen_uncert.wshard")
 	if _, err := os.Stat(path); err != nil {
 		t.Skipf("fixture missing: %v", err)
 	}
@@ -444,7 +444,7 @@ func TestOpenWShardGoldenOmenUncert(t *testing.T) {
 }
 
 func TestOpenWShardGoldenMultiModal(t *testing.T) {
-	path := filepath.Join("..", "..", "wshard", "golden", "multimodal.wshard")
+	path := filepath.Join("..", "..", "golden", "multimodal.wshard")
 	if _, err := os.Stat(path); err != nil {
 		t.Skipf("fixture missing: %v", err)
 	}
@@ -474,7 +474,7 @@ func TestOpenWShardGoldenMultiModal(t *testing.T) {
 }
 
 func TestOpenWShardGoldenLatentAction(t *testing.T) {
-	path := filepath.Join("..", "..", "wshard", "golden", "latent_action.wshard")
+	path := filepath.Join("..", "..", "golden", "latent_action.wshard")
 	if _, err := os.Stat(path); err != nil {
 		t.Skipf("fixture missing: %v", err)
 	}

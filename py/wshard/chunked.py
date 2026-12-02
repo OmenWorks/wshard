@@ -1,7 +1,7 @@
 """
 Chunked episode support for W-SHARD (Gap 1).
 
-Enables episodes spanning multiple shard files for Cosmos-scale datasets.
+Enables long-horizon episodes spanning multiple shard files.
 Each chunk is a normal wshard file. A manifest shard (role=0x04) indexes
 all chunks with URIs, SHA-256 hashes, identities, and timestep ranges.
 

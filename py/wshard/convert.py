@@ -31,18 +31,7 @@ def detect_format(path: Union[str, Path]) -> Format:
         return Format.WSHARD
 
     if suffix == ".npz":
-        # Could be DreamerV3
-        # Check filename pattern: {timestamp}-{uuid}-{succ}-{length}.npz
-        parts = path.stem.split("-")
-        if len(parts) >= 4:
-            return Format.DREAMER_V3
-        return Format.DREAMER_V3  # Default NPZ to DreamerV3
-
-    if suffix in (".pt", ".pth"):
-        return Format.TDMPC2
-
-    if suffix in (".hdf5", ".h5"):
-        return Format.MINARI
+        return Format.DREAMER_V3
 
     # Try content-based detection
     try:
@@ -76,10 +65,6 @@ def detect_format_bytes(data: bytes) -> Format:
     if data[:4] == b"PK\x03\x04":
         return Format.DREAMER_V3
 
-    # HDF5: '\x89HDF'
-    if data[:4] == b"\x89HDF":
-        return Format.MINARI
-
     return Format.UNKNOWN
 
 
@@ -111,10 +96,6 @@ def load(
         return load_wshard(path_or_file)
     elif format == Format.DREAMER_V3:
         return load_dreamer(path_or_file)
-    elif format == Format.TDMPC2:
-        raise NotImplementedError("TD-MPC2 format not yet implemented")
-    elif format == Format.MINARI or format == Format.D4RL:
-        raise NotImplementedError("Minari/D4RL format not yet implemented")
     else:
         raise ValueError(f"Unknown format: {format}")
 
@@ -142,10 +123,6 @@ def save(
         save_wshard(ep, path_or_file)
     elif format == Format.DREAMER_V3:
         save_dreamer(ep, path_or_file)
-    elif format == Format.TDMPC2:
-        raise NotImplementedError("TD-MPC2 format not yet implemented")
-    elif format == Format.MINARI or format == Format.D4RL:
-        raise NotImplementedError("Minari/D4RL format not yet implemented")
     else:
         raise ValueError(f"Unknown format: {format}")
 

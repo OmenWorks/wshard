@@ -4,8 +4,6 @@ W-SHARD Python - World Episode Adapter for Python.
 Supports bidirectional conversion between:
 - W-SHARD: Native format with Signal/Omen/Residual lanes
 - DreamerV3: NPZ files with episode data
-- TD-MPC2: PyTorch TensorDict files (optional)
-- Minari/D4RL: HDF5 datasets (optional)
 
 Example:
     from wshard import Episode, load, save, convert
@@ -79,21 +77,6 @@ from .wshard import (
 )
 from .convert import load, save, convert, detect_format
 
-# Optional HuggingFace Hub integration
-try:
-    from .huggingface import (
-        HuggingFaceAdapter,
-        upload_to_hub,
-        download_from_hub,
-    )
-
-    HF_AVAILABLE = True
-except ImportError:
-    HF_AVAILABLE = False
-    HuggingFaceAdapter = None  # type: ignore
-    upload_to_hub = None  # type: ignore
-    download_from_hub = None  # type: ignore
-
 try:
     from importlib.metadata import version as _pkg_version
 
@@ -160,9 +143,4 @@ __all__ = [
     "episode_identity",
     "episode_provenance",
     "verify_identity",
-    # HuggingFace Hub (optional)
-    "HuggingFaceAdapter",
-    "upload_to_hub",
-    "download_from_hub",
-    "HF_AVAILABLE",
 ]

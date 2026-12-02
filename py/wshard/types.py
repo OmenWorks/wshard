@@ -14,9 +14,6 @@ class Format(str, Enum):
     UNKNOWN = ""
     WSHARD = "wshard"
     DREAMER_V3 = "dreamerv3"
-    TDMPC2 = "tdmpc2"
-    MINARI = "minari"
-    D4RL = "d4rl"  # Legacy, maps to Minari
 
 
 class DType(str, Enum):

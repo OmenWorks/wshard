@@ -51,8 +51,8 @@ bf16 = [
 wshard = "wshard.cli:main"
 
 [project.urls]
-Homepage = "https://github.com/Neumenon/shard"
-Documentation = "https://github.com/Neumenon/shard/tree/main/wshard/py"
+Homepage = "https://github.com/phenomenon0/wshard"
+Documentation = "https://github.com/phenomenon0/wshard/tree/main/py"
 
 [tool.setuptools.packages.find]
 where = ["."]

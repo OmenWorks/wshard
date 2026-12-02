@@ -1,32 +1,41 @@
 /**
- * W-SHARD tests.
+ * W-SHARD TypeScript reader tests.
  *
- * Tests for the TypeScript W-SHARD implementation.
+ * Verifies read-only WShardReader, type codecs, and decompression against
+ * canonical cross-language fixtures in ../../golden/*.wshard.
  */
 
-import { describe, it, expect, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll } from 'vitest';
 import * as fs from 'fs';
-import * as os from 'os';
 import * as path from 'path';
+import { fileURLToPath } from 'url';
 import {
-  WShardWriter,
   WShardReader,
-  SHARD_MAGIC,
-  WSHARD_ROLE,
   SHARD_HEADER_SIZE,
   SHARD_INDEX_ENTRY_SIZE,
   crc32C,
+  initXxHash,
+  nameHash64,
   simpleHash64,
+  dtypeSize,
   encodeFloat32,
-  encodeFloat32_2D,
   decodeFloat32,
   encodeInt32,
   decodeInt32,
   encodeBool,
   decodeBool,
   Compressor,
+  initZstd,
   parseIndexEntry,
+  type DType,
 } from '../src/index.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const GOLDEN_DIR = path.resolve(__dirname, '..', '..', 'golden');
+
+function goldenPath(name: string): string {
+  return path.join(GOLDEN_DIR, name);
+}
 
 function readIndexEntryByName(filePath: string, targetName: string) {
   const file = fs.readFileSync(filePath);
@@ -49,57 +58,56 @@ function readIndexEntryByName(filePath: string, targetName: string) {
   throw new Error(`Index entry not found: ${targetName}`);
 }
 
-describe('W-SHARD types', () => {
-  it('should compute CRC32C (Castagnoli) correctly', () => {
+beforeAll(async () => {
+  await initZstd();
+  await initXxHash();
+});
+
+describe('W-SHARD types and golden hash parity', () => {
+  it('should compute CRC32C (Castagnoli) matching Go golden value', () => {
     const data = Buffer.from('hello', 'utf-8');
     const crc = crc32C(data);
-    // Expected CRC32C (Castagnoli) for "hello" — matches Go's crc32.Castagnoli
     expect(crc).toBe(0x9a71bb4c);
+
+    const hashes = JSON.parse(fs.readFileSync(goldenPath('golden_hashes.json'), 'utf-8'));
+    expect(crc).toBe(parseInt(hashes.crc32c_hello, 16));
   });
 
-  it('should compute simple hash', () => {
-    const hash = simpleHash64('test');
-    expect(hash).toBeTypeOf('bigint');
-    expect(hash).toBeGreaterThan(0n);
+  it('should compute xxHash64 matching Go golden values', () => {
+    const hashes = JSON.parse(fs.readFileSync(goldenPath('golden_hashes.json'), 'utf-8'));
+    expect(nameHash64('signal/obs')).toBe(BigInt(hashes.xxhash64_signal_obs));
+    expect(simpleHash64('meta/manifest')).toBe(BigInt(hashes.xxhash64_meta_manifest));
   });
 
-  it('should encode/decode float32', () => {
-    const original = [1.5, 2.5, 3.5, -4.5];
-    const encoded = encodeFloat32(original);
-    expect(encoded.length).toBe(16); // 4 floats * 4 bytes
-    const decoded = decodeFloat32(encoded);
-    expect(decoded).toEqual(original);
+  it('should report dtype sizes matching Go golden values', () => {
+    const hashes = JSON.parse(fs.readFileSync(goldenPath('golden_hashes.json'), 'utf-8'));
+    for (const [dt, expected] of Object.entries(hashes.dtype_sizes as Record<string, number>)) {
+      expect(dtypeSize(dt as DType)).toBe(expected);
+    }
   });
 
-  it('should encode/decode int32', () => {
-    const original = [1, -2, 3, -4, 1000000];
-    const encoded = encodeInt32(original);
-    expect(encoded.length).toBe(20); // 5 ints * 4 bytes
-    const decoded = decodeInt32(encoded);
-    expect(decoded).toEqual(original);
-  });
+  it('should encode/decode float32, int32, and bool', () => {
+    const floats = [1.5, 2.5, 3.5, -4.5];
+    expect(decodeFloat32(encodeFloat32(floats))).toEqual(floats);
 
-  it('should encode/decode bool', () => {
-    const original = [true, false, true, true, false];
-    const encoded = encodeBool(original);
-    expect(encoded.length).toBe(5);
-    const decoded = decodeBool(encoded);
-    expect(decoded).toEqual(original);
+    const ints = [1, -2, 3, -4, 1000000];
+    expect(decodeInt32(encodeInt32(ints))).toEqual(ints);
+
+    const bools = [true, false, true, true, false];
+    expect(decodeBool(encodeBool(bools))).toEqual(bools);
   });
 });
 
-describe('W-SHARD compression', () => {
-  it('should compress with none (passthrough)', () => {
+describe('W-SHARD decompression helpers', () => {
+  it('should pass through uncompressed data', () => {
     const c = new Compressor('none', 'default');
     const data = Buffer.from('hello world', 'utf-8');
-    const compressed = c.compress(data);
-    expect(compressed).toEqual(data);
+    expect(c.decompress(data, data.length)).toEqual(data);
     c.close();
   });
 
-  it('should compress/decompress with lz4', () => {
+  it('should round-trip LZ4 block compression/decompression', () => {
     const c = new Compressor('lz4', 'default');
-    // Create compressible data
     const data = Buffer.alloc(1000);
     for (let i = 0; i < 1000; i++) {
       data[i] = i % 256;
@@ -110,422 +118,175 @@ describe('W-SHARD compression', () => {
     expect(decompressed).toEqual(data);
     c.close();
   });
-
-  it('should handle incompressible data gracefully', () => {
-    const c = new Compressor('lz4', 'default');
-    // Random-ish data that's hard to compress
-    const data = Buffer.alloc(100);
-    for (let i = 0; i < 100; i++) {
-      data[i] = (i * 17 + 23) % 256;
-    }
-    const compressed = c.compress(data);
-    // Should either compress or return original
-    expect(compressed.length).toBeLessThanOrEqual(data.length * 2);
-    c.close();
-  });
 });
 
-describe('W-SHARD roundtrip', () => {
-  const tmpDir = os.tmpdir();
-  const testFile = path.join(tmpDir, `wshard_test_${Date.now()}.wshard`);
-
-  afterAll(() => {
-    try {
-      fs.unlinkSync(testFile);
-    } catch {
-      // Ignore
-    }
-  });
-
-  it('should write and read basic W-SHARD file', async () => {
-    const T = 100; // timesteps
-    const D = 4; // action dimension
-
-    // Create test data
-    const ticks = Array.from({ length: T }, (_, i) => i);
-    const actions: number[][] = Array.from({ length: T }, (_, t) =>
-      Array.from({ length: D }, (_, d) => t * 0.1 + d * 0.01)
-    );
-    const signals: number[][] = Array.from({ length: T }, (_, t) =>
-      Array.from({ length: 2 }, (_, d) => Math.sin(t * 0.1) + d)
-    );
-    const rewards = Array.from({ length: T }, (_, t) => t * 0.01);
-    const done = Array.from({ length: T }, (_, t) => t === T - 1);
-
-    // Write
-    const writer = new WShardWriter(testFile);
-    writer
-      .setEpisode({
-        episode_id: 'test_001',
-        length_T: T,
-        source: 'test',
-        env_id: 'TestEnv-v0',
-        timebase: { type: 'ticks', dt_ns: 33333333 },
-        action_space: 'continuous',
-      })
-      .addChannel({
-        id: 'state/pos',
-        dtype: 'f32',
-        shape: [2],
-        unit: 'meters',
-        description: 'Position',
-      })
-      .setTimeTicks(ticks)
-      .setActionFloat32_2D('main', actions)
-      .setSignalFloat32_2D('state/pos', signals)
-      .setReward(rewards)
-      .setDone(done);
-
-    const bytesWritten = await writer.write();
-    expect(bytesWritten).toBeGreaterThan(0);
-    expect(fs.existsSync(testFile)).toBe(true);
-
-    // Read
-    const reader = new WShardReader(testFile);
+describe('W-SHARD golden reader: simple_episode.wshard', () => {
+  it('should read metadata, ticks, signals, actions, reward, and done', async () => {
+    const reader = new WShardReader(goldenPath('simple_episode.wshard'));
     await reader.open();
 
-    // Check metadata
-    expect(reader.episodeMeta?.episode_id).toBe('test_001');
-    expect(reader.episodeMeta?.length_T).toBe(T);
-    expect(reader.lengthT).toBe(T);
+    expect(reader.wshardMeta?.format).toBe('W-SHARD');
+    expect(reader.episodeMeta?.episode_id).toBe('golden_simple');
+    expect(reader.episodeMeta?.env_id).toBe('TestEnv-v1');
+    expect(reader.lengthT).toBe(10);
 
-    // Check channels
-    expect(reader.channelIDs()).toContain('state/pos');
-    const chDef = reader.getChannelDef('state/pos');
-    expect(chDef?.dtype).toBe('f32');
-    expect(chDef?.shape).toEqual([2]);
+    expect(reader.channelIDs()).toEqual(['state', 'ctrl']);
+    const stateDef = reader.getChannelDef('state');
+    expect(stateDef?.dtype).toBe('f32');
+    expect(stateDef?.shape).toEqual([4]);
 
-    // Check blocks
     expect(reader.blockNames()).toContain('time/ticks');
-    expect(reader.blockNames()).toContain('action/main');
-    expect(reader.blockNames()).toContain('signal/state/pos');
+    expect(reader.blockNames()).toContain('signal/state');
+    expect(reader.blockNames()).toContain('action/ctrl');
     expect(reader.blockNames()).toContain('reward');
     expect(reader.blockNames()).toContain('done');
 
-    // Read time
-    const readTicks = await reader.getTimeTicks();
-    expect(readTicks).toEqual(ticks);
+    const ticks = await reader.getTimeTicks();
+    expect(ticks).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
 
-    // Read actions
-    const readActions = await reader.getActionFloat32_2D('main', D);
-    expect(readActions.length).toBe(T);
-    expect(readActions[0].length).toBe(D);
-    for (let t = 0; t < T; t++) {
-      for (let d = 0; d < D; d++) {
-        expect(readActions[t][d]).toBeCloseTo(actions[t][d], 5);
+    const state = await reader.getSignalFloat32_2D('state', 4);
+    expect(state.length).toBe(10);
+    expect(state[0]).toEqual([0, 1, 2, 3]);
+    expect(state[9]).toEqual([36, 37, 38, 39]);
+
+    const ctrl = await reader.getActionFloat32_2D('ctrl', 2);
+    expect(ctrl.length).toBe(10);
+    expect(ctrl[0][0]).toBeCloseTo(0.1, 5);
+    expect(ctrl[0][1]).toBeCloseTo(0.2, 5);
+
+    const rewards = await reader.getReward();
+    expect(rewards.length).toBe(10);
+    expect(rewards[0]).toBeCloseTo(1.0, 5);
+    expect(rewards[1]).toBeCloseTo(0.5, 5);
+
+    const done = await reader.getDone();
+    expect(done).toEqual([false, false, false, false, false, false, false, false, false, true]);
+
+    await reader.close();
+  });
+});
+
+describe('W-SHARD golden reader: dtype_zoo.wshard', () => {
+  it('should read multi-dtype channels cleanly', async () => {
+    const reader = new WShardReader(goldenPath('dtype_zoo.wshard'));
+    await reader.open();
+
+    expect(reader.episodeMeta?.episode_id).toBe('golden_dtypes');
+    expect(reader.lengthT).toBe(4);
+    expect(reader.channelIDs()).toEqual(['bf16_ch', 'f32_ch', 'f64_ch', 'i32_ch', 'u8_ch']);
+
+    const f32Vals = await reader.getSignalFloat32('f32_ch');
+    expect(f32Vals).toEqual([1.0, 2.0, 3.0, 4.0]);
+
+    const i32Vals = decodeInt32(await reader.getSignal('i32_ch'));
+    expect(i32Vals).toEqual([-1, 0, 1, 2147483647]);
+
+    const u8Raw = await reader.getSignal('u8_ch');
+    expect(Array.from(u8Raw)).toEqual([0, 127, 255, 42]);
+
+    const bf16Raw = await reader.getSignal('bf16_ch');
+    expect(bf16Raw.length).toBe(8);
+    expect(bf16Raw.readUInt16LE(0)).toBe(0x3f80);
+
+    await reader.close();
+  });
+});
+
+describe('W-SHARD golden reader: per_block_compressed.wshard', () => {
+  it('should decompress zstd blocks and validate CRC32C', async () => {
+    const filePath = goldenPath('per_block_compressed.wshard');
+    const obsEntry = readIndexEntryByName(filePath, 'signal/obs');
+    expect(Number(obsEntry.diskSize)).toBeLessThan(Number(obsEntry.origSize));
+
+    const reader = new WShardReader(filePath);
+    await reader.open();
+
+    expect(reader.episodeMeta?.episode_id).toBe('golden_compressed');
+    expect(reader.lengthT).toBe(100);
+
+    const obs = await reader.getSignalFloat32_2D('obs', 8);
+    expect(obs.length).toBe(100);
+    expect(obs[0].length).toBe(8);
+    for (let t = 0; t < 100; t++) {
+      for (let d = 0; d < 8; d++) {
+        expect(obs[t][d]).toBeCloseTo(1.25, 5);
       }
     }
 
-    // Read signals
-    const readSignals = await reader.getSignalFloat32_2D('state/pos', 2);
-    expect(readSignals.length).toBe(T);
-    for (let t = 0; t < T; t++) {
-      for (let d = 0; d < 2; d++) {
-        expect(readSignals[t][d]).toBeCloseTo(signals[t][d], 5);
-      }
-    }
+    const rewards = await reader.getReward();
+    expect(rewards.length).toBe(100);
+    expect(rewards[0]).toBeCloseTo(1.0, 5);
 
-    // Read reward
-    const readRewards = await reader.getReward();
-    expect(readRewards.length).toBe(T);
-    for (let t = 0; t < T; t++) {
-      expect(readRewards[t]).toBeCloseTo(rewards[t], 5);
-    }
+    await reader.close();
+  });
+});
 
-    // Read done
-    const readDone = await reader.getDone();
-    expect(readDone).toEqual(done);
+describe('W-SHARD golden reader: multimodal, latent actions, and omen/uncert/residual', () => {
+  it('should read multi-modal signals from multimodal.wshard', async () => {
+    const reader = new WShardReader(goldenPath('multimodal.wshard'));
+    await reader.open();
+
+    expect(reader.episodeMeta?.episode_id).toBe('golden_multimodal');
+    expect(reader.lengthT).toBe(5);
+    expect(reader.hasBlock('signal/obs/rgb')).toBe(true);
+    expect(reader.hasBlock('signal/obs/depth')).toBe(true);
+    expect(reader.hasBlock('signal/obs/proprioception')).toBe(true);
+
+    const rgb = await reader.getMultiModalSignal('obs', 'rgb');
+    expect(rgb.length).toBe(5 * 8 * 8 * 3);
+    expect(rgb[0]).toBe(0);
+    expect(rgb[255]).toBe(255);
+
+    const prop = await reader.getMultiModalSignalFloat32_2D('obs', 'proprioception', 7);
+    expect(prop.length).toBe(5);
+    expect(prop[0][1]).toBeCloseTo(0.1, 5);
 
     await reader.close();
   });
 
-  it('should write and read with compression', async () => {
-    const compressedFile = path.join(tmpDir, `wshard_compressed_${Date.now()}.wshard`);
-    const T = 200;
+  it('should read latent actions and codebook from latent_action.wshard', async () => {
+    const reader = new WShardReader(goldenPath('latent_action.wshard'));
+    await reader.open();
 
-    try {
-      // Create test data with repeated values so compression definitely kicks in.
-      const ticks = Array.from({ length: T }, (_, i) => i);
-      const actions = Array.from({ length: T }, () => [0, 0]);
-      const signals = Array.from({ length: T }, () => [0]);
-      const rewards = Array.from({ length: T }, () => 1.0);
-      const done = Array.from({ length: T }, (_, t) => t === T - 1);
+    expect(reader.episodeMeta?.episode_id).toBe('golden_latent_action');
+    expect(reader.lengthT).toBe(8);
+    expect(reader.hasBlock('omen/latent_action/genie3')).toBe(true);
+    expect(reader.hasBlock('omen/latent_action_codebook/genie3')).toBe(true);
 
-      // Write with LZ4 compression
-      const writer = new WShardWriter(compressedFile, { compression: 'lz4' });
-      writer
-        .setEpisode({
-          episode_id: 'compressed_001',
-          length_T: T,
-          timebase: { type: 'ticks' },
-        })
-        .addChannel({ id: 'obs', dtype: 'f32', shape: [1] })
-        .setTimeTicks(ticks)
-        .setActionFloat32_2D('main', actions)
-        .setSignalFloat32_2D('obs', signals)
-        .setReward(rewards)
-        .setDone(done);
+    const latent = await reader.getLatentActionFloat32_2D('genie3', 16);
+    expect(latent.length).toBe(8);
+    expect(latent[0].length).toBe(16);
+    expect(latent[0][5]).toBeCloseTo(0.05, 5);
 
-      await writer.write();
+    const codebook = await reader.getLatentActionCodebookInt32('genie3');
+    expect(codebook).toEqual([0, 1, 2, 3, 4, 5, 6, 7]);
 
-      const obsEntry = readIndexEntryByName(compressedFile, 'signal/obs');
-      const obsBytes = encodeFloat32_2D(signals);
-      expect(Number(obsEntry.diskSize)).toBeLessThan(Number(obsEntry.origSize));
-      expect(obsEntry.checksum).toBe(crc32C(obsBytes));
-
-      // Read back
-      const reader = new WShardReader(compressedFile);
-      await reader.open();
-
-      expect(reader.episodeMeta?.episode_id).toBe('compressed_001');
-      expect(reader.lengthT).toBe(T);
-
-      const readSignals = await reader.getSignalFloat32_2D('obs', 1);
-      expect(readSignals.length).toBe(T);
-      for (let t = 0; t < T; t++) {
-        expect(readSignals[t][0]).toBeCloseTo(signals[t][0], 5);
-      }
-
-      await reader.close();
-    } finally {
-      try {
-        fs.unlinkSync(compressedFile);
-      } catch {
-        // Ignore
-      }
-    }
-  });
-});
-
-describe('W-SHARD multi-modal + latent actions (Gap 2, 5)', () => {
-  it('should write and read multi-modal signals', async () => {
-    const testFile = path.join(os.tmpdir(), `wshard_mm_${Date.now()}.wshard`);
-    const T = 20;
-
-    try {
-      const ticks = Array.from({ length: T }, (_, i) => i);
-      const rgbData = Array.from({ length: T }, (_, t) => [t * 0.1, t * 0.2, t * 0.3]);
-      const propData = Array.from({ length: T }, (_, t) => [t * 0.01, t * 0.02]);
-      const actions = Array.from({ length: T }, (_, t) => [t * 0.1]);
-      const done = Array.from({ length: T }, (_, t) => t === T - 1);
-
-      const writer = new WShardWriter(testFile);
-      writer
-        .setEpisode({ episode_id: 'mm_001', length_T: T, timebase: { type: 'ticks' } })
-        .addChannel({ id: 'obs/rgb', dtype: 'f32', shape: [3], modality: 'rgb' })
-        .addChannel({ id: 'obs/proprioception', dtype: 'f32', shape: [2], modality: 'proprioception' })
-        .setTimeTicks(ticks)
-        .setMultiModalSignalFloat32_2D('obs', 'rgb', rgbData)
-        .setMultiModalSignalFloat32_2D('obs', 'proprioception', propData)
-        .setActionFloat32_2D('main', actions)
-        .setReward(Array.from({ length: T }, () => 0))
-        .setDone(done);
-
-      await writer.write();
-
-      const reader = new WShardReader(testFile);
-      await reader.open();
-
-      expect(reader.hasBlock('signal/obs/rgb')).toBe(true);
-      expect(reader.hasBlock('signal/obs/proprioception')).toBe(true);
-
-      const readRgb = await reader.getMultiModalSignalFloat32_2D('obs', 'rgb', 3);
-      expect(readRgb.length).toBe(T);
-      for (let t = 0; t < T; t++) {
-        expect(readRgb[t][0]).toBeCloseTo(rgbData[t][0], 5);
-        expect(readRgb[t][1]).toBeCloseTo(rgbData[t][1], 5);
-      }
-
-      await reader.close();
-    } finally {
-      try { fs.unlinkSync(testFile); } catch { /* ignore */ }
-    }
+    await reader.close();
   });
 
-  it('should write and read latent actions', async () => {
-    const testFile = path.join(os.tmpdir(), `wshard_latent_${Date.now()}.wshard`);
-    const T = 10;
-    const latentDim = 8;
+  it('should read omen, uncert, and residual blocks from omen_uncert.wshard', async () => {
+    const reader = new WShardReader(goldenPath('omen_uncert.wshard'));
+    await reader.open();
 
-    try {
-      const ticks = Array.from({ length: T }, (_, i) => i);
-      const signals = Array.from({ length: T }, (_, t) => [t * 0.1]);
-      const actions = Array.from({ length: T }, (_, t) => [t * 0.1]);
-      const done = Array.from({ length: T }, (_, t) => t === T - 1);
+    expect(reader.episodeMeta?.episode_id).toBe('golden_omen_uncert');
+    expect(reader.lengthT).toBe(10);
 
-      const latentData = Array.from({ length: T }, (_, t) =>
-        Array.from({ length: latentDim }, (_, d) => t * 0.01 + d * 0.1)
-      );
-      const codebookData = Array.from({ length: T }, (_, t) => t % 256);
+    const omen = await reader.getOmenFloat32_2D('joint_pos', 'dreamer', 3);
+    expect(omen.length).toBe(10);
+    expect(omen[0][0]).toBeCloseTo(0.01, 5);
 
-      const writer = new WShardWriter(testFile);
-      writer
-        .setEpisode({ episode_id: 'latent_001', length_T: T, timebase: { type: 'ticks' } })
-        .addChannel({ id: 'obs', dtype: 'f32', shape: [1] })
-        .setTimeTicks(ticks)
-        .setSignalFloat32_2D('obs', signals)
-        .setActionFloat32_2D('main', actions)
-        .setLatentActionFloat32_2D('genie3', latentData)
-        .setLatentActionCodebookInt32('genie3', codebookData)
-        .setReward(Array.from({ length: T }, () => 0))
-        .setDone(done);
+    const uncert = await reader.getUncertFloat32('joint_pos', 'dreamer', 'variance');
+    expect(uncert.length).toBe(30);
+    expect(uncert[0]).toBeCloseTo(0.05, 5);
 
-      await writer.write();
+    const packed = await reader.getResidualSign2ndDiff('joint_pos');
+    expect(packed.length).toBe(2);
 
-      const reader = new WShardReader(testFile);
-      await reader.open();
+    const unpacked = await reader.getResidualSign2ndDiffUnpacked('joint_pos');
+    expect(unpacked.length).toBe(10);
+    expect(unpacked[0]).toBe(0);
+    expect(unpacked[9]).toBe(0);
 
-      expect(reader.hasBlock('omen/latent_action/genie3')).toBe(true);
-      expect(reader.hasBlock('omen/latent_action_codebook/genie3')).toBe(true);
-
-      const readLatent = await reader.getLatentActionFloat32_2D('genie3', latentDim);
-      expect(readLatent.length).toBe(T);
-      expect(readLatent[0].length).toBe(latentDim);
-      for (let d = 0; d < latentDim; d++) {
-        expect(readLatent[0][d]).toBeCloseTo(latentData[0][d], 5);
-      }
-
-      const readCb = await reader.getLatentActionCodebookInt32('genie3');
-      expect(readCb).toEqual(codebookData);
-
-      await reader.close();
-    } finally {
-      try { fs.unlinkSync(testFile); } catch { /* ignore */ }
-    }
-  });
-});
-
-describe('W-SHARD chunked episode metadata (Gap 1)', () => {
-  it('should preserve chunk fields through write/read', async () => {
-    const testFile = path.join(os.tmpdir(), `wshard_chunk_${Date.now()}.wshard`);
-    const T = 20;
-
-    try {
-      const ticks = Array.from({ length: T }, (_, i) => i);
-      const signals = Array.from({ length: T }, (_, t) => [t * 0.1]);
-      const actions = Array.from({ length: T }, (_, t) => [t * 0.1]);
-      const done = Array.from({ length: T }, (_, t) => t === T - 1);
-
-      const writer = new WShardWriter(testFile);
-      writer
-        .setEpisode({
-          episode_id: 'chunked_001',
-          length_T: T,
-          timebase: { type: 'ticks' },
-          chunk_index: 2,
-          total_chunks: 10,
-          timestep_range: [40, 59],
-        })
-        .addChannel({ id: 'obs', dtype: 'f32', shape: [1] })
-        .setTimeTicks(ticks)
-        .setSignalFloat32_2D('obs', signals)
-        .setActionFloat32_2D('main', actions)
-        .setReward(Array.from({ length: T }, () => 0))
-        .setDone(done);
-
-      await writer.write();
-
-      const reader = new WShardReader(testFile);
-      await reader.open();
-
-      expect(reader.episodeMeta?.chunk_index).toBe(2);
-      expect(reader.episodeMeta?.total_chunks).toBe(10);
-      expect(reader.episodeMeta?.timestep_range).toEqual([40, 59]);
-
-      await reader.close();
-    } finally {
-      try { fs.unlinkSync(testFile); } catch { /* ignore */ }
-    }
-  });
-});
-
-describe('W-SHARD stream writer (Gap 4)', () => {
-  it('should stream-write and read with standard reader', async () => {
-    const { WShardStreamWriter } = await import('../src/stream-writer.js');
-    const testFile = path.join(os.tmpdir(), `wshard_stream_${Date.now()}.wshard`);
-    const T = 50;
-
-    try {
-      const channelDefs = [{ name: 'obs', dtype: 'f32' as const, shape: [2] }];
-      const writer = new WShardStreamWriter(testFile, 'stream_001', channelDefs);
-      writer.beginEpisode('TestEnv');
-
-      for (let t = 0; t < T; t++) {
-        const obs = encodeFloat32([t * 0.1, t * 0.2]);
-        const act = encodeFloat32([0.0, 0.0]);
-        writer.writeTimestep(t, { obs }, { obs: act }, t * 0.01, t === T - 1);
-      }
-
-      const totalBytes = writer.endEpisode();
-      expect(totalBytes).toBeGreaterThan(0);
-      expect(writer.isFinalized).toBe(true);
-
-      // Read back with standard reader
-      const reader = new WShardReader(testFile);
-      await reader.open();
-
-      expect(reader.episodeMeta?.episode_id).toBe('stream_001');
-      expect(reader.episodeMeta?.length_T).toBe(T);
-      expect(reader.hasBlock('signal/obs')).toBe(true);
-      expect(reader.hasBlock('reward')).toBe(true);
-
-      const readSignals = await reader.getSignalFloat32_2D('obs', 2);
-      expect(readSignals.length).toBe(T);
-      expect(readSignals[0][0]).toBeCloseTo(0.0, 5);
-      expect(readSignals[1][0]).toBeCloseTo(0.1, 5);
-
-      await reader.close();
-    } finally {
-      try { fs.unlinkSync(testFile); } catch { /* ignore */ }
-    }
-  });
-});
-
-describe('W-SHARD residual encoding', () => {
-  it('should compute and pack sign2nddiff residuals', async () => {
-    const testFile = path.join(os.tmpdir(), `wshard_residual_${Date.now()}.wshard`);
-    const T = 50;
-
-    try {
-      // Create signal with curvature changes
-      const signal = Array.from({ length: T }, (_, t) => Math.sin(t * 0.2));
-      const actions = Array.from({ length: T }, (_, t) => [t * 0.1]);
-      const ticks = Array.from({ length: T }, (_, i) => i);
-      const done = Array.from({ length: T }, (_, t) => t === T - 1);
-
-      const writer = new WShardWriter(testFile);
-      writer
-        .setEpisode({ episode_id: 'residual_001', length_T: T, timebase: { type: 'ticks' } })
-        .addChannel({ id: 'x', dtype: 'f32', shape: [] })
-        .setTimeTicks(ticks)
-        .setActionFloat32_2D('main', actions)
-        .setSignalFloat32('x', signal)
-        .computeAndSetResidual('x', signal)
-        .setReward(Array.from({ length: T }, () => 0))
-        .setDone(done);
-
-      await writer.write();
-
-      // Read and verify
-      const reader = new WShardReader(testFile);
-      await reader.open();
-
-      const packed = await reader.getResidualSign2ndDiff('x');
-      expect(packed.length).toBeGreaterThan(0);
-
-      const unpacked = await reader.getResidualSign2ndDiffUnpacked('x');
-      expect(unpacked.length).toBe(T);
-      // Edge samples should be 0
-      expect(unpacked[0]).toBe(0);
-      expect(unpacked[T - 1]).toBe(0);
-
-      await reader.close();
-    } finally {
-      try {
-        fs.unlinkSync(testFile);
-      } catch {
-        // Ignore
-      }
-    }
+    await reader.close();
   });
 });

@@ -8,8 +8,6 @@
 4. [Cross-Language Interop — One Format, Three Runtimes](#4-cross-language-interop--one-format-three-runtimes)
 5. [DeepData Bridge — Similarity Search Over Episodes](#5-deepdata-bridge--similarity-search-over-episodes)
 
-For internal positioning notes see [`../notes/MARKETING_BRIEF.md`](../notes/MARKETING_BRIEF.md). They are not part of the published spec — they are kept for context, not as claims.
-
 ---
 
 ## 1. What WShard Is

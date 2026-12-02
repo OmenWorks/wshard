@@ -1,13 +1,13 @@
-# W-SHARD TypeScript Implementation
+# W-SHARD TypeScript Reader
 
-TypeScript implementation of the W-SHARD (World-Model Episode Shard) format for action-conditioned world modeling.
+Read-only TypeScript/JavaScript reader for the W-SHARD (World-Model Episode Shard) format.
 
 ## Features
 
-- Full Shard format support (role=0x05)
-- LZ4 block compression (zstd via deflate fallback)
-- Sign2ndDiff residual encoding
-- Cross-language compatible with Go and Python implementations
+- Full Shard v2 reader support (role=0x05)
+- Zstd (`@bokuweb/zstd-wasm`) and LZ4 block decompression
+- Sign2ndDiff residual unpacking
+- Cross-language compatible with Go and Python writers
 - TypeScript-first with full type definitions
 
 ## Installation
@@ -24,41 +24,12 @@ Then depend on it by path (`"@wshard/core": "file:../wshard/js"`) or import from
 
 ## Usage
 
-### Writing W-SHARD files
-
-```typescript
-import { WShardWriter } from '@wshard/core';
-
-const writer = new WShardWriter('episode.wshard', { compression: 'lz4' });
-
-writer
-  .setEpisode({
-    episode_id: 'ep_001',
-    length_t: 100,
-    source: 'simulation',
-    env_id: 'MyEnv-v0',
-    timebase: 'ticks',
-    action_space: 'continuous',
-  })
-  .addChannel({
-    id: 'state/pos',
-    dtype: 'f32',
-    shape: [3],
-    unit: 'meters',
-  })
-  .setTimeTicks(ticks)
-  .setActionFloat32_2D('main', actions)
-  .setSignalFloat32_2D('state/pos', positions)
-  .setReward(rewards)
-  .setDone(doneFlags);
-
-await writer.write();
-```
-
 ### Reading W-SHARD files
 
 ```typescript
-import { WShardReader } from '@wshard/core';
+import { WShardReader, initZstd } from '@wshard/core';
+
+await initZstd();
 
 const reader = new WShardReader('episode.wshard');
 await reader.open();

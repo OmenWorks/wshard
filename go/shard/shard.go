@@ -90,9 +90,7 @@
 // # See Also
 //
 //   - shard_format.go: v2 implementation
-//   - mosh.go: MoSH-specific wrapper for model weights
-//   - tensor_v1.go: TensorV1 encoding for entry data
-//   - schema.go: Optional schema validation
+//   - wshard.go: W-SHARD episode implementation
 package shard
 
 import (
