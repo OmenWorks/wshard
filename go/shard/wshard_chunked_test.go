@@ -609,4 +609,149 @@ func TestValidateChunkChainFailsClosedOnTamperSwapAndStrippedProvenance(t *testi
 			t.Fatal("expected ValidateChunkChain to reject '../' path traversal URI")
 		}
 	})
+
+	// Case 5: Symlink escape inside manifest directory pointing outside MUST be rejected!
+	t.Run("symlink_escape_uri", func(t *testing.T) {
+		root := t.TempDir()
+		insideDir := filepath.Join(root, "inside")
+		outsideDir := filepath.Join(root, "outside")
+		if err := os.MkdirAll(insideDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(outsideDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		// Write a valid sealed episode outside the manifest directory.
+		secretPath := filepath.Join(outsideDir, "secret.wshard")
+		secretEp := &WShardEpisode{
+			ID:       "secret_ep",
+			EnvID:    "outside",
+			LengthT:  4,
+			Timebase: WShardTimebase{Type: "ticks", TickHz: 20},
+			Observations: map[string]*WShardChannel{
+				"s": {Name: "s", DType: "f32", Shape: []int{1}, Data: make([]byte, 4*4)},
+			},
+			Provenance: &WShardProvenance{FirstSeq: 0, LastSeq: 3},
+		}
+		if err := CreateWShard(secretPath, secretEp); err != nil {
+			t.Fatal(err)
+		}
+		secretID, err := VerifyIdentity(secretPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		secretRaw, err := os.ReadFile(secretPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		secretSHA := sha256.Sum256(secretRaw)
+
+		// Create symlink inside/link.wshard -> ../outside/secret.wshard
+		linkPath := filepath.Join(insideDir, "link.wshard")
+		if err := os.Symlink(filepath.Join("..", "outside", "secret.wshard"), linkPath); err != nil {
+			t.Fatalf("os.Symlink: %v", err)
+		}
+
+		mp, _, man := makeRun(insideDir, "run-symlink")
+		man.Chunks = man.Chunks[:1]
+		man.TotalChunks = 1
+		man.TotalTimesteps = 4
+		man.Chunks[0] = ChunkEntry{
+			ChunkIndex:    0,
+			URI:           "link.wshard",
+			SHA256:        hex.EncodeToString(secretSHA[:]),
+			Identity:      secretID,
+			TimestepRange: [2]int{0, 3},
+			LengthT:       4,
+			TotalChunks:   1,
+		}
+		rewriteManifestShardHelper(t, mp, man)
+
+		reader := NewChunkedEpisodeReader(mp)
+		if _, err := reader.LoadChunk(0); err == nil || !strings.Contains(err.Error(), "escapes manifest directory") {
+			t.Fatalf("expected LoadChunk(0) to reject symlink escape, got: %v", err)
+		}
+		if err := reader.IterChunks(func(*WShardEpisode) error { return nil }); err == nil || !strings.Contains(err.Error(), "escapes manifest directory") {
+			t.Fatalf("expected IterChunks to reject symlink escape, got: %v", err)
+		}
+		if err := ValidateChunkChain(mp); err == nil || !strings.Contains(err.Error(), "escapes manifest directory") {
+			t.Fatalf("expected ValidateChunkChain to reject symlink escape, got: %v", err)
+		}
+
+		// Dot URI "." must also be rejected cleanly.
+		man.Chunks[0].URI = "."
+		rewriteManifestShardHelper(t, mp, man)
+		if err := ValidateChunkChain(mp); err == nil || !strings.Contains(err.Error(), "escapes manifest directory") {
+			t.Fatalf("expected ValidateChunkChain to reject '.' URI, got: %v", err)
+		}
+	})
+}
+
+func TestChunkSizeOneTimestepRangeZeroRoundtrip(t *testing.T) {
+	dir := t.TempDir()
+	ep := &WShardEpisode{
+		ID:       "cs1-ep",
+		EnvID:    "cs1-env",
+		LengthT:  2,
+		Timebase: WShardTimebase{Type: "ticks", TickHz: 30},
+		Observations: map[string]*WShardChannel{
+			"s": {Name: "s", DType: "f32", Shape: []int{1}, Data: []byte{0, 0, 128, 63, 0, 0, 0, 64}},
+		},
+		// Provenance nil: WriteEpisodeChunked attaches {first_seq, last_seq} on every chunk including chunk 0.
+	}
+
+	w := NewChunkedEpisodeWriter(dir, "cs1-ep", 1)
+	paths, err := w.WriteEpisodeChunked(ep)
+	if err != nil {
+		t.Fatalf("WriteEpisodeChunked(chunkSize=1): %v", err)
+	}
+	if len(paths) != 2 {
+		t.Fatalf("len(paths) = %d, want 2", len(paths))
+	}
+	mp, err := w.FinalizeManifest()
+	if err != nil {
+		t.Fatalf("FinalizeManifest: %v", err)
+	}
+	if err := ValidateChunkChain(mp); err != nil {
+		t.Fatalf("ValidateChunkChain: %v", err)
+	}
+
+	// Verify chunk 0 explicitly writes "timestep_range":[0,0] in meta/episode
+	r0, err := OpenShard(paths[0])
+	if err != nil {
+		t.Fatalf("OpenShard(chunk0): %v", err)
+	}
+	epRaw0, err := r0.ReadEntryByName("meta/episode")
+	r0.Close()
+	if err != nil {
+		t.Fatalf("read meta/episode: %v", err)
+	}
+	if !strings.Contains(string(epRaw0), `"timestep_range":[0,0]`) {
+		t.Fatalf("chunk 0 meta/episode missing \"timestep_range\":[0,0]: %s", epRaw0)
+	}
+
+	// OpenWShard -> CreateWShard resave of chunk 0 MUST preserve exact 64-hex identity!
+	origID, err := VerifyIdentity(paths[0])
+	if err != nil {
+		t.Fatalf("VerifyIdentity(chunk0): %v", err)
+	}
+	loaded0, err := OpenWShard(paths[0])
+	if err != nil {
+		t.Fatalf("OpenWShard(chunk0): %v", err)
+	}
+	if loaded0.Provenance == nil || loaded0.Provenance.FirstSeq != 0 || loaded0.Provenance.LastSeq != 0 {
+		t.Fatalf("chunk 0 provenance = %+v, want FirstSeq=0 LastSeq=0", loaded0.Provenance)
+	}
+	resavedPath := filepath.Join(t.TempDir(), "chunk0_resaved.wshard")
+	if err := CreateWShard(resavedPath, loaded0); err != nil {
+		t.Fatalf("CreateWShard(resaved): %v", err)
+	}
+	resavedID, err := VerifyIdentity(resavedPath)
+	if err != nil {
+		t.Fatalf("VerifyIdentity(resaved): %v", err)
+	}
+	if resavedID != origID {
+		t.Fatalf("chunk 0 resave identity mismatch: got %s, want %s", resavedID, origID)
+	}
 }

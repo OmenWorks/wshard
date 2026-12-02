@@ -1,15 +1,16 @@
-// canonjson.go — RFC 8785 / glyph SPEC-CANON (§1–§4) canonical JSON encoder.
+// canonjson.go — glyph SPEC-CANON (with RFC 8785 §3.2.2.2 string escaping)
+// canonical JSON encoder.
 //
 // Every metadata block (meta/wshard, meta/episode, meta/channels,
 // meta/provenance, meta/identity, meta/manifest, event/*) is hashed into
 // meta/identity or manifest seals, so Go and Python must emit identical bytes
-// for identical logical values. Go's encoding/json diverges from RFC 8785 /
-// glyph canon_json on:
+// for identical logical values. Go's encoding/json diverges from glyph
+// SPEC-CANON (with RFC 8785 §3.2.2.2 string escaping) on:
 //
 //   - HTML characters (<, >, &): encoding/json escapes to \u003c etc.; canon writes raw
 //   - U+2028 / U+2029: encoding/json escapes; canon writes raw UTF-8
 //   - Backspace, formfeed: encoding/json writes \u0008 / \u000c; canon writes \b / \f
-//   - Invalid UTF-8: encoding/json substitutes U+FFFD; canon passes bytes through
+//   - Invalid UTF-8: encoding/json substitutes U+FFFD; canon rejects invalid UTF-8
 //   - Integers past ±(2^53-1): canon rejects rather than silently collapsing to float64
 package shard
 
@@ -17,11 +18,13 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"reflect"
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 const maxCanonDepth = 1000
@@ -31,15 +34,15 @@ var (
 	jsonRawMessageType = reflect.TypeOf(json.RawMessage(nil))
 )
 
-// MarshalCanonJSON serializes v to canonical JSON bytes per RFC 8785 / glyph
-// SPEC-CANON §1–§4:
+// MarshalCanonJSON serializes v to canonical JSON bytes per glyph SPEC-CANON
+// (with RFC 8785 §3.2.2.2 string escaping):
 //   - Object keys sorted strictly by UTF-8 byte order, zero insignificant whitespace.
 //   - Integers validated against ±(2^53 - 1) (±9007199254740991).
 //   - Finite floats only (NaN/Inf rejected); integer-valued floats within safe
 //     integer range render without ".0" (e.g. 30.0 -> 30, -0.0 -> 0), matching
 //     Python's glyph.canon_json(from_json_loose(...)).
-//   - Strings escaped per RFC 8785 §3.2.2.2 (raw <, >, &, U+2028, U+2029;
-//     short escapes \" \\ \b \f \n \r \t; \u00xx for other C0 controls).
+//   - Valid UTF-8 strings only, escaped per RFC 8785 §3.2.2.2 (raw <, >, &,
+//     U+2028, U+2029; short escapes \" \\ \b \f \n \r \t; \u00xx for other C0 controls).
 func MarshalCanonJSON(v any) ([]byte, error) {
 	var b bytes.Buffer
 	if err := writeCanonValue(&b, reflect.ValueOf(v), 0); err != nil {
@@ -75,13 +78,11 @@ func writeCanonValue(b *bytes.Buffer, rv reflect.Value, depth int) error {
 			b.WriteString("null")
 			return nil
 		}
-		dec := json.NewDecoder(bytes.NewReader(rv.Bytes()))
-		dec.UseNumber()
-		var parsed any
-		if err := dec.Decode(&parsed); err != nil {
-			return fmt.Errorf("canonjson: invalid RawMessage: %w", err)
+		parsed, err := decodeStrictRawMessage(rv.Bytes(), depth)
+		if err != nil {
+			return err
 		}
-		return writeCanonValue(b, reflect.ValueOf(parsed), depth+1)
+		return writeCanonValue(b, reflect.ValueOf(parsed), depth)
 	}
 
 	switch rv.Kind() {
@@ -127,8 +128,7 @@ func writeCanonValue(b *bytes.Buffer, rv reflect.Value, depth int) error {
 		return writeCanonFloat64(b, rv.Float())
 
 	case reflect.String:
-		writeCanonString(b, rv.String())
-		return nil
+		return writeCanonString(b, rv.String())
 
 	case reflect.Slice:
 		if rv.IsNil() {
@@ -168,7 +168,9 @@ func writeCanonValue(b *bytes.Buffer, rv reflect.Value, depth int) error {
 			if i > 0 {
 				b.WriteByte(',')
 			}
-			writeCanonString(b, e.key)
+			if err := writeCanonString(b, e.key); err != nil {
+				return err
+			}
 			b.WriteByte(':')
 			if err := writeCanonValue(b, e.val, depth+1); err != nil {
 				return err
@@ -195,7 +197,9 @@ func writeCanonValue(b *bytes.Buffer, rv reflect.Value, depth int) error {
 			if i > 0 {
 				b.WriteByte(',')
 			}
-			writeCanonString(b, f.key)
+			if err := writeCanonString(b, f.key); err != nil {
+				return err
+			}
 			b.WriteByte(':')
 			if err := writeCanonValue(b, f.val, depth+1); err != nil {
 				return err
@@ -360,10 +364,89 @@ func writeCanonJSONNumber(b *bytes.Buffer, raw string) error {
 	return writeCanonFloat64(b, f)
 }
 
-// writeCanonString escapes per RFC 8785 §3.2.2.2, matching glyph's
-// writeJSONString byte for byte: short forms for " \ \b \f \n \r \t, \u00xx
-// for the other C0 controls, every other byte raw.
-func writeCanonString(b *bytes.Buffer, s string) {
+func decodeStrictRawMessage(raw []byte, depth int) (any, error) {
+	if !utf8.Valid(raw) {
+		return nil, fmt.Errorf("canonjson: RawMessage contains invalid UTF-8")
+	}
+	if !json.Valid(raw) {
+		return nil, fmt.Errorf("canonjson: invalid RawMessage JSON")
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	val, err := parseStrictJSONValue(dec, depth)
+	if err != nil {
+		return nil, err
+	}
+	if extra, err := dec.Token(); err != io.EOF {
+		return nil, fmt.Errorf("canonjson: trailing data in RawMessage: %v (%v)", extra, err)
+	}
+	return val, nil
+}
+
+func parseStrictJSONValue(dec *json.Decoder, depth int) (any, error) {
+	if depth > maxCanonDepth {
+		return nil, fmt.Errorf("canonjson: nesting depth exceeds %d", maxCanonDepth)
+	}
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, fmt.Errorf("canonjson: invalid RawMessage: %w", err)
+	}
+	if delim, ok := tok.(json.Delim); ok {
+		switch delim {
+		case '{':
+			seen := make(map[string]struct{})
+			obj := make(map[string]any)
+			for dec.More() {
+				ktok, err := dec.Token()
+				if err != nil {
+					return nil, fmt.Errorf("canonjson: invalid object key in RawMessage: %w", err)
+				}
+				key, ok := ktok.(string)
+				if !ok {
+					return nil, fmt.Errorf("canonjson: non-string object key in RawMessage")
+				}
+				if _, dup := seen[key]; dup {
+					return nil, fmt.Errorf("canonjson: duplicate object key %q in RawMessage", key)
+				}
+				seen[key] = struct{}{}
+				val, err := parseStrictJSONValue(dec, depth+1)
+				if err != nil {
+					return nil, err
+				}
+				obj[key] = val
+			}
+			if end, err := dec.Token(); err != nil || end != json.Delim('}') {
+				return nil, fmt.Errorf("canonjson: expected '}' in RawMessage")
+			}
+			return obj, nil
+		case '[':
+			arr := make([]any, 0)
+			for dec.More() {
+				val, err := parseStrictJSONValue(dec, depth+1)
+				if err != nil {
+					return nil, err
+				}
+				arr = append(arr, val)
+			}
+			if end, err := dec.Token(); err != nil || end != json.Delim(']') {
+				return nil, fmt.Errorf("canonjson: expected ']' in RawMessage")
+			}
+			return arr, nil
+		default:
+			return nil, fmt.Errorf("canonjson: unexpected delimiter %q in RawMessage", delim)
+		}
+	}
+	return tok, nil
+}
+
+// writeCanonString validates UTF-8 and escapes per glyph SPEC-CANON (with
+// RFC 8785 §3.2.2.2 string escaping), matching glyph's writeJSONString byte
+// for byte: short forms for " \ \b \f \n \r \t, \u00xx for the other C0
+// controls, every other valid UTF-8 byte raw.
+func writeCanonString(b *bytes.Buffer, s string) error {
+	if !utf8.ValidString(s) {
+		return fmt.Errorf("canonjson: invalid UTF-8 string")
+	}
 	b.WriteByte('"')
 	for i := 0; i < len(s); i++ {
 		c := s[i]
@@ -391,12 +474,13 @@ func writeCanonString(b *bytes.Buffer, s string) {
 		}
 	}
 	b.WriteByte('"')
+	return nil
 }
 
 // writeCanonStringMap writes m as a JSON object with keys sorted by UTF-8
 // bytes, which for Go strings is plain < . No duplicate check: a Go map cannot
 // hold one.
-func writeCanonStringMap(b *bytes.Buffer, m map[string]string) {
+func writeCanonStringMap(b *bytes.Buffer, m map[string]string) error {
 	keys := make([]string, 0, len(m))
 	for k := range m {
 		keys = append(keys, k)
@@ -408,9 +492,14 @@ func writeCanonStringMap(b *bytes.Buffer, m map[string]string) {
 		if i > 0 {
 			b.WriteByte(',')
 		}
-		writeCanonString(b, k)
+		if err := writeCanonString(b, k); err != nil {
+			return err
+		}
 		b.WriteByte(':')
-		writeCanonString(b, m[k])
+		if err := writeCanonString(b, m[k]); err != nil {
+			return err
+		}
 	}
 	b.WriteByte('}')
+	return nil
 }
