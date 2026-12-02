@@ -1,17 +1,21 @@
 /**
  * W-SHARD compression support.
  *
- * Supports zstd and LZ4 compression matching Go/Python implementations.
- * - Zstd: Uses @bokuweb/zstd-wasm for true zstd compression/decompression
- * - LZ4: Native JavaScript implementation matching Go's block format
- * - Deflate fallback: Uses fflate when zstd is unavailable
+ * Supports zstd and LZ4 compression matching Go/Python implementations:
+ * - Zstd: Uses @bokuweb/zstd-wasm (auto-initialized by WShardReader.open / openBuffer / decompressAsync)
+ * - LZ4: Hardened native JavaScript/TypeScript block codec matching Go's pierrec/lz4/v4
  */
 
-import * as fflate from 'fflate';
+import {
+  allocBytes,
+  toBufferView,
+  toUint8Array,
+  CONTENT_TYPE_VIDEO,
+  MAX_DECOMPRESS_SIZE,
+} from './types.js';
 import type { CompressionType, CompressionLevel } from './types.js';
 
 // Zstd WASM module state
-// Using @bokuweb/zstd-wasm which provides full compress + decompress support
 let zstdModule: {
   compress: (data: Uint8Array, level?: number) => Uint8Array;
   decompress: (data: Uint8Array) => Uint8Array;
@@ -21,44 +25,56 @@ let zstdInitPromise: Promise<void> | null = null;
 
 /**
  * Initialize the Zstd WASM module.
- * Call this before using Zstd compression for best performance.
- * If not called, initialization happens automatically on first use.
+ * Idempotent and safe to call concurrently; also invoked automatically by
+ * `WShardReader.open()`, `WShardReader.openBuffer()`, and `decompressBlockAsync()`.
  */
-export async function initZstd(): Promise<void> {
-  if (zstdInitialized) return;
-  
+export async function initZstd(wasmPath?: string): Promise<void> {
+  if (zstdInitialized && zstdModule !== null) {
+    return;
+  }
   if (zstdInitPromise) {
     return zstdInitPromise;
   }
-  
+
   zstdInitPromise = (async () => {
     try {
       const zstd = await import('@bokuweb/zstd-wasm');
-      await zstd.init();
+      if (wasmPath !== undefined) {
+        await (zstd.init as (path?: string) => Promise<void>)(wasmPath);
+      } else {
+        await zstd.init();
+      }
       zstdModule = {
         compress: zstd.compress,
         decompress: zstd.decompress,
       };
       zstdInitialized = true;
     } catch (e) {
-      // zstd-wasm not available, will fall back to deflate
-      console.warn('@bokuweb/zstd-wasm not available, falling back to deflate for zstd mode:', e);
-      zstdInitialized = true;
+      zstdInitPromise = null;
+      throw new Error(`Failed to initialize @bokuweb/zstd-wasm: ${e}`);
     }
   })();
-  
+
   return zstdInitPromise;
 }
 
 /**
- * Check if true Zstd support is available.
+ * Check if Zstd WASM support is currently initialized and available.
  */
 export function hasZstdSupport(): boolean {
   return zstdModule !== null;
 }
 
+function validateDecompressSize(origSize: number, codec: string): void {
+  if (!Number.isInteger(origSize) || origSize < 0 || origSize > MAX_DECOMPRESS_SIZE) {
+    throw new Error(
+      `${codec} decompress: origSize ${origSize} out of bounds [0, ${MAX_DECOMPRESS_SIZE}]`
+    );
+  }
+}
+
 /**
- * Compressor handles block compression.
+ * Compressor handles block compression and decompression.
  */
 export class Compressor {
   readonly type: CompressionType;
@@ -71,11 +87,11 @@ export class Compressor {
 
   /**
    * Compress data synchronously.
-   * Note: For zstd, call initZstd() first for best performance.
+   * For zstd, ensure `await initZstd()` has been called or use `compressAsync()`.
    */
-  compress(data: Buffer): Buffer {
-    if (this.type === 'none' || data.length === 0) {
-      return data;
+  compress(data: Uint8Array): Buffer {
+    if (this.type === 'none' || data.byteLength === 0) {
+      return toBufferView(data);
     }
 
     switch (this.type) {
@@ -84,19 +100,19 @@ export class Compressor {
       case 'lz4':
         return this.compressLz4(data);
       default:
-        return data;
+        return toBufferView(data);
     }
   }
 
   /**
-   * Compress data asynchronously (recommended for zstd).
+   * Compress data asynchronously (auto-initializes zstd if needed).
    */
-  async compressAsync(data: Buffer): Promise<Buffer> {
-    if (this.type === 'none' || data.length === 0) {
-      return data;
+  async compressAsync(data: Uint8Array): Promise<Buffer> {
+    if (this.type === 'none' || data.byteLength === 0) {
+      return toBufferView(data);
     }
 
-    if (this.type === 'zstd' && !zstdInitialized) {
+    if (this.type === 'zstd' && !hasZstdSupport()) {
       await initZstd();
     }
 
@@ -105,10 +121,16 @@ export class Compressor {
 
   /**
    * Decompress data synchronously.
+   * For zstd, ensure `await initZstd()` has been called or use `decompressAsync()`.
    */
-  decompress(data: Buffer, origSize: number): Buffer {
-    if (this.type === 'none' || data.length === 0) {
-      return data;
+  decompress(data: Uint8Array, origSize: number): Buffer {
+    validateDecompressSize(origSize, this.type.toUpperCase());
+
+    if (this.type === 'none') {
+      return toBufferView(data);
+    }
+    if (origSize === 0 && data.byteLength === 0) {
+      return allocBytes(0);
     }
 
     switch (this.type) {
@@ -117,67 +139,81 @@ export class Compressor {
       case 'lz4':
         return this.decompressLz4(data, origSize);
       default:
-        return data;
+        return toBufferView(data);
     }
   }
 
   /**
-   * Decompress data asynchronously (recommended for zstd).
+   * Decompress data asynchronously (auto-initializes zstd if needed).
    */
-  async decompressAsync(data: Buffer, origSize: number): Promise<Buffer> {
-    if (this.type === 'none' || data.length === 0) {
-      return data;
+  async decompressAsync(data: Uint8Array, origSize: number): Promise<Buffer> {
+    validateDecompressSize(origSize, this.type.toUpperCase());
+
+    if (this.type === 'none') {
+      return toBufferView(data);
+    }
+    if (origSize === 0 && data.byteLength === 0) {
+      return allocBytes(0);
     }
 
-    if (this.type === 'zstd' && !zstdInitialized) {
+    if (this.type === 'zstd' && !hasZstdSupport()) {
       await initZstd();
     }
 
     return this.decompress(data, origSize);
   }
 
-  private compressZstd(data: Buffer): Buffer {
-    // Require true zstd — no silent deflate fallback on write path
-    if (zstdModule) {
-      const level = this.getZstdLevel();
-      const compressed = zstdModule.compress(new Uint8Array(data), level);
-      return Buffer.from(compressed);
+  private compressZstd(data: Uint8Array): Buffer {
+    if (!zstdModule) {
+      throw new Error(
+        'Zstd compression requested but @bokuweb/zstd-wasm not initialized. ' +
+        'Call await initZstd() or use compressAsync().'
+      );
     }
-
-    throw new Error(
-      'Zstd compression requested but @bokuweb/zstd-wasm not initialized. ' +
-      'Call initZstd() before writing zstd-compressed data.'
-    );
+    const level = this.getZstdLevel();
+    const u8 = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+    const compressed = zstdModule.compress(u8, level);
+    const out = allocBytes(compressed.byteLength);
+    out.set(compressed);
+    return out;
   }
 
-  private decompressZstd(data: Buffer, origSize: number): Buffer {
-    // Try true zstd first via @bokuweb/zstd-wasm
-    if (zstdModule) {
-      try {
-        const decompressed = zstdModule.decompress(new Uint8Array(data));
-        return Buffer.from(decompressed);
-      } catch (e) {
-        // Data might be deflate-compressed (fallback mode), try that
-      }
+  private decompressZstd(data: Uint8Array, origSize: number): Buffer {
+    if (!zstdModule) {
+      throw new Error(
+        'Zstd decompression requested before @bokuweb/zstd-wasm initialization. ' +
+        'Call await initZstd() or use WShardReader.open() / decompressAsync().'
+      );
     }
 
-    // Fallback to deflate decompression
+    if (data.byteLength === 0) {
+      throw new Error(`Zstd decompress: empty input for expected origSize ${origSize}`);
+    }
+
+    let decompressed: Uint8Array;
     try {
-      const decompressed = fflate.inflateSync(new Uint8Array(data));
-      return Buffer.from(decompressed);
+      const u8 = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+      decompressed = zstdModule.decompress(u8);
     } catch (e) {
       throw new Error(`Failed to decompress zstd data: ${e}`);
     }
+
+    if (decompressed.byteLength !== origSize) {
+      throw new Error(
+        `Zstd decompressed size mismatch: got ${decompressed.byteLength}, expected ${origSize}`
+      );
+    }
+
+    const out = allocBytes(decompressed.byteLength);
+    out.set(decompressed);
+    return out;
   }
 
-  private compressLz4(data: Buffer): Buffer {
-    // LZ4 block compression
-    // Use simple implementation matching Go's block format
+  private compressLz4(data: Uint8Array): Buffer {
     return lz4CompressBlock(data);
   }
 
-  private decompressLz4(data: Buffer, origSize: number): Buffer {
-    // LZ4 block decompression
+  private decompressLz4(data: Uint8Array, origSize: number): Buffer {
     return lz4DecompressBlock(data, origSize);
   }
 
@@ -186,28 +222,14 @@ export class Compressor {
       case 'fastest':
         return 1;
       case 'best':
-        return 19; // Zstd max level
+        return 19;
       default:
-        return 3; // Default zstd level
+        return 3;
     }
   }
 
-  private getDeflateLevel(): 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 {
-    switch (this.level) {
-      case 'fastest':
-        return 1;
-      case 'best':
-        return 9;
-      default:
-        return 6;
-    }
-  }
-
-  /**
-   * Close and release resources.
-   */
   close(): void {
-    // No resources to release for sync compression
+    // Stateless per-call codec
   }
 }
 
@@ -215,7 +237,7 @@ export class Compressor {
  * Standalone block compression.
  */
 export function compressBlock(
-  data: Buffer,
+  data: Uint8Array,
   type: CompressionType,
   level: CompressionLevel = 'default'
 ): Buffer {
@@ -228,10 +250,10 @@ export function compressBlock(
 }
 
 /**
- * Standalone block compression (async, recommended for zstd).
+ * Standalone block compression (async, auto-initializes zstd).
  */
 export async function compressBlockAsync(
-  data: Buffer,
+  data: Uint8Array,
   type: CompressionType,
   level: CompressionLevel = 'default'
 ): Promise<Buffer> {
@@ -247,7 +269,7 @@ export async function compressBlockAsync(
  * Standalone block decompression.
  */
 export function decompressBlock(
-  data: Buffer,
+  data: Uint8Array,
   origSize: number,
   type: CompressionType
 ): Buffer {
@@ -260,10 +282,10 @@ export function decompressBlock(
 }
 
 /**
- * Standalone block decompression (async, recommended for zstd).
+ * Standalone block decompression (async, auto-initializes zstd).
  */
 export async function decompressBlockAsync(
-  data: Buffer,
+  data: Uint8Array,
   origSize: number,
   type: CompressionType
 ): Promise<Buffer> {
@@ -277,36 +299,83 @@ export async function decompressBlockAsync(
 
 /**
  * Check if block should be compressed.
+ * Skips video bitstreams (`ContentTypeVideo`), `index/*` blocks, and tiny blocks (<64B).
  */
-export function shouldCompress(blockName: string, data: Buffer): boolean {
-  // Skip very small blocks (overhead not worth it)
-  if (data.length < 64) {
+export function shouldCompress(
+  blockName: string,
+  data: Uint8Array,
+  contentType = 0
+): boolean {
+  if (contentType === CONTENT_TYPE_VIDEO || blockName.startsWith('index/')) {
+    return false;
+  }
+  if (data.byteLength < 64) {
     return false;
   }
   return true;
 }
 
 // ============================================================
-// LZ4 Block Format Implementation
+// Hardened LZ4 Block Format Implementation
 // ============================================================
 
-// LZ4 constants
 const LZ4_MIN_MATCH = 4;
 const LZ4_MAX_MATCH_DISTANCE = 65535;
 const LZ4_HASH_LOG = 12;
 const LZ4_HASH_SIZE = 1 << LZ4_HASH_LOG;
 
-/**
- * LZ4 block compression.
- * Matches Go's pierrec/lz4/v4 block format.
- */
-function lz4CompressBlock(src: Buffer): Buffer {
-  if (src.length === 0) {
-    return Buffer.alloc(0);
+function readU32LE(data: Uint8Array, pos: number): number {
+  return (
+    (data[pos] |
+      (data[pos + 1] << 8) |
+      (data[pos + 2] << 16) |
+      (data[pos + 3] << 24)) >>>
+    0
+  );
+}
+
+function lz4Hash(data: Uint8Array, pos: number): number {
+  const v = readU32LE(data, pos);
+  return (Math.imul(v, 2654435761) >>> (32 - LZ4_HASH_LOG)) & (LZ4_HASH_SIZE - 1);
+}
+
+function lz4StoreLiterals(src: Uint8Array): Buffer {
+  const dst: number[] = [];
+  const len = src.byteLength;
+
+  const token = Math.min(len, 15) << 4;
+  dst.push(token);
+
+  if (len >= 15) {
+    let remaining = len - 15;
+    while (remaining >= 255) {
+      dst.push(255);
+      remaining -= 255;
+    }
+    dst.push(remaining);
   }
 
-  // Quick incompressibility check for very small inputs
-  if (src.length < LZ4_MIN_MATCH) {
+  for (let i = 0; i < len; i++) {
+    dst.push(src[i]);
+  }
+
+  const out = allocBytes(dst.length);
+  for (let i = 0; i < dst.length; i++) {
+    out[i] = dst[i];
+  }
+  return out;
+}
+
+/**
+ * LZ4 block compression matching Go's pierrec/lz4/v4 block format.
+ */
+export function lz4CompressBlock(srcInput: Uint8Array): Buffer {
+  const src = toUint8Array(srcInput);
+  if (src.byteLength === 0) {
+    return allocBytes(0);
+  }
+
+  if (src.byteLength < LZ4_MIN_MATCH) {
     return lz4StoreLiterals(src);
   }
 
@@ -316,37 +385,30 @@ function lz4CompressBlock(src: Buffer): Buffer {
   let srcPos = 0;
   let anchor = 0;
 
-  // Main compression loop
-  while (srcPos < src.length - LZ4_MIN_MATCH) {
-    // Hash current position
+  while (srcPos <= src.byteLength - LZ4_MIN_MATCH) {
     const h = lz4Hash(src, srcPos);
     const ref = hashTable[h];
     hashTable[h] = srcPos;
 
-    // Check for match
     if (
       ref >= 0 &&
       srcPos - ref <= LZ4_MAX_MATCH_DISTANCE &&
-      src.readUInt32LE(ref) === src.readUInt32LE(srcPos)
+      readU32LE(src, ref) === readU32LE(src, srcPos)
     ) {
-      // Found a match - emit literals first
       const literalLen = srcPos - anchor;
 
-      // Find match length
       let matchLen = LZ4_MIN_MATCH;
       while (
-        srcPos + matchLen < src.length &&
+        srcPos + matchLen < src.byteLength &&
         src[ref + matchLen] === src[srcPos + matchLen]
       ) {
         matchLen++;
       }
 
-      // Emit token
       const token =
         (Math.min(literalLen, 15) << 4) | Math.min(matchLen - LZ4_MIN_MATCH, 15);
       dst.push(token);
 
-      // Emit literal length extension
       if (literalLen >= 15) {
         let remaining = literalLen - 15;
         while (remaining >= 255) {
@@ -356,17 +418,14 @@ function lz4CompressBlock(src: Buffer): Buffer {
         dst.push(remaining);
       }
 
-      // Emit literals
       for (let i = anchor; i < srcPos; i++) {
         dst.push(src[i]);
       }
 
-      // Emit offset (little-endian)
       const offset = srcPos - ref;
       dst.push(offset & 0xff);
-      dst.push((offset >> 8) & 0xff);
+      dst.push((offset >>> 8) & 0xff);
 
-      // Emit match length extension
       if (matchLen - LZ4_MIN_MATCH >= 15) {
         let remaining = matchLen - LZ4_MIN_MATCH - 15;
         while (remaining >= 255) {
@@ -376,7 +435,6 @@ function lz4CompressBlock(src: Buffer): Buffer {
         dst.push(remaining);
       }
 
-      // Advance
       srcPos += matchLen;
       anchor = srcPos;
     } else {
@@ -384,8 +442,7 @@ function lz4CompressBlock(src: Buffer): Buffer {
     }
   }
 
-  // Emit remaining literals
-  const literalLen = src.length - anchor;
+  const literalLen = src.byteLength - anchor;
   if (literalLen > 0) {
     const token = Math.min(literalLen, 15) << 4;
     dst.push(token);
@@ -399,132 +456,139 @@ function lz4CompressBlock(src: Buffer): Buffer {
       dst.push(remaining);
     }
 
-    for (let i = anchor; i < src.length; i++) {
+    for (let i = anchor; i < src.byteLength; i++) {
       dst.push(src[i]);
     }
   }
 
-  // Check if compression helped
-  if (dst.length >= src.length) {
-    return src; // Return original if no savings
+  if (dst.length >= src.byteLength) {
+    return toBufferView(src);
   }
 
-  return Buffer.from(dst);
+  const out = allocBytes(dst.length);
+  for (let i = 0; i < dst.length; i++) {
+    out[i] = dst[i];
+  }
+  return out;
 }
 
 /**
- * Store literals only (no compression).
+ * Hardened LZ4 block decompression with strict bounds checks on every source read
+ * and destination write/match-copy.
  */
-function lz4StoreLiterals(src: Buffer): Buffer {
-  const dst: number[] = [];
-  const len = src.length;
+export function lz4DecompressBlock(srcInput: Uint8Array, dstSize: number): Buffer {
+  const src = toUint8Array(srcInput);
 
-  // Token with literal count
-  const token = Math.min(len, 15) << 4;
-  dst.push(token);
-
-  // Length extension
-  if (len >= 15) {
-    let remaining = len - 15;
-    while (remaining >= 255) {
-      dst.push(255);
-      remaining -= 255;
-    }
-    dst.push(remaining);
-  }
-
-  // Copy literals
-  for (let i = 0; i < len; i++) {
-    dst.push(src[i]);
-  }
-
-  return Buffer.from(dst);
-}
-
-/**
- * LZ4 hash function.
- */
-function lz4Hash(data: Buffer, pos: number): number {
-  const v = data.readUInt32LE(pos);
-  return ((v * 2654435761) >>> (32 - LZ4_HASH_LOG)) & (LZ4_HASH_SIZE - 1);
-}
-
-/**
- * LZ4 block decompression.
- */
-const LZ4_MAX_DECOMPRESS_SIZE = 256 * 1024 * 1024; // 256 MB
-
-function lz4DecompressBlock(src: Buffer, dstSize: number): Buffer {
-  if (src.length === 0) {
-    return Buffer.alloc(0);
-  }
-
-  if (dstSize <= 0 || dstSize > LZ4_MAX_DECOMPRESS_SIZE) {
+  if (!Number.isInteger(dstSize) || dstSize < 0 || dstSize > MAX_DECOMPRESS_SIZE) {
     throw new Error(
-      `LZ4 decompress: dstSize ${dstSize} out of bounds (0, ${LZ4_MAX_DECOMPRESS_SIZE}]`
+      `LZ4 decompress: dstSize ${dstSize} out of bounds [0, ${MAX_DECOMPRESS_SIZE}]`
     );
   }
 
-  const dst = Buffer.alloc(dstSize);
+  if (dstSize === 0) {
+    if (src.byteLength === 0 || (src.byteLength === 1 && src[0] === 0)) {
+      return allocBytes(0);
+    }
+    throw new Error(`LZ4: non-empty compressed stream (${src.byteLength}B) for dstSize 0`);
+  }
+
+  if (src.byteLength === 0) {
+    throw new Error(`LZ4: empty input buffer for expected dstSize ${dstSize}`);
+  }
+
+  const dst = allocBytes(dstSize);
+  const srcLen = src.byteLength;
   let srcPos = 0;
   let dstPos = 0;
 
-  while (srcPos < src.length) {
-    // Read token
+  while (srcPos < srcLen) {
     const token = src[srcPos++];
-    let literalLen = token >> 4;
-    const matchLen = token & 0x0f;
+    let literalLen = token >>> 4;
+    const matchLenNib = token & 0x0f;
 
-    // Read literal length extension
+    // Literal length extension
     if (literalLen === 15) {
-      let s: number;
-      do {
+      let s = 255;
+      while (s === 255) {
+        if (srcPos >= srcLen) {
+          throw new Error('LZ4: truncated literal length');
+        }
         s = src[srcPos++];
         literalLen += s;
-      } while (s === 255);
+        if (literalLen > dstSize - dstPos) {
+          throw new Error('LZ4: literal length overflows destination buffer');
+        }
+      }
     }
 
-    // Copy literals
+    // Strict bounds check on literal read & write
+    if (literalLen > srcLen - srcPos) {
+      throw new Error(
+        `LZ4: literal length ${literalLen} exceeds remaining source bytes ${srcLen - srcPos}`
+      );
+    }
+    if (literalLen > dstSize - dstPos) {
+      throw new Error(
+        `LZ4: literal copy (${literalLen}) overflows destination buffer (${dstSize - dstPos} remaining)`
+      );
+    }
+
     if (literalLen > 0) {
-      src.copy(dst, dstPos, srcPos, srcPos + literalLen);
+      dst.set(src.subarray(srcPos, srcPos + literalLen), dstPos);
       srcPos += literalLen;
       dstPos += literalLen;
     }
 
-    // Check if we're done (last sequence has no match)
-    if (srcPos >= src.length) {
+    // Last sequence ends immediately after literals (no offset or match)
+    if (srcPos === srcLen) {
       break;
     }
 
-    // Read offset
+    // Read 16-bit little-endian match offset
+    if (srcPos + 2 > srcLen) {
+      throw new Error('LZ4: truncated match offset');
+    }
     const offset = src[srcPos] | (src[srcPos + 1] << 8);
     srcPos += 2;
 
-    if (offset === 0) {
-      throw new Error('LZ4: invalid offset 0');
+    if (offset === 0 || offset > dstPos) {
+      throw new Error(`LZ4: invalid match offset ${offset} at dstPos ${dstPos}`);
     }
 
-    // Read match length extension
-    let actualMatchLen = matchLen + LZ4_MIN_MATCH;
-    if (matchLen === 15) {
-      let s: number;
-      do {
+    // Match length extension
+    let actualMatchLen = matchLenNib + LZ4_MIN_MATCH;
+    if (matchLenNib === 15) {
+      let s = 255;
+      while (s === 255) {
+        if (srcPos >= srcLen) {
+          throw new Error('LZ4: truncated match length');
+        }
         s = src[srcPos++];
         actualMatchLen += s;
-      } while (s === 255);
+        if (actualMatchLen > dstSize - dstPos) {
+          throw new Error('LZ4: match length overflows destination buffer');
+        }
+      }
     }
 
-    // Copy match
+    if (actualMatchLen > dstSize - dstPos) {
+      throw new Error(
+        `LZ4: match copy (${actualMatchLen}) overflows destination buffer (${dstSize - dstPos} remaining)`
+      );
+    }
+
     const matchPos = dstPos - offset;
-    if (matchPos < 0) {
-      throw new Error('LZ4: invalid match offset');
-    }
-
-    // Handle overlapping copies
+    // Byte-by-byte copy preserves overlapping RLE match semantics (offset < actualMatchLen)
     for (let i = 0; i < actualMatchLen; i++) {
       dst[dstPos++] = dst[matchPos + i];
     }
   }
 
-  return dst.subarray(0, dstPos);
+  if (dstPos !== dstSize) {
+    throw new Error(
+      `LZ4: decompressed size mismatch: produced ${dstPos} bytes, expected ${dstSize}`
+    );
+  }
+
+  return dst;
 }
