@@ -594,14 +594,29 @@ def _check_frozen_frames(ep: Episode, config: QAConfig) -> CheckResult:
     max_run = 0
     max_frac = 0.0
     worst_channel = ""
+    decode_errors: List[str] = []
+    stride = max(1, int(config.video_stride))
 
     for name in sorted(ep.observations):
         ch = ep.observations[name]
         if ch is None:
             continue
-        frames = _extract_visual_frames(ch, config.video_stride)
+        try:
+            frames = _extract_visual_frames(ch, stride)
+        except Exception as exc:
+            decode_errors.append(f"signal/{name}: {type(exc).__name__}: {exc}")
+            continue
         if frames is None or frames.shape[0] < 2:
             continue
+
+        # Determine effective inter-sample frame spacing so strided runs are
+        # scaled back to native frame counts (prevents --video-stride bypass).
+        if _is_video_channel(ch):
+            v_idx = getattr(ch, "video_index", None)
+            n_total = len(v_idx.entries) if v_idx is not None else ch.length
+        else:
+            n_total = int(ch.data.shape[0]) if ch.data is not None and ch.data.ndim >= 1 else frames.shape[0]
+        eff_stride = min(stride, max(1, n_total - 1))
 
         _, height, width, channels = frames.shape
         diff_i16 = np.abs(frames[1:].astype(np.int16) - frames[:-1].astype(np.int16))
@@ -619,7 +634,7 @@ def _check_frozen_frames(ep: Episode, config: QAConfig) -> CheckResult:
         else:
             frozen_mask = mads < config.frozen_mad_eps
 
-        ch_run = _max_consecutive_true(frozen_mask)
+        ch_run = _max_consecutive_true(frozen_mask) * eff_stride
         ch_frac = float(np.mean(frozen_mask)) if frozen_mask.size > 0 else 0.0
         if ch_run > max_run or (ch_run == max_run and ch_frac > max_frac):
             max_run = ch_run
@@ -631,6 +646,15 @@ def _check_frozen_frames(ep: Episode, config: QAConfig) -> CheckResult:
         "max_frozen_run": int(max_run),
         "frozen_frac": round(float(max_frac), 6),
     }
+
+    if decode_errors:
+        metrics["decode_error"] = True
+        metrics["decode_errors"] = decode_errors
+        return CheckResult(
+            status="FAIL",
+            metrics=metrics,
+            message=f"Video decode error on {'; '.join(decode_errors)}",
+        )
 
     if max_run > config.max_frozen_run or max_frac > config.max_frozen_frac:
         return CheckResult(
@@ -816,16 +840,19 @@ def _collect_timelines(
                 if ch is None:
                     continue
                 ch_ts = getattr(ch, "timestamps_ns", None)
+                ts_key = f"time/{prefix}/{name}"
                 if ch_ts is not None:
-                    ns_timelines[f"time/{prefix}/{name}"] = np.asarray(
-                        ch_ts, dtype=np.int64
-                    )
+                    ns_timelines[ts_key] = np.asarray(ch_ts, dtype=np.int64)
                 v_idx = getattr(ch, "video_index", None)
                 if v_idx is not None and getattr(v_idx, "entries", None):
                     pts = np.array(
                         [int(e.pts_ns) for e in v_idx.entries], dtype=np.int64
                     )
-                    ns_timelines[f"index/{name}"] = pts
+                    # Spec §1.5 mandates time/signal/<cam> == WVID pts_ns for async
+                    # video; deduplicate when identical to avoid double-counting gaps.
+                    existing = ns_timelines.get(ts_key)
+                    if existing is None or not np.array_equal(existing, pts):
+                        ns_timelines[f"index/{name}"] = pts
 
         for lane_name, ch_obj in (("reward", ep.rewards), ("done", ep.terminations)):
             if ch_obj is not None and getattr(ch_obj, "timestamps_ns", None) is not None:
@@ -834,6 +861,8 @@ def _collect_timelines(
                 )
 
     if blocks is not None:
+        # First pass: collect explicit time/* blocks before index/* so deduplication
+        # sees time/signal/<cam> regardless of alphabetical key ordering.
         for blk_name in sorted(blocks):
             raw = blocks[blk_name]
             if blk_name == "time/timestamps_ns" and blk_name not in ns_timelines:
@@ -846,10 +875,17 @@ def _collect_timelines(
             ):
                 if len(raw) % 8 == 0:
                     ns_timelines[blk_name] = np.frombuffer(raw, dtype="<i8")
-            elif blk_name.startswith("index/") and blk_name not in ns_timelines:
-                pts = _parse_wvid_pts_ns(raw)
+
+        # Second pass: collect index/<cam> WVID pts_ns only if not already covered
+        # by an identical time/signal/<cam> timeline.
+        for blk_name in sorted(blocks):
+            if blk_name.startswith("index/") and blk_name not in ns_timelines:
+                pts = _parse_wvid_pts_ns(blocks[blk_name])
                 if pts is not None:
-                    ns_timelines[blk_name] = pts
+                    cam_name = blk_name[len("index/") :]
+                    sig_ts = ns_timelines.get(f"time/signal/{cam_name}")
+                    if sig_ts is None or not np.array_equal(sig_ts, pts):
+                        ns_timelines[blk_name] = pts
 
     if ns_timelines:
         return [(k, ns_timelines[k]) for k in sorted(ns_timelines)]

@@ -467,6 +467,23 @@ def _align_single_channel(
     idx, valid = _align_indices_discrete(src_ts, target_ts, policy_str, max_gap_ns)
 
     if ch.is_video:
+        # Compose with prior aligned_frame_indices when chaining ep.align(...).align(...)
+        # so previously masked -1 entries are NEVER lost or leaked as frame 0.
+        if ch.aligned_frame_indices is not None:
+            prev_idx = np.asarray(ch.aligned_frame_indices, dtype=np.int64)
+            if len(prev_idx) != len(src_ts):
+                raise ValueError(
+                    f"Video channel '{ch.name}' aligned_frame_indices length "
+                    f"({len(prev_idx)}) != timeline length ({len(src_ts)})"
+                )
+            if len(prev_idx) == 0:
+                idx = np.full(M, -1, dtype=np.int64)
+            else:
+                safe_pos = np.where(valid, idx, 0)
+                mapped = prev_idx[safe_pos]
+                idx = np.where(valid & (mapped >= 0), mapped, -1).astype(np.int64)
+            valid = idx >= 0
+
         # Align frame-index mapping WITHOUT decoding video frames (§2.4)
         new_ch = Channel(
             name=ch.name,

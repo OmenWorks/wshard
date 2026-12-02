@@ -606,16 +606,29 @@ def read_video_frames(
             "path_or_reader must be a file path or a RangeReader with .read_range() and .size()"
         )
 
+    def _read_exact_range(offset: int, length: int, label: str) -> bytes:
+        buf = reader.read_range(offset, length)
+        if not isinstance(buf, (bytes, bytearray, memoryview)):
+            raise ValueError(
+                f"RangeReader returned non-bytes ({type(buf).__name__}) for {label}"
+            )
+        if len(buf) != length:
+            raise ValueError(
+                f"Range read length mismatch for {label} at [{offset}, {offset + length}): "
+                f"expected {length} bytes, got {len(buf)}"
+            )
+        return buf if isinstance(buf, bytes) else bytes(buf)
+
     try:
         file_size = int(reader.size())
-        header = reader.read_range(0, HEADER_SIZE)
+        header = _read_exact_range(0, HEADER_SIZE, "header")
         hdr = _parse_and_validate_header(header, file_size)
 
         index_size = hdr["entry_count"] * INDEX_ENTRY_SIZE
-        index_data = reader.read_range(HEADER_SIZE, index_size)
+        index_data = _read_exact_range(HEADER_SIZE, index_size, "index")
         st_off = hdr["string_table_offset"]
         st_size = hdr["data_section_offset"] - st_off
-        string_table = reader.read_range(st_off, st_size)
+        string_table = _read_exact_range(st_off, st_size, "string_table")
 
         named_entries = _parse_and_validate_entries(
             index_data, string_table, hdr, file_size
@@ -633,7 +646,9 @@ def read_video_frames(
 
         # Read & CRC32C-verify meta/channels
         mc_entry = entry_map["meta/channels"]
-        mc_raw = reader.read_range(int(mc_entry["data_offset"]), int(mc_entry["disk_size"]))
+        mc_raw = _read_exact_range(
+            int(mc_entry["data_offset"]), int(mc_entry["disk_size"]), "meta/channels"
+        )
         mc_bytes = _decode_block_payload(
             mc_raw, mc_entry, "meta/channels", comp_default, hdr_flags
         )
@@ -669,8 +684,8 @@ def read_video_frames(
 
         # Read & CRC32C-verify index/<cam>
         idx_entry = entry_map[idx_name]
-        idx_raw = reader.read_range(
-            int(idx_entry["data_offset"]), int(idx_entry["disk_size"])
+        idx_raw = _read_exact_range(
+            int(idx_entry["data_offset"]), int(idx_entry["disk_size"]), idx_name
         )
         idx_bytes = _decode_block_payload(
             idx_raw, idx_entry, idx_name, comp_default, hdr_flags
@@ -686,7 +701,7 @@ def read_video_frames(
         H, W = vmeta.height, vmeta.width
 
         if verify_full_block:
-            full_raw = reader.read_range(sig_data_offset, sig_orig_size)
+            full_raw = _read_exact_range(sig_data_offset, sig_orig_size, sig_name)
             full_bitstream = _decode_block_payload(
                 full_raw, sig_entry, sig_name, comp_default, hdr_flags
             )
@@ -723,7 +738,11 @@ def read_video_frames(
                     vidx.entries[end_idx].byte_offset + vidx.entries[end_idx].byte_len
                 )
                 gop_len = gop_end - gop_start
-                gop_bytes = reader.read_range(sig_data_offset + gop_start, gop_len)
+                gop_bytes = _read_exact_range(
+                    sig_data_offset + gop_start,
+                    gop_len,
+                    f"{sig_name} GOP [{kf_idx}..{end_idx}]",
+                )
                 decoded_map.update(
                     _decode_gop_run(
                         vmeta.codec,

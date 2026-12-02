@@ -913,7 +913,9 @@ class Episode:
                 ch.video_index.validate(bitstream_len=int(ch.data.nbytes))
 
             if ch.timestamps_ns is None:
-                if ch.length != self.length:
+                if ch.length != self.length and not (
+                    self.overlay is not None and self.length == 0
+                ):
                     raise ValueError(
                         f"{label} length mismatch: "
                         f"got {ch.length}, want {self.length}"
