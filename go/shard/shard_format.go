@@ -114,6 +114,9 @@ const (
 	Align64   uint8 = 64
 )
 
+// CompressType identifies the block compression codec in headers and options.
+type CompressType = uint8
+
 // Compression types
 const (
 	CompressNone uint8 = 0
@@ -1090,6 +1093,14 @@ func OpenShard(path string) (*ShardReader, error) {
 		header: header,
 	}
 
+	// Validate alignment is one of the documented values (0, 16, 32, 64)
+	switch header.Alignment {
+	case AlignNone, Align16, Align32, Align64:
+	default:
+		f.Close()
+		return nil, fmt.Errorf("%w: got %d", ErrInvalidAlignment, header.Alignment)
+	}
+
 	// Validate IndexEntrySize is exactly 48 bytes for v2
 	if header.IndexEntrySize != ShardIndexEntrySize {
 		f.Close()
@@ -1109,6 +1120,39 @@ func OpenShard(path string) (*ShardReader, error) {
 		return nil, fmt.Errorf("%w: index size %d exceeds limit %d", ErrIndexCorrupt, indexSize, MaxIndexSize)
 	}
 
+	// Validate TotalFileSize matches actual file size before reading variable sections
+	info, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	totalFileSize, ok := uint64ToInt64(header.TotalFileSize)
+	if !ok {
+		f.Close()
+		return nil, fmt.Errorf("%w: total file size %d exceeds int64 range", ErrIndexCorrupt, header.TotalFileSize)
+	}
+	if totalFileSize != info.Size() {
+		f.Close()
+		return nil, fmt.Errorf("%w: TotalFileSize %d != actual file size %d", ErrIndexCorrupt, header.TotalFileSize, info.Size())
+	}
+
+	// Security: validate section ordering and bounds
+	minStringTableOffset := uint64(ShardHeaderSize) + uint64(indexSize)
+	if header.StringTableOffset < minStringTableOffset {
+		f.Close()
+		return nil, fmt.Errorf("%w: string table offset %d < end of index %d",
+			ErrIndexCorrupt, header.StringTableOffset, minStringTableOffset)
+	}
+	if header.DataSectionOffset < header.StringTableOffset {
+		f.Close()
+		return nil, fmt.Errorf("%w: invalid section offsets", ErrIndexCorrupt)
+	}
+	if header.DataSectionOffset > header.TotalFileSize {
+		f.Close()
+		return nil, fmt.Errorf("%w: data section offset %d exceeds file size %d",
+			ErrIndexCorrupt, header.DataSectionOffset, header.TotalFileSize)
+	}
+
 	// Read index
 	indexData := make([]byte, indexSize)
 	if _, err := io.ReadFull(f, indexData); err != nil {
@@ -1122,11 +1166,6 @@ func OpenShard(path string) (*ShardReader, error) {
 		r.index[i] = ParseIndexEntry(indexData[offset:])
 	}
 
-	// Security: validate string table size
-	if header.DataSectionOffset < header.StringTableOffset {
-		f.Close()
-		return nil, fmt.Errorf("%w: invalid section offsets", ErrIndexCorrupt)
-	}
 	stringTableSize := header.DataSectionOffset - header.StringTableOffset
 	if stringTableSize > uint64(MaxStringTableSize) {
 		f.Close()
@@ -1154,32 +1193,33 @@ func OpenShard(path string) (*ShardReader, error) {
 		return nil, err
 	}
 
-	// Validate TotalFileSize matches actual file size
-	info, err := f.Stat()
-	if err != nil {
-		f.Close()
-		return nil, err
-	}
-	totalFileSize, ok := uint64ToInt64(header.TotalFileSize)
-	if !ok {
-		f.Close()
-		return nil, fmt.Errorf("%w: total file size %d exceeds int64 range", ErrIndexCorrupt, header.TotalFileSize)
-	}
-	if totalFileSize != info.Size() {
-		f.Close()
-		return nil, fmt.Errorf("%w: TotalFileSize %d != actual file size %d", ErrIndexCorrupt, header.TotalFileSize, info.Size())
-	}
-
-	// Validate entry offsets are within file bounds and monotonically increasing
+	// Validate entry offsets, string table spans, and duplicate names
 	var prevOffset uint64
+	seenNames := make(map[string]struct{}, len(r.index))
+	r.nameMap = make(map[uint64][]int, len(r.index))
 	for i, e := range r.index {
+		// Validate string-table span (compatible with both NUL-terminated and
+		// non-NUL-terminated string tables because NameLen excludes any NUL).
+		if uint64(e.NameOffset) > uint64(len(r.stringTable)) ||
+			uint64(e.NameLen) > uint64(len(r.stringTable))-uint64(e.NameOffset) {
+			f.Close()
+			return nil, fmt.Errorf("%w: entry %d name [%d:%d] exceeds string table length %d",
+				ErrIndexCorrupt, i, e.NameOffset, uint64(e.NameOffset)+uint64(e.NameLen), len(r.stringTable))
+		}
+		name := string(r.stringTable[e.NameOffset : uint32(e.NameOffset)+uint32(e.NameLen)])
+		if _, dup := seenNames[name]; dup {
+			f.Close()
+			return nil, fmt.Errorf("%w: duplicate entry name %q at index %d", ErrIndexCorrupt, name, i)
+		}
+		seenNames[name] = struct{}{}
+
 		// Check offset is within data section
 		if e.DataOffset < header.DataSectionOffset {
 			f.Close()
 			return nil, fmt.Errorf("%w: entry %d offset %d < data section offset %d", ErrIndexCorrupt, i, e.DataOffset, header.DataSectionOffset)
 		}
-		// Check offset + size doesn't exceed file
-		if e.DataOffset+e.DiskSize > header.TotalFileSize {
+		// Check offset + size doesn't exceed file (overflow-safe)
+		if e.DataOffset > header.TotalFileSize || e.DiskSize > header.TotalFileSize-e.DataOffset {
 			f.Close()
 			return nil, fmt.Errorf("%w: entry %d extends past file end", ErrIndexCorrupt, i)
 		}
@@ -1189,11 +1229,7 @@ func OpenShard(path string) (*ShardReader, error) {
 			return nil, fmt.Errorf("%w: entry %d offset %d < previous offset %d (not monotonic)", ErrIndexCorrupt, i, e.DataOffset, prevOffset)
 		}
 		prevOffset = e.DataOffset + e.DiskSize
-	}
 
-	// Build name lookup map (collision-safe: append indices per hash)
-	r.nameMap = make(map[uint64][]int, len(r.index))
-	for i, e := range r.index {
 		r.nameMap[e.NameHash] = append(r.nameMap[e.NameHash], i)
 	}
 
@@ -1320,10 +1356,23 @@ func (r *ShardReader) ReadEntryWithVerify(i int, verify bool) ([]byte, error) {
 	// Decompress if needed — decompressData allocates per-call buffers,
 	// and zstd.Decoder.DecodeAll / lz4.UncompressBlock are both safe
 	// for concurrent use, so no additional synchronization is needed.
+	const knownEntryFlags = EntryFlagCompressed | EntryFlagZstd | EntryFlagLZ4 | EntryFlagChunked
+	if e.Flags&^knownEntryFlags != 0 {
+		return nil, fmt.Errorf("%w: unsupported entry flags 0x%04x", ErrCompressionFailed, e.Flags)
+	}
 	var data []byte
 	if e.IsCompressed() {
+		if e.Flags&(EntryFlagZstd|EntryFlagLZ4) == (EntryFlagZstd | EntryFlagLZ4) {
+			return nil, fmt.Errorf("%w: conflicting compression flags 0x%04x", ErrCompressionFailed, e.Flags)
+		}
+		compType := e.CompressionType()
+		if compType == CompressNone {
+			// Per FORMAT.md §3: fall back to header compression_default when
+			// EntryFlagCompressed is set without explicit ZSTD/LZ4 bits.
+			compType = r.header.CompressionDefault
+		}
 		var err error
-		data, err = decompressData(rawData, e.CompressionType(), e.OrigSize)
+		data, err = decompressData(rawData, compType, e.OrigSize)
 		if err != nil {
 			return nil, err
 		}
@@ -1587,6 +1636,8 @@ func getZstdDecoder() (*zstd.Decoder, error) {
 // compressData compresses data using the specified algorithm.
 func compressData(data []byte, compType uint8) ([]byte, error) {
 	switch compType {
+	case CompressNone:
+		return data, nil
 	case CompressZstd:
 		enc, err := getZstdEncoder()
 		if err != nil {
@@ -1607,7 +1658,7 @@ func compressData(data []byte, compType uint8) ([]byte, error) {
 		}
 		return compressed[:n], nil
 	default:
-		return data, nil
+		return nil, fmt.Errorf("%w: unsupported compression type %d", ErrCompressionFailed, compType)
 	}
 }
 
@@ -1650,6 +1701,6 @@ func decompressData(data []byte, compType uint8, origSize uint64) ([]byte, error
 		}
 		return decompressed[:n], nil
 	default:
-		return data, nil
+		return nil, fmt.Errorf("%w: unsupported compression type %d", ErrCompressionFailed, compType)
 	}
 }

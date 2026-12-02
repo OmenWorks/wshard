@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -575,12 +576,15 @@ func TestShardManyEntries(t *testing.T) {
 
 	w, _ := NewShardWriter(path, ShardRoleMoSH)
 	for i := 0; i < count; i++ {
-		name := filepath.Join("entries", string(rune('A'+i%26)), string(rune('0'+i%10)))
+		name := filepath.Join("entries", string(rune('A'+i%26)), strconv.Itoa(i))
 		w.WriteEntry(name, []byte{byte(i)})
 	}
 	w.Close()
 
-	r, _ := OpenShard(path)
+	r, err := OpenShard(path)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
 	defer r.Close()
 
 	if r.EntryCount() != count {
@@ -1825,5 +1829,229 @@ func TestShardTotalFileSizeValidated(t *testing.T) {
 	_, err := OpenShard(path)
 	if err == nil {
 		t.Error("expected error for mismatched file size")
+	}
+}
+
+// ============================================================
+// Header CompressionDefault Fallback & Security Bounds Tests
+// ============================================================
+
+func buildSingleEntryShardBytes(
+	name string,
+	diskData []byte,
+	origSize uint64,
+	crc uint32,
+	entryFlags uint16,
+	compDefault CompressType,
+	nulTerminate bool,
+) []byte {
+	var buf bytes.Buffer
+	st := []byte(name)
+	if nulTerminate {
+		st = append(st, 0)
+	}
+	stOffset := uint64(ShardHeaderSize + ShardIndexEntrySize)
+	dsOffset := (stOffset + uint64(len(st)) + 31) & ^uint64(31)
+	totalSize := dsOffset + uint64(len(diskData))
+
+	hdr := &ShardHeader{
+		Magic:              ShardMagic,
+		Version:            ShardVersion2,
+		Role:               ShardRoleWShard,
+		Flags:              ShardFlagLittleEndian | ShardFlagHasChecksums,
+		Alignment:          Align32,
+		CompressionDefault: compDefault,
+		IndexEntrySize:     ShardIndexEntrySize,
+		EntryCount:         1,
+		StringTableOffset:  stOffset,
+		DataSectionOffset:  dsOffset,
+		SchemaOffset:       0,
+		TotalFileSize:      totalSize,
+	}
+	_ = WriteShardHeader(&buf, hdr)
+	ie := &IndexEntry{
+		NameHash:   xxHash64String(name),
+		NameOffset: 0,
+		NameLen:    uint16(len(name)),
+		Flags:      entryFlags,
+		DataOffset: dsOffset,
+		DiskSize:   uint64(len(diskData)),
+		OrigSize:   origSize,
+		Checksum:   crc,
+	}
+	_ = WriteIndexEntry(&buf, ie)
+	buf.Write(st)
+	if pad := int(dsOffset) - buf.Len(); pad > 0 {
+		buf.Write(make([]byte, pad))
+	}
+	buf.Write(diskData)
+	return buf.Bytes()
+}
+
+func TestShardCompressionDefaultFallback(t *testing.T) {
+	payload := bytes.Repeat([]byte("header-default-compression-payload-"), 200)
+	crc := ComputeChecksum(payload)
+
+	for _, codec := range []CompressType{CompressZstd, CompressLZ4} {
+		compressed, err := compressData(payload, codec)
+		if err != nil {
+			t.Fatalf("compressData(%d): %v", codec, err)
+		}
+		// Set ONLY EntryFlagCompressed (0x0001) WITHOUT EntryFlagZstd/LZ4,
+		// relying on header CompressionDefault per FORMAT.md §3.
+		raw := buildSingleEntryShardBytes(
+			"signal/obs",
+			compressed,
+			uint64(len(payload)),
+			crc,
+			EntryFlagCompressed,
+			codec,
+			false, // non-NUL-terminated string table (Python/TS layout)
+		)
+		p := filepath.Join(t.TempDir(), "fallback.wshard")
+		if err := os.WriteFile(p, raw, 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+
+		r, err := OpenShard(p)
+		if err != nil {
+			t.Fatalf("OpenShard(codec=%d): %v", codec, err)
+		}
+		got, err := r.ReadEntryByName("signal/obs")
+		r.Close()
+		if err != nil {
+			t.Fatalf("ReadEntryByName(codec=%d): %v", codec, err)
+		}
+		if !bytes.Equal(got, payload) {
+			t.Fatalf("decompressed mismatch for codec=%d", codec)
+		}
+	}
+
+	// EntryFlagCompressed with CompressionDefault == CompressNone MUST fail closed.
+	compressed, _ := compressData(payload, CompressZstd)
+	badNone := buildSingleEntryShardBytes("signal/obs", compressed, uint64(len(payload)), crc, EntryFlagCompressed, CompressNone, false)
+	pBad := filepath.Join(t.TempDir(), "bad_none.wshard")
+	_ = os.WriteFile(pBad, badNone, 0o644)
+	rBad, err := OpenShard(pBad)
+	if err != nil {
+		t.Fatalf("OpenShard: %v", err)
+	}
+	if _, err := rBad.ReadEntry(0); err == nil {
+		t.Error("expected error when EntryFlagCompressed has no codec bit and CompressionDefault=NONE")
+	}
+	rBad.Close()
+
+	// Conflicting EntryFlagZstd | EntryFlagLZ4 MUST fail closed.
+	badBoth := buildSingleEntryShardBytes("signal/obs", compressed, uint64(len(payload)), crc, EntryFlagCompressed|EntryFlagZstd|EntryFlagLZ4, CompressNone, false)
+	pBoth := filepath.Join(t.TempDir(), "bad_both.wshard")
+	_ = os.WriteFile(pBoth, badBoth, 0o644)
+	rBoth, _ := OpenShard(pBoth)
+	if _, err := rBoth.ReadEntry(0); err == nil {
+		t.Error("expected error on conflicting ZSTD|LZ4 flags")
+	}
+	rBoth.Close()
+
+	// Unknown entry flags (0x00FF) MUST fail closed.
+	badFlags := buildSingleEntryShardBytes("signal/obs", compressed, uint64(len(payload)), crc, 0x00FF, CompressZstd, false)
+	pFlags := filepath.Join(t.TempDir(), "bad_flags.wshard")
+	_ = os.WriteFile(pFlags, badFlags, 0o644)
+	rFlags, _ := OpenShard(pFlags)
+	if _, err := rFlags.ReadEntry(0); err == nil {
+		t.Error("expected error on unknown entry flags 0x00FF")
+	}
+	rFlags.Close()
+
+	// OrigSize > MaxDecompressSize MUST fail closed without allocating.
+	bomb := buildSingleEntryShardBytes("signal/obs", compressed, MaxDecompressSize+1, 0, EntryFlagCompressed|EntryFlagZstd, CompressNone, false)
+	pBomb := filepath.Join(t.TempDir(), "bomb.wshard")
+	_ = os.WriteFile(pBomb, bomb, 0o644)
+	rBomb, _ := OpenShard(pBomb)
+	if _, err := rBomb.ReadEntry(0); err == nil {
+		t.Error("expected error when origSize exceeds MaxDecompressSize")
+	}
+	rBomb.Close()
+}
+
+func TestShardSecurityBoundsAndDuplicateNames(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. Duplicate entry names MUST be rejected on OpenShard.
+	var dupBuf bytes.Buffer
+	st := []byte("alpha" + "alpha")
+	stOff := uint64(ShardHeaderSize + 2*ShardIndexEntrySize)
+	dsOff := stOff + uint64(len(st))
+	payload := []byte("abcd")
+	tot := dsOff + uint64(len(payload)*2)
+	_ = WriteShardHeader(&dupBuf, &ShardHeader{
+		Magic:             ShardMagic,
+		Version:           ShardVersion2,
+		Role:              ShardRoleWShard,
+		Flags:             ShardFlagLittleEndian | ShardFlagHasChecksums,
+		Alignment:         AlignNone,
+		IndexEntrySize:    ShardIndexEntrySize,
+		EntryCount:        2,
+		StringTableOffset: stOff,
+		DataSectionOffset: dsOff,
+		TotalFileSize:     tot,
+	})
+	_ = WriteIndexEntry(&dupBuf, &IndexEntry{
+		NameHash: xxHash64String("alpha"), NameOffset: 0, NameLen: 5,
+		DataOffset: dsOff, DiskSize: 4, OrigSize: 4, Checksum: ComputeChecksum(payload),
+	})
+	_ = WriteIndexEntry(&dupBuf, &IndexEntry{
+		NameHash: xxHash64String("alpha"), NameOffset: 5, NameLen: 5,
+		DataOffset: dsOff + 4, DiskSize: 4, OrigSize: 4, Checksum: ComputeChecksum(payload),
+	})
+	dupBuf.Write(st)
+	dupBuf.Write(payload)
+	dupBuf.Write(payload)
+
+	dupPath := filepath.Join(dir, "dup.wshard")
+	_ = os.WriteFile(dupPath, dupBuf.Bytes(), 0o644)
+	if r, err := OpenShard(dupPath); err == nil {
+		r.Close()
+		t.Fatal("expected OpenShard to reject duplicate entry names")
+	}
+
+	// 2. EntryCount > MaxEntryCount rejected before allocation.
+	valid := buildSingleEntryShardBytes("ok", []byte("hi"), 2, ComputeChecksum([]byte("hi")), 0, CompressNone, true)
+	inflated := append([]byte(nil), valid...)
+	binary.LittleEndian.PutUint32(inflated[12:16], MaxEntryCount+1)
+	infPath := filepath.Join(dir, "inflated.wshard")
+	_ = os.WriteFile(infPath, inflated, 0o644)
+	if r, err := OpenShard(infPath); err == nil {
+		r.Close()
+		t.Fatal("expected OpenShard to reject EntryCount > MaxEntryCount")
+	}
+
+	// 3. StringTableOffset overlapping header/index rejected.
+	overlapST := append([]byte(nil), valid...)
+	binary.LittleEndian.PutUint64(overlapST[16:24], 16)
+	ovPath := filepath.Join(dir, "overlap_st.wshard")
+	_ = os.WriteFile(ovPath, overlapST, 0o644)
+	if r, err := OpenShard(ovPath); err == nil {
+		r.Close()
+		t.Fatal("expected OpenShard to reject StringTableOffset overlapping index")
+	}
+
+	// 4. NameLen overflowing string table rejected.
+	badNameLen := append([]byte(nil), valid...)
+	binary.LittleEndian.PutUint16(badNameLen[ShardHeaderSize+12:ShardHeaderSize+14], 0xFFFF)
+	bnPath := filepath.Join(dir, "bad_namelen.wshard")
+	_ = os.WriteFile(bnPath, badNameLen, 0o644)
+	if r, err := OpenShard(bnPath); err == nil {
+		r.Close()
+		t.Fatal("expected OpenShard to reject NameLen exceeding string table")
+	}
+
+	// 5. DataOffset + DiskSize uint64 wraparound rejected.
+	wrap := append([]byte(nil), valid...)
+	binary.LittleEndian.PutUint64(wrap[ShardHeaderSize+16:ShardHeaderSize+24], ^uint64(0)-2)
+	binary.LittleEndian.PutUint64(wrap[ShardHeaderSize+24:ShardHeaderSize+32], 10)
+	wrapPath := filepath.Join(dir, "wrap.wshard")
+	_ = os.WriteFile(wrapPath, wrap, 0o644)
+	if r, err := OpenShard(wrapPath); err == nil {
+		r.Close()
+		t.Fatal("expected OpenShard to reject uint64 DataOffset+DiskSize wraparound")
 	}
 }

@@ -1,8 +1,15 @@
 package shard
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"hash/crc32"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -311,4 +318,295 @@ func TestOmenUncertResidualRoundtrip(t *testing.T) {
 	if res.Type != "sign2nddiff" {
 		t.Errorf("residual type = %q, want %q", res.Type, "sign2nddiff")
 	}
+}
+
+func TestChunkedCanonicalManifestAndNilRewardsAllLanes(t *testing.T) {
+	dir := t.TempDir()
+	const T = 13 // non-multiple of 8 AND non-multiple of chunkSizeT=5 (chunks: 5, 5, 3)
+
+	// Build 2-D residual signal so multi-dim bit unpacking/repacking across non-byte-aligned
+	// chunk boundaries (startT=0, 5, 10) is exercised thoroughly.
+	rawSignals := make([][]float32, T)
+	for step := 0; step < T; step++ {
+		v0 := float32((step*step)%7) - 2.0
+		v1 := float32((step*3)%5) - 1.5
+		rawSignals[step] = []float32{v0, v1}
+	}
+	fullResSigns := ComputeSign2ndDiffMultiDim(rawSignals)
+	packedRes := PackMultiDimResidualBits(fullResSigns)
+
+	obsData := make([]byte, T*2*4)
+	actData := make([]byte, T*1*4)
+	omenData := make([]byte, T*2*4)
+	uncertData := make([]byte, T*2*4)
+	for i := range obsData {
+		obsData[i] = byte((i * 7) % 256)
+		omenData[i] = byte((i * 11) % 256)
+		uncertData[i] = byte((i * 13) % 256)
+	}
+	for i := range actData {
+		actData[i] = byte((i * 17) % 256)
+	}
+	truncs := make([]bool, T)
+	truncs[T-1] = true
+
+	ep := &WShardEpisode{
+		ID:       "chunk-all-lanes",
+		EnvID:    "ChunkEnv<v1>&test",
+		LengthT:  T,
+		Timebase: WShardTimebase{Type: "ticks", TickHz: 30},
+		Observations: map[string]*WShardChannel{
+			"state": {Name: "state", DType: "f32", Shape: []int{2}, Data: obsData},
+		},
+		Actions: map[string]*WShardChannel{
+			"ctrl": {Name: "ctrl", DType: "f32", Shape: []int{1}, Data: actData},
+		},
+		// Rewards & Terminations intentionally nil (must NOT panic!)
+		Rewards:      nil,
+		Terminations: nil,
+		Truncations:  truncs,
+		Omens: map[string]map[string]*WShardChannel{
+			"state": {
+				"dyn": {Name: "omen/state/dyn", DType: "f32", Shape: []int{2}, Data: omenData},
+			},
+		},
+		Uncerts: map[string]*WShardChannel{
+			"uncert/state/dyn/std": {Name: "uncert/state/dyn/std", DType: "f32", Shape: []int{2}, Data: uncertData},
+		},
+		Residuals: map[string]*WShardResidual{
+			"state": {ChannelID: "state", Type: "sign2nddiff", Data: packedRes},
+		},
+		Provenance: &WShardProvenance{
+			RunID:      "run-chunk-test",
+			Epoch:      3,
+			FirstSeq:   1000,
+			LastSeq:    1000 + T - 1,
+			StartState: strings.Repeat("a", 64),
+			EndState:   strings.Repeat("b", 64),
+			Source:     map[string]string{"tag": "x<y>&z"},
+		},
+	}
+
+	writer := NewChunkedEpisodeWriter(dir, "chunk-all-lanes", 5)
+	paths, err := writer.WriteEpisodeChunked(ep)
+	if err != nil {
+		t.Fatalf("WriteEpisodeChunked: %v", err)
+	}
+	if len(paths) != 3 {
+		t.Fatalf("len(paths) = %d, want 3", len(paths))
+	}
+
+	manifestPath, err := writer.FinalizeManifest()
+	if err != nil {
+		t.Fatalf("FinalizeManifest: %v", err)
+	}
+
+	// Verify manifest shard stores canonical JSON (no newlines/indent, raw < > &, 64-hex identities)
+	mr, err := OpenShard(manifestPath)
+	if err != nil {
+		t.Fatalf("OpenShard(manifest): %v", err)
+	}
+	manifestRaw, err := mr.ReadEntryByName("meta/manifest")
+	mr.Close()
+	if err != nil {
+		t.Fatalf("read meta/manifest: %v", err)
+	}
+	if bytes.ContainsAny(manifestRaw, "\n ") {
+		t.Fatalf("manifest JSON is not canonical (contains whitespace/newlines): %s", manifestRaw)
+	}
+	if bytes.Contains(manifestRaw, []byte(`\u003c`)) {
+		t.Fatalf("manifest JSON HTML-escaped '<': %s", manifestRaw)
+	}
+
+	// Full chain validation on disk
+	if err := ValidateChunkChain(manifestPath); err != nil {
+		t.Fatalf("ValidateChunkChain: %v", err)
+	}
+
+	// Verify all lanes and provenance boundaries across chunks
+	reader := NewChunkedEpisodeReader(manifestPath)
+	manifest, err := reader.LoadManifest()
+	if err != nil {
+		t.Fatalf("LoadManifest: %v", err)
+	}
+
+	var gotObs, gotAct, gotOmen, gotUncert []byte
+	var gotTruncs []bool
+	var gotResUnpacked [][]int8
+	for ci := 0; ci < 3; ci++ {
+		if len(manifest.Chunks[ci].Identity) != 64 {
+			t.Fatalf("chunk %d Identity missing or not 64-hex: %q", ci, manifest.Chunks[ci].Identity)
+		}
+		chEp, err := reader.LoadChunk(ci)
+		if err != nil {
+			t.Fatalf("LoadChunk(%d): %v", ci, err)
+		}
+		if chEp.Rewards != nil || chEp.Terminations != nil {
+			t.Fatalf("chunk %d expected nil Rewards/Terminations", ci)
+		}
+		gotObs = append(gotObs, chEp.Observations["state"].Data...)
+		gotAct = append(gotAct, chEp.Actions["ctrl"].Data...)
+		gotOmen = append(gotOmen, chEp.Omens["state"]["dyn"].Data...)
+		gotUncert = append(gotUncert, chEp.Uncerts["uncert/state/dyn/std"].Data...)
+		gotTruncs = append(gotTruncs, chEp.Truncations...)
+		unpacked := UnpackMultiDimResidualBits(chEp.Residuals["state"].Data, chEp.LengthT, 2)
+		gotResUnpacked = append(gotResUnpacked, unpacked...)
+
+		if ci == 0 && (chEp.Provenance.StartState != strings.Repeat("a", 64) || chEp.Provenance.EndState != "") {
+			t.Errorf("chunk 0 boundary state wrong: %+v", chEp.Provenance)
+		}
+		if ci == 1 && (chEp.Provenance.StartState != "" || chEp.Provenance.EndState != "") {
+			t.Errorf("chunk 1 interior state should be empty: %+v", chEp.Provenance)
+		}
+		if ci == 2 && (chEp.Provenance.EndState != strings.Repeat("b", 64) || chEp.Provenance.StartState != "") {
+			t.Errorf("chunk 2 boundary state wrong: %+v", chEp.Provenance)
+		}
+	}
+
+	if !bytes.Equal(gotObs, obsData) {
+		t.Error("reassembled Observations mismatch")
+	}
+	if !bytes.Equal(gotAct, actData) {
+		t.Error("reassembled Actions mismatch")
+	}
+	if !bytes.Equal(gotOmen, omenData) {
+		t.Error("reassembled Omens mismatch")
+	}
+	if !bytes.Equal(gotUncert, uncertData) {
+		t.Error("reassembled Uncerts mismatch")
+	}
+	if !reflect.DeepEqual(gotTruncs, truncs) {
+		t.Errorf("reassembled Truncations = %v, want %v", gotTruncs, truncs)
+	}
+	wantFullUnpacked := UnpackMultiDimResidualBits(packedRes, T, 2)
+	if !reflect.DeepEqual(gotResUnpacked, wantFullUnpacked) {
+		t.Errorf("reassembled Residuals = %v, want %v", gotResUnpacked, wantFullUnpacked)
+	}
+}
+
+func rewriteManifestShardHelper(t *testing.T, path string, m *ChunkManifest) {
+	t.Helper()
+	raw, err := m.ToJSON()
+	if err != nil {
+		t.Fatalf("ToJSON: %v", err)
+	}
+	w, err := NewShardWriter(path, ShardRoleManifest)
+	if err != nil {
+		t.Fatalf("NewShardWriter: %v", err)
+	}
+	if err := w.WriteEntryTyped("meta/manifest", raw, ContentTypeJSON); err != nil {
+		t.Fatalf("WriteEntryTyped: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+}
+
+func TestValidateChunkChainFailsClosedOnTamperSwapAndStrippedProvenance(t *testing.T) {
+	makeRun := func(dir, runID string) (string, []string, *ChunkManifest) {
+		const T = 12
+		ep := &WShardEpisode{
+			ID:       "chain-sec",
+			EnvID:    "SecEnv-v0",
+			LengthT:  T,
+			Timebase: WShardTimebase{Type: "ticks", TickHz: 20},
+			Observations: map[string]*WShardChannel{
+				"s": {Name: "s", DType: "f32", Shape: []int{2}, Data: make([]byte, T*2*4)},
+			},
+			Provenance: &WShardProvenance{RunID: runID, FirstSeq: 0, LastSeq: T - 1},
+		}
+		w := NewChunkedEpisodeWriter(dir, "chain-sec", 4)
+		paths, err := w.WriteEpisodeChunked(ep)
+		if err != nil {
+			t.Fatalf("WriteEpisodeChunked: %v", err)
+		}
+		mp, err := w.FinalizeManifest()
+		if err != nil {
+			t.Fatalf("FinalizeManifest: %v", err)
+		}
+		if err := ValidateChunkChain(mp); err != nil {
+			t.Fatalf("baseline ValidateChunkChain: %v", err)
+		}
+		return mp, paths, w.Manifest()
+	}
+
+	// Case 1: Forged CRC32C bit-flip inside chunk 1 payload -> rejected by on-disk VerifyIdentity
+	t.Run("forged_crc_bitflip", func(t *testing.T) {
+		mp, paths, _ := makeRun(t.TempDir(), "run-a")
+		r, err := OpenShard(paths[1])
+		if err != nil {
+			t.Fatal(err)
+		}
+		sigIdx := r.Lookup("signal/s")
+		entry := *r.GetEntryInfo(sigIdx)
+		r.Close()
+
+		buf, _ := os.ReadFile(paths[1])
+		buf[entry.DataOffset] ^= 0xFF
+		crc := crc32.Checksum(buf[entry.DataOffset:entry.DataOffset+entry.DiskSize], crc32.MakeTable(crc32.Castagnoli))
+		binary.LittleEndian.PutUint32(buf[ShardHeaderSize+sigIdx*ShardIndexEntrySize+40:], crc)
+		_ = os.WriteFile(paths[1], buf, 0o644)
+
+		if err := ValidateChunkChain(mp); err == nil {
+			t.Fatal("expected ValidateChunkChain to reject forged-CRC payload bit-flip")
+		}
+	})
+
+	// Case 2: Swapped chunk 1 from another run EVEN WHEN manifest Identity & SHA256 are updated!
+	t.Run("swapped_chunk_with_forged_manifest", func(t *testing.T) {
+		dirA := t.TempDir()
+		dirB := t.TempDir()
+		mpA, pathsA, manA := makeRun(dirA, "run-a")
+		_, pathsB, manB := makeRun(dirB, "run-b")
+
+		swappedBytes, _ := os.ReadFile(pathsB[1])
+		_ = os.WriteFile(pathsA[1], swappedBytes, 0o644)
+		manA.Chunks[1].Identity = manB.Chunks[1].Identity
+		manA.Chunks[1].SHA256 = manB.Chunks[1].SHA256
+		rewriteManifestShardHelper(t, mpA, manA)
+
+		if err := ValidateChunkChain(mpA); err == nil || !strings.Contains(err.Error(), "links to") {
+			t.Fatalf("expected prev_identity chain error on swapped chunk, got: %v", err)
+		}
+	})
+
+	// Case 3: Stripped meta/provenance on chunk 1 + resealed meta/identity + forged manifest!
+	t.Run("stripped_provenance_resealed", func(t *testing.T) {
+		dir := t.TempDir()
+		mp, paths, man := makeRun(dir, "run-strip")
+
+		ch1, err := OpenWShard(paths[1])
+		if err != nil {
+			t.Fatal(err)
+		}
+		ch1.Provenance = nil // attacker strips provenance and reseals
+		if err := CreateWShard(paths[1], ch1); err != nil {
+			t.Fatal(err)
+		}
+		newID, err := VerifyIdentity(paths[1])
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := os.ReadFile(paths[1])
+		sum := sha256.Sum256(raw)
+		man.Chunks[1].Identity = newID
+		man.Chunks[1].SHA256 = hex.EncodeToString(sum[:])
+		rewriteManifestShardHelper(t, mp, man)
+
+		if err := ValidateChunkChain(mp); err == nil || !strings.Contains(err.Error(), "provenance") {
+			t.Fatalf("expected fail-closed error on stripped provenance, got: %v", err)
+		}
+	})
+
+	// Case 4: Path traversal URI in manifest rejected!
+	t.Run("path_traversal_uri", func(t *testing.T) {
+		dir := t.TempDir()
+		mp, _, man := makeRun(dir, "run-uri")
+		man.Chunks[0].URI = "../outside.wshard"
+		rewriteManifestShardHelper(t, mp, man)
+
+		if err := ValidateChunkChain(mp); err == nil {
+			t.Fatal("expected ValidateChunkChain to reject '../' path traversal URI")
+		}
+	})
 }

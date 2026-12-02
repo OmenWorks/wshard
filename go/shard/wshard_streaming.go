@@ -9,12 +9,11 @@
 // over their bytes -- the byte count still comes out right, so T infers
 // correctly, the reshape succeeds and CRC passes while the values are a
 // neighbouring channel's. WithFlushInterval is therefore rejected by
-// NewWShardStreamWriter rather than accepted-and-ignored; Python and
-// TypeScript match.
+// NewWShardStreamWriter rather than accepted-and-ignored; Python matches.
 //
-// EndEpisode writes through CreateWShard, so a streamed file is sealed with
-// meta/identity -- and meta/provenance when SetProvenance was called -- exactly
-// as a batch-written one is.
+// EndEpisode writes through CreateWShardWithOptions, so a streamed file is
+// sealed with meta/identity -- and meta/provenance when SetProvenance was
+// called -- with identical episode identity across NONE, ZSTD, and LZ4.
 package shard
 
 import (
@@ -31,6 +30,25 @@ type WShardChannelDef struct {
 	DType    string
 	Shape    []int
 	Modality string
+}
+
+// ElementBytes returns the expected byte count per single timestep, or 0 if DType is unknown.
+func (d *WShardChannelDef) ElementBytes() int {
+	if d == nil {
+		return 0
+	}
+	elemSize := dtypeSizeBytes(d.DType)
+	if elemSize == 0 {
+		return 0
+	}
+	prod := 1
+	for _, s := range d.Shape {
+		if s <= 0 {
+			return 0
+		}
+		prod *= s
+	}
+	return elemSize * prod
 }
 
 // WShardStreamOption configures the streaming writer.
@@ -51,7 +69,7 @@ func WithFlushInterval(n int) WShardStreamOption {
 }
 
 // WithStreamCompression sets the compression type for the stream.
-func WithStreamCompression(comp uint8) WShardStreamOption {
+func WithStreamCompression(comp CompressType) WShardStreamOption {
 	return func(w *WShardStreamWriter) { w.compression = comp }
 }
 
@@ -62,7 +80,7 @@ type WShardStreamWriter struct {
 	episodeID    string
 	defs         map[string]*WShardChannelDef
 	maxTimesteps int
-	compression  uint8
+	compression  CompressType
 
 	// flushIntervalSet records a WithFlushInterval call so the constructor can
 	// reject it; there is no interval to store because there is no flush.
@@ -80,6 +98,7 @@ type WShardStreamWriter struct {
 	actData map[string][]byte
 	rewards []float32
 	dones   []bool
+	ticks   []int32
 }
 
 // NewWShardStreamWriter creates a new streaming episode writer.
@@ -103,6 +122,11 @@ func NewWShardStreamWriter(path, episodeID string, defs []*WShardChannelDef, opt
 			"shard: WithFlushInterval is not supported: a block index entry is a " +
 				"single (offset, size) extent, so each block is written exactly once, " +
 				"at EndEpisode. For crash-durable collection write chunk files instead")
+	}
+	switch w.compression {
+	case CompressNone, CompressZstd, CompressLZ4:
+	default:
+		return nil, fmt.Errorf("wshard stream: unsupported compression type %d", w.compression)
 	}
 	return w, nil
 }
@@ -136,6 +160,7 @@ func (w *WShardStreamWriter) SetProvenance(p *WShardProvenance) {
 }
 
 // WriteTimestep writes a single timestep of data.
+// t must be >= 0, fit in int32, and be strictly increasing across calls.
 func (w *WShardStreamWriter) WriteTimestep(t int, obs, acts map[string][]byte, reward float32, done bool) error {
 	if !w.started {
 		return fmt.Errorf("wshard stream: call BeginEpisode first")
@@ -145,6 +170,28 @@ func (w *WShardStreamWriter) WriteTimestep(t int, obs, acts map[string][]byte, r
 	}
 	if w.timestepCount >= w.maxTimesteps {
 		return fmt.Errorf("wshard stream: max timesteps (%d) exceeded", w.maxTimesteps)
+	}
+	if t < 0 || int64(t) > math.MaxInt32 {
+		return fmt.Errorf("wshard stream: timestep %d out of valid int32 range [0, %d]", t, math.MaxInt32)
+	}
+	if len(w.ticks) > 0 && int32(t) <= w.ticks[len(w.ticks)-1] {
+		return fmt.Errorf("wshard stream: non-monotonic timestep %d (previous %d)", t, w.ticks[len(w.ticks)-1])
+	}
+
+	// Validate byte sizes against declared channel definitions before mutating buffers.
+	for name, data := range obs {
+		if def := w.defs[name]; def != nil {
+			if want := def.ElementBytes(); want > 0 && len(data) != want {
+				return fmt.Errorf("wshard stream: observation %q timestep %d byte length %d != expected %d", name, t, len(data), want)
+			}
+		}
+	}
+	for name, data := range acts {
+		if def := w.defs[name]; def != nil {
+			if want := def.ElementBytes(); want > 0 && len(data) != want {
+				return fmt.Errorf("wshard stream: action %q timestep %d byte length %d != expected %d", name, t, len(data), want)
+			}
+		}
 	}
 
 	for name, data := range obs {
@@ -156,13 +203,15 @@ func (w *WShardStreamWriter) WriteTimestep(t int, obs, acts map[string][]byte, r
 
 	w.rewards = append(w.rewards, reward)
 	w.dones = append(w.dones, done)
+	w.ticks = append(w.ticks, int32(t))
 	w.timestepCount++
 
 	return nil
 }
 
-// EndEpisode finalizes the episode. Writes a clean wshard file and atomically
-// renames .partial to the final path. Returns total file size.
+// EndEpisode finalizes the episode. Writes a clean wshard file (honoring
+// WithStreamCompression) and atomically renames .partial to the final path.
+// Returns total file size.
 func (w *WShardStreamWriter) EndEpisode() (int64, error) {
 	if !w.started {
 		return 0, fmt.Errorf("wshard stream: not started")
@@ -181,7 +230,7 @@ func (w *WShardStreamWriter) EndEpisode() (int64, error) {
 		}
 		if def != nil {
 			ch.DType = def.DType
-			ch.Shape = def.Shape
+			ch.Shape = nonNilShape(def.Shape)
 			ch.Modality = def.Modality
 		}
 		observations[name] = ch
@@ -196,9 +245,18 @@ func (w *WShardStreamWriter) EndEpisode() (int64, error) {
 		}
 		if def != nil {
 			ch.DType = def.DType
-			ch.Shape = def.Shape
+			ch.Shape = nonNilShape(def.Shape)
+			ch.Modality = def.Modality
 		}
 		actions[name] = ch
+	}
+
+	var customTicks []int32
+	for i, tick := range w.ticks {
+		if tick != int32(i) {
+			customTicks = w.ticks
+			break
+		}
 	}
 
 	ep := &WShardEpisode{
@@ -210,23 +268,24 @@ func (w *WShardStreamWriter) EndEpisode() (int64, error) {
 		Actions:      actions,
 		Rewards:      w.rewards,
 		Terminations: w.dones,
+		Ticks:        customTicks,
 		Provenance:   w.provenance,
 	}
 
-	// Write to .partial path first, then rename
-	if err := CreateWShard(w.partialPath, ep); err != nil {
+	// Write to .partial path first, honoring stream compression option, then rename
+	opts := CreateWShardOptions{
+		Compression: w.compression,
+	}
+	if err := CreateWShardWithOptions(w.partialPath, ep, opts); err != nil {
 		os.Remove(w.partialPath)
 		return 0, fmt.Errorf("wshard stream: write episode: %w", err)
 	}
 
-	// Atomic rename. CreateWShard has already synced the .partial's contents,
-	// so the rename only publishes bytes the disk has actually taken.
+	// Atomic rename. CreateWShardWithOptions has already synced .partial's
+	// contents, so the rename only publishes bytes the disk has actually taken.
 	if err := os.Rename(w.partialPath, w.path); err != nil {
 		return 0, fmt.Errorf("wshard stream: rename: %w", err)
 	}
-	// Sync the directory so the rename itself survives a crash. Best effort:
-	// losing it only leaves the .partial behind, which is the safe outcome,
-	// and not every platform lets you sync a directory handle.
 	if d, err := os.Open(filepath.Dir(w.path)); err == nil {
 		_ = d.Sync()
 		_ = d.Close()
