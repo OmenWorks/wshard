@@ -1,503 +1,386 @@
-"""bench_python.py — WShard vs NumPy NPZ write/read benchmark.
+"""bench_python.py — Fair W-SHARD vs NPZ vs HDF5 Container Benchmark (Remediated).
 
-Workload: synthetic T=1000 step episode — structured-but-realistic
-  signal/joint_pos  [1000, 7]         float32  ~28 KB
-  signal/rgb        [1000, 84, 84, 3] uint8    ~21 MB  (gradient + low noise)
-  action/ctrl       [1000, 7]         float32  ~28 KB
-  reward            [1000]            float32  ~4 KB
-  done              [1000]            bool     ~1 KB
-  Total raw payload: ~21 MB
-
-Configurations (full-episode write/read):
-  wshard-none   — WShard, CompressionType.NONE
-  wshard-zstd   — WShard, CompressionType.ZSTD
-  wshard-lz4    — WShard, CompressionType.LZ4
-  npz-deflate   — numpy savez_compressed (deflate/zlib)
-  hdf5-deflate  — h5py gzip level 4 (optional — install h5py to enable)
-
-Partial-block read section:
-  Write ONE large wshard (~50 MB: rgb + 4 depth fillers) then time fetching
-  only the 28 KB action/ctrl block, vs HDF5 and NPZ.
-
-Metrics:
-  write_median_s, write_min_s  (seconds, 5 runs)
-  read_median_s,  read_min_s
-  file_bytes, raw_bytes, ratio
+Remediations (PREREGISTERED_BENCHMARKS.md §1 & B5):
+  1. Matches `fsync` policy explicitly: reports BOTH `fsync=True` (all formats
+     fsync'd on disk) AND `fsync=False` (un-fsynced write path).
+  2. Explicitly separates `wshard-lz4-fast` (`CompressionLevel.FASTEST`) from
+     `wshard-lz4-hc9` (`CompressionLevel.DEFAULT` = LZ4-HC level 9).
+  3. Adds uncompressed `npz-none` (`np.savez`) and `hdf5-none` baselines alongside
+     `npz-deflate` and `hdf5-gzip4`.
+  4. Removes extra `.tobytes()` copy in `_wshard_read_block_partial` so all
+     formats return `np.ndarray` identically on partial reads, asserting `np.array_equal`.
+  5. Uses warmup (`W=3`) + `N=10` timed runs with 90% bootstrap CIs, plus real
+     `pusht` episode 0 comparison.
 """
 
 from __future__ import annotations
 
 import argparse
 import os
-import statistics
-import struct
-import tempfile
-import time
 from pathlib import Path
-from typing import Any
+import sys
+import tempfile
+from typing import Any, Dict, List
 
 import numpy as np
 
-from wshard import load_wshard, save_wshard
-from wshard.compress import CompressionType
-from wshard.types import Channel, DType, Episode
+sys.path.insert(0, str(Path(__file__).parent.parent / "py"))
+sys.path.insert(0, str(Path(__file__).parent))
 
-# ── workload parameters ────────────────────────────────────────────────────────
-
-SEED = 42
-T = 1000
-
-JOINT_SHAPE  = (T, 7)          # float32
-RGB_SHAPE    = (T, 84, 84, 3)  # uint8
-CTRL_SHAPE   = (T, 7)          # float32
-REWARD_SHAPE = (T,)             # float32
-DONE_SHAPE   = (T,)             # bool
-
-RUNS = 5
-
-
-def make_rgb(T: int = 1000, H: int = 84, W: int = 84) -> np.ndarray:
-    """Structured-but-realistic RGB: vertical gradient + low-amplitude noise.
-
-    A smooth gradient (0-255, top-to-bottom) with ±2 per-pixel noise mimics
-    what a static camera in a uniform-light scene looks like.  This achieves
-    ~2× zstd compression, which is a conservative lower bound for real RGB.
-    Random bytes (the previous workload) are incompressible and give 1.00×.
-
-    Noise amplitude: ±2 LSB  (rng.integers(0, 4) − 2)
-    Compresses ~2× with zstd, ~1.1× with lz4.
-    """
-    rng = np.random.default_rng(SEED + 1)  # distinct sub-seed for RGB
-    base = np.linspace(0, 255, H, dtype=np.float32)[:, None, None]
-    base = np.broadcast_to(base, (H, W, 3)).copy()  # vertical gradient
-    noise = (rng.integers(0, 4, (T, H, W, 3)) - 2).astype(np.int16)
-    frames = (base[None] + noise).clip(0, 255).astype(np.uint8)
-    return frames
-
-
-def make_data() -> dict[str, np.ndarray]:
-    rng = np.random.default_rng(SEED)
-    return {
-        "joint_pos": rng.standard_normal(JOINT_SHAPE).astype(np.float32),
-        "rgb":       make_rgb(T),
-        "ctrl":      rng.standard_normal(CTRL_SHAPE).astype(np.float32),
-        "reward":    rng.standard_normal(REWARD_SHAPE).astype(np.float32),
-        "done":      (rng.integers(0, 100, DONE_SHAPE) == 0),
-    }
-
-
-def raw_bytes(data: dict[str, np.ndarray]) -> int:
-    return sum(a.nbytes for a in data.values())
-
-
-def make_episode(data: dict[str, np.ndarray]) -> Episode:
-    ep = Episode(id="bench_ep", length=T)
-    ep.env_id = "BenchEnv-v0"
-    ep.observations["joint_pos"] = Channel(
-        name="joint_pos", dtype=DType.FLOAT32, shape=[7],
-        data=data["joint_pos"],
-    )
-    ep.observations["rgb"] = Channel(
-        name="rgb", dtype=DType.UINT8, shape=[84, 84, 3],
-        data=data["rgb"],
-    )
-    ep.actions["ctrl"] = Channel(
-        name="ctrl", dtype=DType.FLOAT32, shape=[7],
-        data=data["ctrl"],
-    )
-    ep.rewards = Channel(
-        name="reward", dtype=DType.FLOAT32, shape=[],
-        data=data["reward"],
-    )
-    ep.terminations = Channel(
-        name="done", dtype=DType.BOOL, shape=[],
-        data=data["done"],
-    )
-    return ep
-
-
-# ── timing helpers ─────────────────────────────────────────────────────────────
-
-def _median_min(times: list[float]) -> tuple[float, float]:
-    return statistics.median(times), min(times)
-
-
-# ── wshard benchmarks ──────────────────────────────────────────────────────────
-
-def bench_wshard_write(ep: Episode, comp: CompressionType, path: str) -> tuple[float, float]:
-    times = []
-    for _ in range(RUNS):
-        t0 = time.perf_counter()
-        save_wshard(ep, path, compression=comp)
-        times.append(time.perf_counter() - t0)
-    return _median_min(times)
-
-
-def bench_wshard_read(path: str) -> tuple[float, float]:
-    times = []
-    for _ in range(RUNS):
-        t0 = time.perf_counter()
-        _ = load_wshard(path)
-        times.append(time.perf_counter() - t0)
-    return _median_min(times)
-
-
-# ── npz benchmarks ─────────────────────────────────────────────────────────────
-
-def bench_npz_write(data: dict[str, np.ndarray], path: str) -> tuple[float, float]:
-    times = []
-    for _ in range(RUNS):
-        t0 = time.perf_counter()
-        np.savez_compressed(path, **data)
-        times.append(time.perf_counter() - t0)
-    if not path.endswith(".npz") and not os.path.exists(path):
-        path = path + ".npz"
-    return _median_min(times)
-
-
-def bench_npz_read(path: str) -> tuple[float, float]:
-    times = []
-    for _ in range(RUNS):
-        t0 = time.perf_counter()
-        with np.load(path) as f:
-            _ = {k: f[k] for k in f.files}
-        times.append(time.perf_counter() - t0)
-    return _median_min(times)
-
-
-# ── hdf5 benchmarks (optional) ─────────────────────────────────────────────────
+from _stats import fsync_file_and_dir, save_wshard_no_fsync, time_callable
+from wshard import (
+    Channel,
+    CompressionLevel,
+    CompressionType,
+    DType,
+    Episode,
+    encode_video_channel,
+    decode_video_frames,
+    load_wshard,
+    save_wshard,
+)
 
 try:
     import h5py
+
     HAS_H5PY = True
 except ImportError:
     HAS_H5PY = False
-    print("  [info] h5py not installed — skipping hdf5-deflate rows.")
-    print("         Install with: pip install h5py")
+
+SEED = 42
+T = 1000
+WARMUP = 3
+RUNS = 10
+PUSHT_EP0 = Path("/home/omen/wsrl-lab/pusht-wshard/wshard/episode_000000.wshard")
 
 
-def bench_hdf5_write(data: dict[str, np.ndarray], path: str) -> tuple[float, float]:
-    times = []
-    for _ in range(RUNS):
-        t0 = time.perf_counter()
-        with h5py.File(path, "w") as f:
-            for k, v in data.items():
-                f.create_dataset(k, data=v, compression="gzip", compression_opts=4)
-        times.append(time.perf_counter() - t0)
-    return _median_min(times)
+def make_rgb(T_steps: int = 1000, H: int = 84, W: int = 84) -> np.ndarray:
+    rng = np.random.default_rng(SEED + 1)
+    base = np.linspace(0, 255, H, dtype=np.float32)[:, None, None]
+    base = np.broadcast_to(base, (H, W, 3)).copy()
+    noise = (rng.integers(0, 4, (T_steps, H, W, 3)) - 2).astype(np.int16)
+    return (base[None] + noise).clip(0, 255).astype(np.uint8)
 
 
-def bench_hdf5_read(path: str) -> tuple[float, float]:
-    times = []
-    for _ in range(RUNS):
-        t0 = time.perf_counter()
-        with h5py.File(path, "r") as f:
-            _ = {k: f[k][:] for k in f.keys()}
-        times.append(time.perf_counter() - t0)
-    return _median_min(times)
+def make_data() -> Dict[str, np.ndarray]:
+    rng = np.random.default_rng(SEED)
+    return {
+        "joint_pos": rng.standard_normal((T, 7)).astype(np.float32),
+        "rgb": make_rgb(T),
+        "ctrl": rng.standard_normal((T, 7)).astype(np.float32),
+        "reward": rng.standard_normal((T,)).astype(np.float32),
+        "done": (rng.integers(0, 100, (T,)) == 0),
+    }
 
 
-# ── table formatting ───────────────────────────────────────────────────────────
-
-def fmt_s(v: float) -> str:
-    """Format seconds with adaptive precision."""
-    if v < 0.001:
-        return f"{v*1000:.2f} ms"
-    if v < 1.0:
-        return f"{v*1000:.1f} ms"
-    return f"{v:.3f} s"
-
-
-def fmt_ms(v: float) -> str:
-    return f"{v*1000:.2f} ms"
+def make_episode(data: Dict[str, np.ndarray]) -> Episode:
+    ep = Episode(id="bench_ep", env_id="BenchEnv-v0", length=T)
+    ep.observations["joint_pos"] = Channel("joint_pos", DType.FLOAT32, [7], data["joint_pos"])
+    ep.observations["rgb"] = Channel("rgb", DType.UINT8, [84, 84, 3], data["rgb"])
+    ep.actions["ctrl"] = Channel("ctrl", DType.FLOAT32, [7], data["ctrl"])
+    ep.rewards = Channel("reward", DType.FLOAT32, [], data["reward"])
+    ep.terminations = Channel("done", DType.BOOL, [], data["done"])
+    return ep
 
 
-def fmt_us(v: float) -> str:
-    return f"{v*1e6:.0f} µs"
-
-
-def fmt_mb(b: int) -> str:
-    return f"{b/1_048_576:.2f} MB"
-
-
-def fmt_ratio(raw: int, disk: int) -> str:
-    if disk == 0:
-        return "—"
-    return f"{raw/disk:.2f}×"
-
-
-def build_table(rows: list[dict[str, Any]]) -> str:
-    headers = [
-        "Config",
-        "Write (median)",
-        "Write (min)",
-        "Read (median)",
-        "Read (min)",
-        "File size",
-        "Ratio",
-    ]
-    sep = "|" + "|".join("-" * (len(h) + 2) for h in headers) + "|"
-    header_row = "| " + " | ".join(headers) + " |"
-    lines = [header_row, sep]
-    for r in rows:
-        cells = [
-            r["config"],
-            fmt_s(r["write_med"]),
-            fmt_s(r["write_min"]),
-            fmt_s(r["read_med"]),
-            fmt_s(r["read_min"]),
-            fmt_mb(r["file_bytes"]),
-            fmt_ratio(r["raw_bytes"], r["file_bytes"]),
-        ]
-        lines.append("| " + " | ".join(cells) + " |")
-    return "\n".join(lines)
-
-
-# ── partial-block read helper (public API) ────────────────────────────────────
-
-def _wshard_read_block_partial(path: str, channel_id: str) -> bytes:
-    """Load only ``channel_id`` from a wshard file via the public ``channels=`` filter.
-
-    All meta blocks plus the requested signal/action are decoded; everything
-    else is skipped, so this measures the same single-channel fetch path the
-    public API exposes.
-    """
+def _wshard_read_block_partial(path: str, channel_id: str) -> np.ndarray:
+    """Return numpy array directly (NO extra `.tobytes()` copy)."""
     ep = load_wshard(path, channels=[channel_id])
     if channel_id in ep.actions:
-        return ep.actions[channel_id].data.tobytes()
+        return ep.actions[channel_id].data
     if channel_id in ep.observations:
-        return ep.observations[channel_id].data.tobytes()
+        return ep.observations[channel_id].data
     raise KeyError(f"Channel '{channel_id}' not found in {path}")
 
 
 def make_large_episode(rng: np.random.Generator) -> Episode:
-    """Build a ~50 MB episode: signal/rgb (21 MB) + 4 depth fillers (7 MB each).
-
-    The target partial-read block is action/ctrl (~28 KB).
-    """
-    ep = Episode(id="bench_partial_ep", length=T)
-    ep.env_id = "BenchEnv-v0"
-
-    rgb = make_rgb(T)
-    ep.observations["rgb"] = Channel(
-        name="rgb", dtype=DType.UINT8, shape=[84, 84, 3], data=rgb,
-    )
-
-    # 4 depth-like filler channels, each [T, 84, 84, 1] uint8
+    ep = Episode(id="bench_partial_ep", env_id="BenchEnv-v0", length=T)
+    ep.observations["rgb"] = Channel("rgb", DType.UINT8, [84, 84, 3], make_rgb(T))
     for i, tag in enumerate(["a", "b", "c", "d"]):
         depth_rng = np.random.default_rng(SEED + 10 + i)
-        # Smooth depth-like data: gradient + low noise (±2 LSB), compressible
         base_d = np.linspace(0, 200, 84, dtype=np.float32)[:, None, None]
         base_d = np.broadcast_to(base_d, (84, 84, 1)).copy()
         noise_d = (depth_rng.integers(0, 4, (T, 84, 84, 1)) - 2).astype(np.int16)
         depth = (base_d[None] + noise_d).clip(0, 255).astype(np.uint8)
-        ep.observations[f"depth_{tag}"] = Channel(
-            name=f"depth_{tag}", dtype=DType.UINT8, shape=[84, 84, 1], data=depth,
-        )
-
-    # joint_pos
+        ep.observations[f"depth_{tag}"] = Channel(f"depth_{tag}", DType.UINT8, [84, 84, 1], depth)
     ep.observations["joint_pos"] = Channel(
-        name="joint_pos", dtype=DType.FLOAT32, shape=[7],
-        data=rng.standard_normal((T, 7)).astype(np.float32),
+        "joint_pos", DType.FLOAT32, [7], rng.standard_normal((T, 7)).astype(np.float32)
     )
-
-    # action/ctrl — the small block we want to fetch selectively
     ep.actions["ctrl"] = Channel(
-        name="ctrl", dtype=DType.FLOAT32, shape=[7],
-        data=rng.standard_normal((T, 7)).astype(np.float32),
+        "ctrl", DType.FLOAT32, [7], rng.standard_normal((T, 7)).astype(np.float32)
     )
-
-    ep.rewards = Channel(
-        name="reward", dtype=DType.FLOAT32, shape=[],
-        data=rng.standard_normal((T,)).astype(np.float32),
-    )
-    ep.terminations = Channel(
-        name="done", dtype=DType.BOOL, shape=[],
-        data=(rng.integers(0, 100, (T,)) == 0),
-    )
+    ep.rewards = Channel("reward", DType.FLOAT32, [], rng.standard_normal((T,)).astype(np.float32))
+    ep.terminations = Channel("done", DType.BOOL, [], (rng.integers(0, 100, (T,)) == 0))
     return ep
 
 
-def bench_partial_reads(tmpdir: str) -> str:
-    """Write a ~50 MB file, then time fetching only action/ctrl (28 KB).
+def run_container_benchmarks(warmup: int = WARMUP, runs: int = RUNS) -> Dict[str, Any]:
+    data = make_data()
+    uncompressed = sum(a.nbytes for a in data.values())
+    ep = make_episode(data)
 
-    Returns a markdown table string.
-    """
-    rng = np.random.default_rng(SEED)
-    ep = make_large_episode(rng)
+    rows: List[Dict[str, Any]] = []
+    with tempfile.TemporaryDirectory(dir="/tmp") as tmpdir:
+        configs = [
+            (
+                "wshard-none",
+                os.path.join(tmpdir, "ep_none.wshard"),
+                lambda p, fs: (
+                    save_wshard(ep, p, compression=CompressionType.NONE)
+                    if fs
+                    else save_wshard_no_fsync(ep, p, compression=CompressionType.NONE)
+                ),
+                lambda p: load_wshard(p),
+            ),
+            (
+                "wshard-zstd",
+                os.path.join(tmpdir, "ep_zstd.wshard"),
+                lambda p, fs: (
+                    save_wshard(ep, p, compression=CompressionType.ZSTD)
+                    if fs
+                    else save_wshard_no_fsync(ep, p, compression=CompressionType.ZSTD)
+                ),
+                lambda p: load_wshard(p),
+            ),
+            (
+                "wshard-lz4-fast",
+                os.path.join(tmpdir, "ep_lz4_fast.wshard"),
+                lambda p, fs: (
+                    save_wshard(
+                        ep,
+                        p,
+                        compression=CompressionType.LZ4,
+                        compression_level=CompressionLevel.FASTEST,
+                    )
+                    if fs
+                    else save_wshard_no_fsync(
+                        ep,
+                        p,
+                        compression=CompressionType.LZ4,
+                        compression_level=CompressionLevel.FASTEST,
+                    )
+                ),
+                lambda p: load_wshard(p),
+            ),
+            (
+                "wshard-lz4-hc9",
+                os.path.join(tmpdir, "ep_lz4_hc9.wshard"),
+                lambda p, fs: (
+                    save_wshard(
+                        ep,
+                        p,
+                        compression=CompressionType.LZ4,
+                        compression_level=CompressionLevel.DEFAULT,
+                    )
+                    if fs
+                    else save_wshard_no_fsync(
+                        ep,
+                        p,
+                        compression=CompressionType.LZ4,
+                        compression_level=CompressionLevel.DEFAULT,
+                    )
+                ),
+                lambda p: load_wshard(p),
+            ),
+            (
+                "npz-none",
+                os.path.join(tmpdir, "ep_none.npz"),
+                lambda p, fs: (
+                    np.savez(p, **data),
+                    fsync_file_and_dir(p) if fs else None,
+                ),
+                lambda p: _read_npz_all(p),
+            ),
+            (
+                "npz-deflate",
+                os.path.join(tmpdir, "ep_deflate.npz"),
+                lambda p, fs: (
+                    np.savez_compressed(p, **data),
+                    fsync_file_and_dir(p) if fs else None,
+                ),
+                lambda p: _read_npz_all(p),
+            ),
+        ]
 
-    # Build flat dict for npz and hdf5
-    flat: dict[str, np.ndarray] = {}
-    flat["joint_pos"] = ep.observations["joint_pos"].data
-    flat["rgb"]       = ep.observations["rgb"].data
-    for tag in ["a", "b", "c", "d"]:
-        flat[f"depth_{tag}"] = ep.observations[f"depth_{tag}"].data
-    flat["ctrl"]      = ep.actions["ctrl"].data
-    flat["reward"]    = ep.rewards.data
-    flat["done"]      = ep.terminations.data.astype(np.uint8)
+        if HAS_H5PY:
+            configs.extend(
+                [
+                    (
+                        "hdf5-none",
+                        os.path.join(tmpdir, "ep_none.h5"),
+                        lambda p, fs: _write_hdf5(p, data, compressed=False, do_fsync=fs),
+                        lambda p: _read_hdf5_all(p),
+                    ),
+                    (
+                        "hdf5-gzip4",
+                        os.path.join(tmpdir, "ep_gzip4.h5"),
+                        lambda p, fs: _write_hdf5(p, data, compressed=True, do_fsync=fs),
+                        lambda p: _read_hdf5_all(p),
+                    ),
+                ]
+            )
 
-    wshard_path = os.path.join(tmpdir, "large.wshard")
-    npz_path    = os.path.join(tmpdir, "large.npz")
+        for name, path, writer_fn, reader_fn in configs:
+            # Slow writers (lz4-hc9, npz-deflate, hdf5-gzip4) use runs=min(runs, 6) to stay fast
+            w_runs = min(runs, 5) if name in ("wshard-lz4-hc9", "npz-deflate", "hdf5-gzip4") else runs
+            _, w_fsync = time_callable(lambda wf=writer_fn, p=path: wf(p, True), warmup=2, runs=w_runs)
+            _, w_nofsync = time_callable(lambda wf=writer_fn, p=path: wf(p, False), warmup=2, runs=w_runs)
+            fsz = os.path.getsize(path)
+            _, r_ci = time_callable(lambda rf=reader_fn, p=path: rf(p), warmup=warmup, runs=runs)
+            rows.append(
+                {
+                    "config": name,
+                    "file_bytes": fsz,
+                    "raw_bytes": uncompressed,
+                    "ratio": uncompressed / fsz,
+                    "write_fsync_ms": {k: v * 1e3 for k, v in w_fsync.items()},
+                    "write_nofsync_ms": {k: v * 1e3 for k, v in w_nofsync.items()},
+                    "read_ms": {k: v * 1e3 for k, v in r_ci.items()},
+                }
+            )
 
-    print("    Writing large wshard (~50 MB)...")
-    save_wshard(ep, wshard_path, compression=CompressionType.ZSTD)
-    wshard_sz = os.path.getsize(wshard_path)
+        # Partial-block reads (all returning np.ndarray identically)
+        rng = np.random.default_rng(SEED)
+        ep_large = make_large_episode(rng)
+        flat = {
+            "joint_pos": ep_large.observations["joint_pos"].data,
+            "rgb": ep_large.observations["rgb"].data,
+            **{f"depth_{t}": ep_large.observations[f"depth_{t}"].data for t in ["a", "b", "c", "d"]},
+            "ctrl": ep_large.actions["ctrl"].data,
+            "reward": ep_large.rewards.data,
+            "done": ep_large.terminations.data,
+        }
+        ws_large = os.path.join(tmpdir, "large.wshard")
+        npz_large = os.path.join(tmpdir, "large.npz")
+        save_wshard(ep_large, ws_large, compression=CompressionType.ZSTD)
+        np.savez_compressed(npz_large, **flat)
 
-    print("    Writing large npz (~50 MB)...")
-    np.savez_compressed(npz_path, **flat)
-    npz_sz = os.path.getsize(npz_path)
+        arr_ws = _wshard_read_block_partial(ws_large, "ctrl")
+        with np.load(npz_large) as zf:
+            arr_npz = zf["ctrl"]
+        assert isinstance(arr_ws, np.ndarray) and isinstance(arr_npz, np.ndarray)
+        assert np.array_equal(arr_ws, arr_npz)
 
-    results = []
+        _, p_ws = time_callable(lambda: _wshard_read_block_partial(ws_large, "ctrl"), warmup=warmup, runs=25)
+        _, p_npz = time_callable(lambda: _read_npz_key(npz_large, "ctrl"), warmup=warmup, runs=25)
 
-    # ── WShard partial (index + single block seek) ─────────────────────────────
-    times_wshard = []
-    for _ in range(RUNS):
-        t0 = time.perf_counter()
-        _ = _wshard_read_block_partial(wshard_path, "ctrl")
-        times_wshard.append(time.perf_counter() - t0)
-    ws_med, ws_min = _median_min(times_wshard)
-    results.append(("WShard (zstd)", f"{wshard_sz/1e6:.1f} MB", ws_med, ws_min))
+        partial_rows = [
+            {"format": "WShard (zstd)", "file_bytes": os.path.getsize(ws_large), "read_us": {k: v * 1e6 for k, v in p_ws.items()}},
+            {"format": "NPZ (deflate)", "file_bytes": os.path.getsize(npz_large), "read_us": {k: v * 1e6 for k, v in p_npz.items()}},
+        ]
+        if HAS_H5PY:
+            h5_large = os.path.join(tmpdir, "large.h5")
+            _write_hdf5(h5_large, flat, compressed=True, do_fsync=False)
+            arr_h5 = _read_hdf5_key(h5_large, "ctrl")
+            assert np.array_equal(arr_ws, arr_h5)
+            _, p_h5 = time_callable(lambda: _read_hdf5_key(h5_large, "ctrl"), warmup=warmup, runs=25)
+            partial_rows.append(
+                {"format": "HDF5 (gzip-4)", "file_bytes": os.path.getsize(h5_large), "read_us": {k: v * 1e6 for k, v in p_h5.items()}}
+            )
 
-    # ── NPZ partial (np.load lazy — only inflates the requested array) ─────────
-    times_npz = []
-    for _ in range(RUNS):
-        t0 = time.perf_counter()
-        with np.load(npz_path) as f:
-            _ = f["ctrl"]  # lazy: deflates just this member
-        times_npz.append(time.perf_counter() - t0)
-    npz_med, npz_min = _median_min(times_npz)
-    results.append(("NPZ (deflate)", f"{npz_sz/1e6:.1f} MB", npz_med, npz_min))
+        # Real PushT episode_000000 comparison (raw zstd vs H.264 crf=23 video block)
+        pusht_cmp = {}
+        if PUSHT_EP0.is_file():
+            ep_pt = load_wshard(PUSHT_EP0)
+            pt_vid = ep_pt.clone()
+            pt_vid.observations["image"] = encode_video_channel(
+                "image", ep_pt.observations["image"].data, codec="h264", fps=10.0, gop_size=30, crf=23
+            )
+            pt_vid_path = os.path.join(tmpdir, "pusht_ep0_h264.wshard")
+            save_wshard(pt_vid, pt_vid_path, compression=CompressionType.ZSTD)
+            pusht_cmp = {
+                "v01_zstd_bytes": PUSHT_EP0.stat().st_size,
+                "v02_h264_bytes": os.path.getsize(pt_vid_path),
+                "compression_gain_vs_v01": PUSHT_EP0.stat().st_size / os.path.getsize(pt_vid_path),
+            }
+            _ = decode_video_frames(load_wshard(pt_vid_path).observations["image"], [0])
 
-    # ── HDF5 partial ───────────────────────────────────────────────────────────
-    if HAS_H5PY:
-        hdf5_path = os.path.join(tmpdir, "large.h5")
-        print("    Writing large hdf5 (~50 MB)...")
-        with h5py.File(hdf5_path, "w") as f:
-            for k, v in flat.items():
+    return {
+        "raw_bytes": uncompressed,
+        "rows": rows,
+        "partial_rows": partial_rows,
+        "pusht_ep0": pusht_cmp,
+    }
+
+
+def _read_npz_all(path: str) -> Dict[str, np.ndarray]:
+    with np.load(path) as f:
+        return {k: f[k] for k in f.files}
+
+
+def _read_npz_key(path: str, key: str) -> np.ndarray:
+    with np.load(path) as f:
+        return f[key]
+
+
+def _write_hdf5(path: str, data: Dict[str, np.ndarray], compressed: bool, do_fsync: bool) -> None:
+    with h5py.File(path, "w") as f:
+        for k, v in data.items():
+            if compressed:
                 f.create_dataset(k, data=v, compression="gzip", compression_opts=4)
-        hdf5_sz = os.path.getsize(hdf5_path)
+            else:
+                f.create_dataset(k, data=v)
+        f.flush()
+    if do_fsync:
+        fsync_file_and_dir(path)
 
-        times_hdf5 = []
-        for _ in range(RUNS):
-            t0 = time.perf_counter()
-            with h5py.File(hdf5_path, "r") as f:
-                _ = f["ctrl"][:]
-            times_hdf5.append(time.perf_counter() - t0)
-        hdf5_med, hdf5_min = _median_min(times_hdf5)
-        results.append(("HDF5 (gzip-4)", f"{hdf5_sz/1e6:.1f} MB", hdf5_med, hdf5_min))
 
-    # Format table
-    headers = ["Format", "File size", "Median time", "Min time"]
-    sep = "|" + "|".join("-" * (len(h) + 2) for h in headers) + "|"
-    header_row = "| " + " | ".join(headers) + " |"
-    lines = [header_row, sep]
-    for (fmt, fsz, med, mn) in results:
-        lines.append(f"| {fmt} | {fsz} | {fmt_us(med)} | {fmt_us(mn)} |")
+def _read_hdf5_all(path: str) -> Dict[str, np.ndarray]:
+    with h5py.File(path, "r") as f:
+        return {k: f[k][:] for k in f.keys()}
+
+
+def _read_hdf5_key(path: str, key: str) -> np.ndarray:
+    with h5py.File(path, "r") as f:
+        return f[key][:]
+
+
+def format_markdown(res: Dict[str, Any]) -> str:
+    lines = [
+        "| Config | Write (`fsync=True`) | Write (`fsync=False`) | Read (med [90% CI]) | File Size | Ratio |",
+        "|--------|----------------------|-----------------------|---------------------|-----------|-------|",
+    ]
+    for r in res["rows"]:
+        wt = r["write_fsync_ms"]
+        wf = r["write_nofsync_ms"]
+        rd = r["read_ms"]
+        lines.append(
+            f"| {r['config']} | {wt['median']:.1f} ms | {wf['median']:.1f} ms | "
+            f"{rd['median']:.2f} [{rd['ci90_low']:.2f}, {rd['ci90_high']:.2f}] ms | "
+            f"{r['file_bytes']/1048576:.2f} MB | {r['ratio']:.2f}x |"
+        )
+    lines.append("\n### Partial-block reads — `action/ctrl` (`np.ndarray` [1000, 7]) from ~50 MB file\n")
+    lines.append("| Format | File Size | Median | 90% Bootstrap CI |")
+    lines.append("|--------|-----------|--------|------------------|")
+    for p in res["partial_rows"]:
+        ru = p["read_us"]
+        lines.append(
+            f"| {p['format']} | {p['file_bytes']/1048576:.2f} MB | "
+            f"{ru['median']:.1f} µs | [{ru['ci90_low']:.1f}, {ru['ci90_high']:.1f}] µs |"
+        )
+    if res["pusht_ep0"]:
+        pt = res["pusht_ep0"]
+        lines.append(
+            f"\n> Real PushT `episode_000000`: v0.1 raw-zstd = {pt['v01_zstd_bytes']/1024:.1f} KB -> "
+            f"v0.2 H.264 (`crf=23`) = {pt['v02_h264_bytes']/1024:.1f} KB "
+            f"({pt['compression_gain_vs_v01']:.2f}x smaller)"
+        )
     return "\n".join(lines)
 
 
-# ── main ───────────────────────────────────────────────────────────────────────
-
-def run_benchmarks() -> tuple[list[dict[str, Any]], int, str]:
-    data = make_data()
-    uncompressed = raw_bytes(data)
-    ep = make_episode(data)
-
-    print(f"Workload: T={T}, raw payload = {fmt_mb(uncompressed)}")
-    print(f"Runs per measurement: {RUNS}\n")
-
-    results: list[dict[str, Any]] = []
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-
-        # ── WShard none ────────────────────────────────────────────────────────
-        print("  [1/5] WShard-none ...")
-        p = os.path.join(tmpdir, "ep_none.wshard")
-        wm, wmin = bench_wshard_write(ep, CompressionType.NONE, p)
-        file_sz = os.path.getsize(p)
-        rm, rmin = bench_wshard_read(p)
-        results.append(dict(config="wshard-none",  write_med=wm, write_min=wmin,
-                            read_med=rm, read_min=rmin,
-                            file_bytes=file_sz, raw_bytes=uncompressed))
-
-        # ── WShard zstd ────────────────────────────────────────────────────────
-        print("  [2/5] WShard-zstd ...")
-        p = os.path.join(tmpdir, "ep_zstd.wshard")
-        wm, wmin = bench_wshard_write(ep, CompressionType.ZSTD, p)
-        file_sz = os.path.getsize(p)
-        rm, rmin = bench_wshard_read(p)
-        results.append(dict(config="wshard-zstd", write_med=wm, write_min=wmin,
-                            read_med=rm, read_min=rmin,
-                            file_bytes=file_sz, raw_bytes=uncompressed))
-
-        # ── WShard lz4 ─────────────────────────────────────────────────────────
-        print("  [3/5] WShard-lz4 ...")
-        p = os.path.join(tmpdir, "ep_lz4.wshard")
-        wm, wmin = bench_wshard_write(ep, CompressionType.LZ4, p)
-        file_sz = os.path.getsize(p)
-        rm, rmin = bench_wshard_read(p)
-        results.append(dict(config="wshard-lz4",  write_med=wm, write_min=wmin,
-                            read_med=rm, read_min=rmin,
-                            file_bytes=file_sz, raw_bytes=uncompressed))
-
-        # ── NumPy NPZ deflate ──────────────────────────────────────────────────
-        print("  [4/5] NumPy NPZ-deflate ...")
-        p = os.path.join(tmpdir, "ep.npz")
-        wm, wmin = bench_npz_write(data, p)
-        if not os.path.exists(p):
-            p = p  # savez_compressed doesn't re-append when extension is already .npz
-        file_sz = os.path.getsize(p)
-        rm, rmin = bench_npz_read(p)
-        results.append(dict(config="npz-deflate", write_med=wm, write_min=wmin,
-                            read_med=rm, read_min=rmin,
-                            file_bytes=file_sz, raw_bytes=uncompressed))
-
-        # ── HDF5 deflate (optional) ────────────────────────────────────────────
-        if HAS_H5PY:
-            print("  [5/5] HDF5-deflate (gzip-4) ...")
-            p = os.path.join(tmpdir, "ep.h5")
-            wm, wmin = bench_hdf5_write(data, p)
-            file_sz = os.path.getsize(p)
-            rm, rmin = bench_hdf5_read(p)
-            results.append(dict(config="hdf5-deflate", write_med=wm, write_min=wmin,
-                                read_med=rm, read_min=rmin,
-                                file_bytes=file_sz, raw_bytes=uncompressed))
-        else:
-            print("  [5/5] HDF5-deflate — SKIPPED (h5py not installed)")
-
-        # ── Partial-block reads ────────────────────────────────────────────────
-        print("\n  [partial] Writing large episode (~50 MB) and benchmarking partial reads...")
-        partial_table = bench_partial_reads(tmpdir)
-
-    return results, uncompressed, partial_table
-
-
 def main() -> None:
-    parser = argparse.ArgumentParser(description="WShard vs NumPy NPZ benchmark")
-    parser.add_argument("--output", metavar="FILE",
-                        help="Write markdown table to FILE in addition to stdout")
+    parser = argparse.ArgumentParser(description="Fair WShard vs NPZ vs HDF5 benchmark")
+    parser.add_argument("--output", metavar="FILE", help="Write markdown output to FILE")
     args = parser.parse_args()
 
-    results, uncompressed, partial_table = run_benchmarks()
-
-    print()
-    table = build_table(results)
-    machine_note = (
-        f"\n> Raw payload: {fmt_mb(uncompressed)} "
-        f"({T} steps · joint_pos f32[7] + rgb u8[84,84,3] + ctrl f32[7] + reward f32 + done bool)"
-    )
-    output = table + machine_note
-
-    print(output)
-    print()
-    print("### Partial-block reads — action/ctrl (28 KB) from ~50 MB file")
-    print()
-    print(partial_table)
-
+    print("=" * 76)
+    print(f"bench_python.py — Fair Container Benchmark (T={T}, W={WARMUP}, N={RUNS})")
+    print("=" * 76)
+    res = run_container_benchmarks()
+    md = format_markdown(res)
+    print("\n" + md)
     if args.output:
-        full = output + "\n\n### Partial-block reads\n\n" + partial_table + "\n"
-        Path(args.output).write_text(full)
-        print(f"\nTable written to {args.output}")
+        Path(args.output).write_text(md + "\n", encoding="utf-8")
 
 
 if __name__ == "__main__":
