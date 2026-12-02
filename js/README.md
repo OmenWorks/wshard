@@ -4,11 +4,12 @@ Read-only TypeScript/JavaScript reader for the W-SHARD (World-Model Episode Shar
 
 ## Features
 
-- Full Shard v2 reader support (role=0x05)
-- Zstd (`@bokuweb/zstd-wasm`) and LZ4 block decompression
-- Sign2ndDiff residual unpacking
-- Cross-language compatible with Go and Python writers
-- TypeScript-first with full type definitions
+- Full Shard v2 reader support (role=0x05, v0.1 & Robotics v0.2) in Node.js and browsers (`openBuffer`)
+- Auto-initialized Zstd (`@bokuweb/zstd-wasm`) and hardened LZ4 block decompression
+- Security bounds enforcement (`MAX_ENTRY_COUNT`, `MAX_DECOMPRESS_SIZE`, non-overlapping blocks, duplicate-name & dtype/shape validation)
+- Sealed SHA-256 `meta/identity` verification (`verifyIdentity`), `meta/provenance`, `meta/overlay`, and `event/*` segment tracks
+- Keyframe-indexed `WVID` v1 video index parser (`parseVideoIndex`, `enclosingGop`, `minimalGopRuns`)
+- Sign2ndDiff 1-bit & multi-dimensional residual unpacking matching Go and Python bit-for-bit
 
 ## Installation
 
@@ -27,20 +28,19 @@ Then depend on it by path (`"@wshard/core": "file:../wshard/js"`) or import from
 ### Reading W-SHARD files
 
 ```typescript
-import { WShardReader, initZstd } from '@wshard/core';
+import { WShardReader, parseVideoIndex } from '@wshard/core';
 
-await initZstd();
-
-const reader = new WShardReader('episode.wshard');
-await reader.open();
+// Zstd WASM is initialized automatically when opening compressed files or buffers
+const reader = await WShardReader.open('episode.wshard');
 
 console.log('Episode ID:', reader.episodeMeta?.episode_id);
+console.log('Identity:', await reader.verifyIdentity());
 console.log('Timesteps:', reader.lengthT);
 console.log('Channels:', reader.channelIDs());
 
 const actions = await reader.getActionFloat32_2D('main', 4);
 const signals = await reader.getSignalFloat32_2D('state/pos', 3);
-const rewards = await reader.getReward();
+const rewards = await reader.getRewardOrNull();
 
 await reader.close();
 ```
