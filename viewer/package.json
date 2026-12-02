@@ -1,14 +1,22 @@
 {
   "name": "wshard-viewer",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "esbuild src/viewer.ts --bundle --format=esm --outfile=dist/viewer.js --target=es2020",
+    "typecheck": "tsc --noEmit",
+    "build": "esbuild src/viewer.ts --bundle --platform=browser --format=esm --outfile=dist/viewer.js --target=es2020 && node -e \"const fs=require('fs');fs.mkdirSync('dist',{recursive:true});fs.copyFileSync('node_modules/@bokuweb/zstd-wasm/dist/web/zstd.wasm','dist/zstd.wasm')\"",
+    "test": "vitest run",
     "serve": "npx http-server -p 5173 -c-1"
   },
+  "dependencies": {
+    "@bokuweb/zstd-wasm": "^0.0.27",
+    "xxhash-wasm": "^1.0.0"
+  },
   "devDependencies": {
-    "esbuild": "^0.24.0",
-    "typescript": "^5.7.0"
+    "@types/node": "^20.0.0",
+    "esbuild": "^0.21.5",
+    "typescript": "^5.7.0",
+    "vitest": "^1.0.0"
   }
 }

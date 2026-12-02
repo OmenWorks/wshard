@@ -3,29 +3,38 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>WShard Viewer</title>
+  <title>W-SHARD Robotics v0.2 Episode Inspector</title>
   <style>
     *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
 
     :root {
-      --bg:        #f5f5f5;
-      --surface:   #ffffff;
-      --border:    #d0d0d0;
-      --accent:    #3b6ef5;
-      --accent-bg: #eef1fd;
-      --text:      #1a1a1a;
-      --muted:     #666;
-      --alt:       #f9f9f9;
-      --badge:     #e4e4e4;
-      --badge-yes: #d4edda;
-      --badge-yes-text: #1a6630;
-      --radius:    6px;
-      --mono:      'JetBrains Mono', 'Fira Code', 'Cascadia Code', ui-monospace, monospace;
+      --bg:          #f3f5f8;
+      --surface:     #ffffff;
+      --surface-alt: #f8fafc;
+      --border:      #d8dee9;
+      --border-soft: #e8edf4;
+      --accent:      #2563eb;
+      --accent-hover:#1d4ed8;
+      --accent-bg:   #eff6ff;
+      --text:        #0f172a;
+      --muted:       #5b677a;
+      --verified-bg: #dcfce7;
+      --verified-fg: #166534;
+      --verified-bd: #86efac;
+      --tampered-bg: #fee2e2;
+      --tampered-fg: #991b1b;
+      --tampered-bd: #fca5a5;
+      --unsealed-bg: #fef3c7;
+      --unsealed-fg: #92400e;
+      --unsealed-bd: #fde68a;
+      --radius:      8px;
+      --mono:        'JetBrains Mono', 'Fira Code', 'Cascadia Code', ui-monospace, SFMono-Regular, Menlo, monospace;
     }
 
     body {
-      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif;
-      font-size: 14px;
+      font-family: -apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, sans-serif;
+      font-size: 13.5px;
+      line-height: 1.45;
       background: var(--bg);
       color: var(--text);
       min-height: 100vh;
@@ -34,45 +43,90 @@
     header {
       background: var(--surface);
       border-bottom: 1px solid var(--border);
-      padding: 14px 24px;
+      padding: 12px 24px;
       display: flex;
       align-items: center;
-      gap: 12px;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+
+    .header-left {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
     }
 
     header h1 {
-      font-size: 17px;
-      font-weight: 600;
+      font-size: 16px;
+      font-weight: 700;
       letter-spacing: -0.3px;
+    }
+
+    .ver-pill {
+      font-family: var(--mono);
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: var(--accent-bg);
+      color: var(--accent);
+      border: 1px solid #bfdbfe;
     }
 
     header .tagline {
       color: var(--muted);
-      font-size: 13px;
+      font-size: 12.5px;
     }
 
     .dot { color: var(--border); }
 
     main {
-      max-width: 1100px;
-      margin: 32px auto;
-      padding: 0 24px;
+      max-width: 1280px;
+      margin: 20px auto 48px;
+      padding: 0 20px;
       display: flex;
       flex-direction: column;
-      gap: 24px;
+      gap: 18px;
     }
 
-    /* ── Drop zone ─────────────────────────────────────────────── */
+    /* ── Drop Zone ─────────────────────────────────────────────── */
 
     #drop-zone {
       background: var(--surface);
       border: 2px dashed var(--border);
       border-radius: var(--radius);
-      padding: 48px 32px;
+      padding: 28px 24px;
       text-align: center;
       cursor: pointer;
       transition: border-color 0.15s, background 0.15s;
       user-select: none;
+    }
+
+    #drop-zone.compact {
+      padding: 14px 20px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      text-align: left;
+    }
+
+    #drop-zone.compact #drop-icon {
+      font-size: 22px;
+      margin-bottom: 0;
+    }
+
+    #drop-zone.compact .drop-main {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+
+    #drop-zone.compact #drop-label {
+      margin-bottom: 0;
+      font-size: 13.5px;
     }
 
     #drop-zone:hover,
@@ -82,16 +136,16 @@
     }
 
     #drop-icon {
-      font-size: 40px;
-      margin-bottom: 12px;
+      font-size: 34px;
+      margin-bottom: 8px;
       line-height: 1;
     }
 
     #drop-label {
-      font-size: 15px;
-      font-weight: 500;
+      font-size: 14.5px;
+      font-weight: 600;
       color: var(--text);
-      margin-bottom: 6px;
+      margin-bottom: 4px;
     }
 
     .drop-hint {
@@ -101,65 +155,393 @@
 
     #file-input { display: none; }
 
-    /* ── Error box ─────────────────────────────────────────────── */
+    /* ── Error Box ─────────────────────────────────────────────── */
 
     #error-box {
-      background: #fff5f5;
-      border: 1px solid #f5c6cb;
+      background: var(--tampered-bg);
+      border: 1px solid var(--tampered-bd);
       border-radius: var(--radius);
-      padding: 14px 18px;
-      color: #721c24;
-      font-size: 13px;
+      padding: 12px 16px;
+      color: var(--tampered-fg);
+      font-size: 12.5px;
       font-family: var(--mono);
+      white-space: pre-wrap;
     }
 
-    /* ── Section cards ─────────────────────────────────────────── */
+    /* ── Section Cards ─────────────────────────────────────────── */
 
     .card {
       background: var(--surface);
       border: 1px solid var(--border);
       border-radius: var(--radius);
-      padding: 20px 24px;
+      padding: 18px 20px;
+      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
+    }
+
+    .card-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 14px;
+      flex-wrap: wrap;
     }
 
     .card h2 {
-      font-size: 13px;
-      font-weight: 600;
+      font-size: 12px;
+      font-weight: 700;
       text-transform: uppercase;
-      letter-spacing: 0.6px;
+      letter-spacing: 0.65px;
       color: var(--muted);
-      margin-bottom: 16px;
     }
 
     .count {
-      font-weight: 400;
+      font-weight: 500;
       text-transform: none;
       letter-spacing: 0;
     }
 
-    /* ── Metadata table ────────────────────────────────────────── */
-
-    .meta-table {
-      border-collapse: collapse;
-      width: 100%;
-      max-width: 560px;
+    .mono {
+      font-family: var(--mono);
+      font-size: 12px;
     }
 
-    .meta-table th {
+    /* ── Cryptographic Identity & Metadata Panel ───────────────── */
+
+    .identity-banner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 10px 14px;
+      border-radius: 6px;
+      margin-bottom: 16px;
+      flex-wrap: wrap;
+    }
+
+    .identity-banner.verified {
+      background: var(--verified-bg);
+      border: 1px solid var(--verified-bd);
+      color: var(--verified-fg);
+    }
+
+    .identity-banner.tampered {
+      background: var(--tampered-bg);
+      border: 1px solid var(--tampered-bd);
+      color: var(--tampered-fg);
+    }
+
+    .identity-banner.unsealed {
+      background: var(--unsealed-bg);
+      border: 1px solid var(--unsealed-bd);
+      color: var(--unsealed-fg);
+    }
+
+    .identity-status-title {
+      font-weight: 700;
+      font-size: 12.5px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .identity-hash {
+      font-family: var(--mono);
+      font-size: 11.5px;
+      word-break: break-all;
+      opacity: 0.95;
+    }
+
+    .meta-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(310px, 1fr));
+      gap: 16px;
+    }
+
+    .meta-box {
+      background: var(--surface-alt);
+      border: 1px solid var(--border-soft);
+      border-radius: 6px;
+      padding: 12px 14px;
+    }
+
+    .meta-box h3 {
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.5px;
+      color: var(--muted);
+      margin-bottom: 8px;
+    }
+
+    .kv-table {
+      border-collapse: collapse;
+      width: 100%;
+    }
+
+    .kv-table th {
       text-align: left;
       font-weight: 500;
       color: var(--muted);
-      padding: 5px 16px 5px 0;
-      width: 160px;
+      padding: 3px 12px 3px 0;
+      width: 130px;
       vertical-align: top;
+      font-size: 12px;
     }
 
-    .meta-table td {
-      padding: 5px 0;
+    .kv-table td {
+      padding: 3px 0;
       color: var(--text);
+      word-break: break-word;
     }
 
-    /* ── Block table ───────────────────────────────────────────── */
+    /* ── Sticky Synchronized Scrubber Bar ──────────────────────── */
+
+    #scrubber-section {
+      position: sticky;
+      top: 8px;
+      z-index: 30;
+      background: rgba(255, 255, 255, 0.96);
+      backdrop-filter: blur(6px);
+      border: 1px solid #cbd5e1;
+      box-shadow: 0 4px 12px rgba(15, 23, 42, 0.06);
+      padding: 12px 18px;
+    }
+
+    .scrubber-top {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    .transport-btns {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+
+    .btn {
+      appearance: none;
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      color: var(--text);
+      border-radius: 5px;
+      padding: 5px 10px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.12s, border-color 0.12s;
+    }
+
+    .btn:hover {
+      background: var(--accent-bg);
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+
+    .btn-primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+      min-width: 72px;
+    }
+
+    .btn-primary:hover {
+      background: var(--accent-hover);
+      border-color: var(--accent-hover);
+      color: #fff;
+    }
+
+    .select-sm {
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 4px 8px;
+      font-size: 12px;
+      color: var(--text);
+      font-family: var(--mono);
+    }
+
+    #timeline-slider {
+      flex: 1;
+      min-width: 180px;
+      accent-color: var(--accent);
+      cursor: pointer;
+    }
+
+    .scrubber-readout {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      font-family: var(--mono);
+      font-size: 12px;
+      flex-wrap: wrap;
+    }
+
+    .scrubber-events-live {
+      margin-top: 8px;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+      font-size: 11.5px;
+    }
+
+    /* ── Camera & Video Inspector ──────────────────────────────── */
+
+    .camera-layout {
+      display: grid;
+      grid-template-columns: minmax(260px, 460px) 1fr;
+      gap: 18px;
+      align-items: start;
+    }
+
+    @media (max-width: 820px) {
+      .camera-layout {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .canvas-stage {
+      background: #0b1120;
+      border-radius: 6px;
+      border: 1px solid #1e293b;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 240px;
+      padding: 8px;
+      position: relative;
+      overflow: hidden;
+    }
+
+    #camera-canvas {
+      max-width: 100%;
+      max-height: 360px;
+      image-rendering: pixelated;
+      border-radius: 3px;
+    }
+
+    /* ── Event / Subtask Swimlanes ─────────────────────────────── */
+
+    .event-tracks-wrap {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .event-row {
+      display: grid;
+      grid-template-columns: 150px 1fr;
+      gap: 12px;
+      align-items: center;
+    }
+
+    .event-track-label {
+      font-family: var(--mono);
+      font-size: 12px;
+      color: var(--muted);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .event-bar {
+      position: relative;
+      height: 28px;
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      overflow: hidden;
+      cursor: ew-resize;
+      user-select: none;
+    }
+
+    .event-span {
+      position: absolute;
+      top: 2px;
+      bottom: 2px;
+      border-radius: 4px;
+      padding: 0 6px;
+      font-size: 11px;
+      font-weight: 600;
+      display: flex;
+      align-items: center;
+      overflow: hidden;
+      white-space: nowrap;
+      text-overflow: ellipsis;
+      border: 1px solid rgba(15, 23, 42, 0.16);
+      transition: box-shadow 0.1s;
+    }
+
+    .event-span.active {
+      box-shadow: 0 0 0 2px var(--text) inset;
+      z-index: 2;
+    }
+
+    .event-playhead {
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      width: 2px;
+      background: #dc2626;
+      pointer-events: none;
+      z-index: 4;
+    }
+
+    /* ── Multi-Channel Synced Plots ────────────────────────────── */
+
+    .plots-grid {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .plot-card {
+      background: var(--surface-alt);
+      border: 1px solid var(--border-soft);
+      border-radius: 6px;
+      padding: 10px 12px;
+    }
+
+    .plot-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 6px;
+      flex-wrap: wrap;
+    }
+
+    .plot-title-group {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .plot-readout {
+      font-family: var(--mono);
+      font-size: 11.5px;
+      color: var(--text);
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .plot-canvas {
+      width: 100%;
+      height: 118px;
+      display: block;
+      background: #ffffff;
+      border: 1px solid var(--border-soft);
+      border-radius: 4px;
+      cursor: crosshair;
+    }
+
+    /* ── Block Inventory Table ─────────────────────────────────── */
 
     .table-wrap {
       overflow-x: auto;
@@ -168,16 +550,17 @@
     .block-table {
       border-collapse: collapse;
       width: 100%;
-      font-size: 13px;
+      font-size: 12.5px;
     }
 
     .block-table thead th {
-      background: var(--alt);
+      background: var(--surface-alt);
       border-bottom: 1px solid var(--border);
-      padding: 8px 12px;
+      padding: 8px 10px;
       text-align: left;
       font-weight: 600;
       white-space: nowrap;
+      user-select: none;
     }
 
     .block-table thead th.sortable {
@@ -190,13 +573,13 @@
     }
 
     .block-table tbody td {
-      padding: 7px 12px;
-      border-bottom: 1px solid #ececec;
+      padding: 6px 10px;
+      border-bottom: 1px solid var(--border-soft);
       vertical-align: middle;
     }
 
-    .block-table tbody tr.alt td {
-      background: var(--alt);
+    .block-table tbody tr:nth-child(even) td {
+      background: #fafbfd;
     }
 
     .block-table tbody tr:hover td {
@@ -204,55 +587,117 @@
     }
 
     .name-cell {
-      max-width: 280px;
+      max-width: 300px;
       word-break: break-all;
+      font-weight: 500;
     }
 
-    .ns-cell {
-      color: var(--muted);
-    }
+    .ns-cell { color: var(--muted); }
 
-    /* ── Shared helpers ────────────────────────────────────────── */
-
-    .mono { font-family: var(--mono); font-size: 12px; }
+    /* ── Badges ────────────────────────────────────────────────── */
 
     .badge {
-      display: inline-block;
-      padding: 2px 7px;
-      border-radius: 10px;
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 7px;
+      border-radius: 999px;
       font-size: 11px;
-      background: var(--badge);
-      color: var(--muted);
+      font-weight: 600;
+      font-family: var(--mono);
+      background: #e2e8f0;
+      color: #475569;
     }
 
-    .badge-yes {
-      background: var(--badge-yes);
-      color: var(--badge-yes-text);
-    }
+    .badge-zstd { background: #dbeafe; color: #1e40af; }
+    .badge-lz4  { background: #e0e7ff; color: #3730a3; }
+    .badge-vid  { background: #fae8ff; color: #86198f; }
+    .badge-kf   { background: #dcfce7; color: #166534; }
+    .badge-done { background: #fee2e2; color: #991b1b; }
+    .badge-trunc{ background: #fef3c7; color: #92400e; }
+    .badge-omen { background: #ede9fe; color: #5b21b6; }
 
     .hidden { display: none !important; }
   </style>
 </head>
 <body>
   <header>
-    <h1>WShard Viewer</h1>
-    <span class="dot">·</span>
-    <span class="tagline">structural overview — no tensor decoding</span>
+    <div class="header-left">
+      <h1>W-SHARD Episode Inspector</h1>
+      <span class="ver-pill">v0.1 + Robotics v0.2</span>
+      <span class="dot">·</span>
+      <span class="tagline">Synchronized camera, GOP video, multi-rate timelines, world-model overlays &amp; SHA-256 verification</span>
+    </div>
   </header>
 
   <main>
     <div id="drop-zone">
-      <div id="drop-icon">📂</div>
-      <div id="drop-label">Drop a .wshard file here — or click to browse</div>
-      <div class="drop-hint">Reads header, index, and JSON metadata blocks only &nbsp;·&nbsp; stays 100% client-side</div>
+      <div class="drop-main">
+        <div id="drop-icon">🤖</div>
+        <div>
+          <div id="drop-label">Drop a .wshard episode or overlay file here — or click to browse</div>
+          <div class="drop-hint">Supports Zstd &amp; LZ4 decompression, SHA-256 identity verification, raw RGB + H.264/AV1/MJPEG GOP video &nbsp;·&nbsp; 100% client-side</div>
+        </div>
+      </div>
     </div>
 
     <input type="file" id="file-input" accept=".wshard">
 
     <div id="error-box" class="hidden"></div>
 
-    <div id="meta-section" class="card hidden"></div>
-    <div id="block-section" class="card hidden"></div>
+    <section id="meta-section" class="card hidden"></section>
+
+    <section id="scrubber-section" class="card hidden">
+      <div class="scrubber-top">
+        <div class="transport-btns">
+          <button id="btn-first" class="btn" title="First step (Home)">⏮</button>
+          <button id="btn-prev" class="btn" title="Previous step (←)">◀</button>
+          <button id="btn-play" class="btn btn-primary" title="Play / Pause (Space)">▶ Play</button>
+          <button id="btn-next" class="btn" title="Next step (→)">▶</button>
+          <button id="btn-last" class="btn" title="Last step (End)">⏭</button>
+        </div>
+        <select id="play-speed" class="select-sm" title="Playback speed">
+          <option value="0.25">0.25×</option>
+          <option value="0.5">0.5×</option>
+          <option value="1" selected>1.0×</option>
+          <option value="2">2.0×</option>
+          <option value="4">4.0×</option>
+        </select>
+        <input type="range" id="timeline-slider" min="0" max="0" value="0" step="1">
+        <div id="scrubber-readout" class="scrubber-readout"></div>
+      </div>
+      <div id="scrubber-events-live" class="scrubber-events-live hidden"></div>
+    </section>
+
+    <section id="camera-section" class="card hidden">
+      <div class="card-header">
+        <h2>Camera &amp; Video Frame Inspector <span id="camera-count" class="count"></span></h2>
+        <select id="camera-select" class="select-sm"></select>
+      </div>
+      <div class="camera-layout">
+        <div class="canvas-stage">
+          <canvas id="camera-canvas" width="320" height="240"></canvas>
+        </div>
+        <div id="camera-telemetry" class="meta-box"></div>
+      </div>
+    </section>
+
+    <section id="events-section" class="card hidden">
+      <div class="card-header">
+        <h2>Event &amp; Subtask Tracks <span id="events-count" class="count"></span></h2>
+        <span class="mono" style="color: var(--muted)">wshard.event.v1 · click or drag swimlane to scrub</span>
+      </div>
+      <div id="events-container" class="event-tracks-wrap"></div>
+    </section>
+
+    <section id="plots-section" class="card hidden">
+      <div class="card-header">
+        <h2>Synchronized Telemetry, Actions &amp; World-Model Overlays <span id="plots-count" class="count"></span></h2>
+        <span class="mono" style="color: var(--muted)">solid = ground truth · dashed = omen · shaded = ±uncert · ticks = sign2nddiff</span>
+      </div>
+      <div id="plots-container" class="plots-grid"></div>
+    </section>
+
+    <section id="block-section" class="card hidden"></section>
   </main>
 
   <script type="module" src="dist/viewer.js"></script>
