@@ -17,13 +17,19 @@ import {
   resolveCausalSample,
   formatBytes,
   formatDurationNs,
+  escapeHtml,
   CONTENT_TYPE_VIDEO,
   type InspectedEpisode,
+  type InspectedCameraChannel,
   type InspectedPlotTrack,
+  type ExtractedRgbaFrame,
   type InspectedVideoFrameGop,
   type BlockSortKey,
   type StepChannelReadout,
+  type StepSnapshot,
 } from './inspector.js';
+
+export { escapeHtml };
 
 // ── Minimal WebCodecs Structural Interfaces (browser runtime feature-detected) ──
 
@@ -93,13 +99,7 @@ function hashLabelColor(label: string): { bg: string; fg: string } {
   return EVENT_PALETTE[h % EVENT_PALETTE.length];
 }
 
-function esc(s: unknown): string {
-  return String(s ?? '—')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
-}
+const esc = escapeHtml;
 
 function fmtNum(v: number): string {
   if (!Number.isFinite(v)) return String(v);
@@ -366,7 +366,7 @@ function stepFromFraction(ep: InspectedEpisode, frac: number): number {
     0,
     ep.timeline.totalSteps
   );
-  return resolved.index;
+  return resolved.index ?? 0;
 }
 
 function attachScrubDrag(targetEl: HTMLElement, getFrac: (ev: MouseEvent) => number): void {
@@ -714,9 +714,9 @@ async function renderCameraAtStep(ep: InspectedEpisode, stepIdx: number): Promis
       <table class="kv-table"><tbody>
         <tr><th>channel</th><td class="mono">${esc(cam.signalBlock)}</td></tr>
         <tr><th>modality</th><td><span class="badge">${esc(cam.kind)}</span> · <span class="mono">${esc(cam.dtype)}</span></td></tr>
-        <tr><th>resolution</th><td class="mono">${frame.width} × ${frame.height} (${cam.channels} ch)</td></tr>
-        <tr><th>frame index</th><td class="mono">${frame.sourceFrameIdx} / ${Math.max(0, frame.frameCount - 1)}${frame.valid ? '' : ' <span class="badge badge-trunc">pre-start</span>'}</td></tr>
-        <tr><th>timestamp</th><td class="mono">${formatDurationNs(frame.relNs)}</td></tr>
+        <tr><th>resolution</th><td class="mono">${esc(String(frame.width))} × ${esc(String(frame.height))} (${esc(String(cam.channels))} ch)</td></tr>
+        <tr><th>frame index</th><td class="mono">${esc(frame.sourceFrameIdx === null ? '—' : String(frame.sourceFrameIdx))} / ${esc(String(Math.max(0, frame.frameCount - 1)))}${frame.valid ? '' : ' <span class="badge badge-trunc">pre-start</span>'}</td></tr>
+        <tr><th>timestamp</th><td class="mono">${esc(formatDurationNs(frame.relNs))}</td></tr>
         <tr><th>center px</th><td class="mono">${esc(centerRgb)}</td></tr>
       </tbody></table>
     `;
@@ -733,7 +733,10 @@ async function renderCameraAtStep(ep: InspectedEpisode, stepIdx: number): Promis
   const codecLower = gopInfo.codec.toLowerCase();
   let decodeModeLabel = '';
 
-  if (codecLower === 'mjpeg' || codecLower === 'video/mjpeg') {
+  if (!gopInfo.valid || gopInfo.sourceFrameIdx === null) {
+    drawVideoPacketHudFallback(canvas, gopInfo, 'Pre-start (no causal frame yet)');
+    decodeModeLabel = 'Pre-start (no causal frame)';
+  } else if (codecLower === 'mjpeg' || codecLower === 'video/mjpeg') {
     try {
       const jpegCopy = new Uint8Array(gopInfo.targetPacket.byteLength);
       jpegCopy.set(gopInfo.targetPacket);
@@ -771,15 +774,17 @@ async function renderCameraAtStep(ep: InspectedEpisode, stepIdx: number): Promis
   }
 
   const vs = cam.videoSummary!;
+  const curFrameLabel =
+    gopInfo.sourceFrameIdx === null ? '— (pre-start)' : `#${gopInfo.sourceFrameIdx}`;
   telemetry.innerHTML = `
     <h3>v0.2 Video &amp; WVID GOP Telemetry</h3>
     <table class="kv-table"><tbody>
       <tr><th>channel</th><td class="mono">${esc(cam.signalBlock)} + ${esc(cam.indexBlock)}</td></tr>
-      <tr><th>stream</th><td><span class="badge badge-vid">${esc(vs.codec.toUpperCase())}</span> · <span class="mono">${vs.width}×${vs.height} @ ${vs.fps} fps · ${esc(vs.pixFmt)}</span></td></tr>
-      <tr><th>GOP &amp; index</th><td class="mono">gop_size=${vs.gopSize} · ${vs.frameCount} frames (${vs.keyframeCount} keyframes)</td></tr>
-      <tr><th>vs raw RGB</th><td class="mono">${formatBytes(vs.bitstreamBytes)} stream vs ${formatBytes(vs.rawRgbEquivalentBytes)} RGB (${vs.vsRgbCompressionRatio.toFixed(1)}×)</td></tr>
-      <tr><th>current frame</th><td class="mono">#${gopInfo.sourceFrameIdx} · PTS=${gopInfo.ptsNs.toString()} ns ${gopInfo.isKeyframe ? '<span class="badge badge-kf">KEYFRAME</span>' : '<span class="badge">DELTA</span>'}</td></tr>
-      <tr><th>enclosing GOP</th><td class="mono">kf #${gopInfo.gop.keyframeIdx}..#${gopInfo.gop.frameIdx} (${gopInfo.gop.packetCount} pkts, +${gopInfo.gop.byteOffset}B, ${formatBytes(gopInfo.gop.byteLen)})</td></tr>
+      <tr><th>stream</th><td><span class="badge badge-vid">${esc(vs.codec.toUpperCase())}</span> · <span class="mono">${esc(String(vs.width))}×${esc(String(vs.height))} @ ${esc(String(vs.fps))} fps · ${esc(vs.pixFmt)}</span></td></tr>
+      <tr><th>GOP &amp; index</th><td class="mono">gop_size=${esc(String(vs.gopSize))} · ${esc(String(vs.frameCount))} frames (${esc(String(vs.keyframeCount))} keyframes)</td></tr>
+      <tr><th>vs raw RGB</th><td class="mono">${esc(formatBytes(vs.bitstreamBytes))} stream vs ${esc(formatBytes(vs.rawRgbEquivalentBytes))} RGB (${esc(vs.vsRgbCompressionRatio.toFixed(1))}×)</td></tr>
+      <tr><th>current frame</th><td class="mono">${esc(curFrameLabel)} · PTS=${esc(gopInfo.ptsNs.toString())} ns ${!gopInfo.valid ? '<span class="badge badge-trunc">PRE-START</span>' : gopInfo.isKeyframe ? '<span class="badge badge-kf">KEYFRAME</span>' : '<span class="badge">DELTA</span>'}</td></tr>
+      <tr><th>enclosing GOP</th><td class="mono">kf #${esc(String(gopInfo.gop.keyframeIdx))}..#${esc(String(gopInfo.gop.frameIdx))} (${esc(String(gopInfo.gop.packetCount))} pkts, +${esc(String(gopInfo.gop.byteOffset))}B, ${esc(formatBytes(gopInfo.gop.byteLen))})</td></tr>
       <tr><th>renderer</th><td class="mono">${esc(decodeModeLabel)}</td></tr>
     </tbody></table>
   `;

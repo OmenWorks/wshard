@@ -233,7 +233,7 @@ export interface ExtractedRgbaFrame {
   width: number;
   height: number;
   rgba: Uint8Array;
-  sourceFrameIdx: number;
+  sourceFrameIdx: number | null;
   frameCount: number;
   relNs: number;
   valid: boolean;
@@ -244,7 +244,7 @@ export interface InspectedVideoFrameGop {
   codec: string;
   width: number;
   height: number;
-  sourceFrameIdx: number;
+  sourceFrameIdx: number | null;
   frameCount: number;
   ptsNs: bigint;
   relNs: number;
@@ -340,7 +340,7 @@ export interface StepChannelReadout {
   trackId: string;
   blockName: string;
   lane: InspectedPlotTrack['lane'];
-  sampleIdx: number;
+  sampleIdx: number | null;
   valid: boolean;
   values: number[];
   omenValues?: Array<{ modelId: string; values: number[]; stdBand?: number[] }>;
@@ -360,7 +360,7 @@ export interface StepSnapshot {
   cameraFrames: Array<{
     channelId: string;
     kind: InspectedCameraChannel['kind'];
-    sourceFrameIdx: number;
+    sourceFrameIdx: number | null;
     frameCount: number;
     valid: boolean;
   }>;
@@ -516,6 +516,30 @@ export function formatDurationNs(ns: number): string {
   if (abs < 1_000_000) return `${sign}${(abs / 1_000).toFixed(1)} µs`;
   if (abs < 1_000_000_000) return `${sign}${(abs / 1_000_000).toFixed(2)} ms`;
   return `${sign}${(abs / 1_000_000_000).toFixed(3)} s`;
+}
+
+/**
+ * Escape untrusted values for safe interpolation into HTML elements or quoted attributes.
+ */
+export function escapeHtml(s: unknown): string {
+  return String(s ?? '—')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function safeFinitePositiveNumber(v: unknown): number | undefined {
+  return typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : undefined;
+}
+
+function safePositiveInt(v: unknown): number | undefined {
+  return typeof v === 'number' && Number.isSafeInteger(v) && v > 0 ? v : undefined;
+}
+
+function safeCodecString(v: unknown, fallback = 'h264'): string {
+  return typeof v === 'string' && v.trim().length > 0 ? v.trim() : fallback;
 }
 
 export function decodeBase64(b64: string): Uint8Array {
@@ -690,7 +714,8 @@ export function timestampsToRelativeNs(
 
 /**
  * Causal-nearest index lookup (`largest i with sampleRelNs[i] <= queryRelNs`),
- * matching ROBOTICS_V02_SPEC.md §2.4 without future leakage.
+ * matching ROBOTICS_V02_SPEC.md §2.4 without future leakage (`index: null, valid: false`
+ * whenever `queryRelNs < sampleRelNs[0]` or `sampleCount <= 0`).
  */
 export function resolveCausalSample(
   sampleRelNs: Float64Array | null,
@@ -698,9 +723,9 @@ export function resolveCausalSample(
   queryRelNs: number,
   fallbackStep: number,
   totalSteps: number
-): { index: number; valid: boolean; relNs: number } {
+): { index: number | null; valid: boolean; relNs: number } {
   if (sampleCount <= 0) {
-    return { index: 0, valid: false, relNs: queryRelNs };
+    return { index: null, valid: false, relNs: queryRelNs };
   }
 
   if (sampleRelNs !== null && sampleRelNs.length === sampleCount) {
@@ -717,7 +742,7 @@ export function resolveCausalSample(
       }
     }
     if (pos < 0) {
-      return { index: 0, valid: false, relNs: sampleRelNs[0] };
+      return { index: null, valid: false, relNs: queryRelNs };
     }
     return { index: pos, valid: true, relNs: sampleRelNs[pos] };
   }
@@ -789,8 +814,11 @@ export function buildWebCodecsCandidateConfigs(
   video: VideoMeta,
   firstKeyframePacket?: Uint8Array
 ): WebCodecsConfigCandidate[] {
-  const codecLower = video.codec.toLowerCase();
-  const cfgBytes = video.codec_config_b64 ? decodeBase64(video.codec_config_b64) : undefined;
+  const codecLower = safeCodecString(video?.codec, '').toLowerCase();
+  const cfgBytes =
+    typeof video?.codec_config_b64 === 'string' && video.codec_config_b64.length > 0
+      ? decodeBase64(video.codec_config_b64)
+      : undefined;
   const out: WebCodecsConfigCandidate[] = [];
 
   if (codecLower === 'h264' || codecLower === 'avc' || codecLower === 'video/h264') {
@@ -1188,10 +1216,13 @@ export async function inspectEpisodeBuffer(
         const vm = ch.video;
         const vIdx = parsedVideoIndices.get(entry.name);
         const fCount = vIdx?.frameCount ?? ch.length ?? epMeta.length_T;
-        const w = vm?.width ?? ch.shape[1] ?? 0;
-        const h = vm?.height ?? ch.shape[0] ?? 0;
+        const w = safePositiveInt(vm?.width) ?? ch.shape[1] ?? 0;
+        const h = safePositiveInt(vm?.height) ?? ch.shape[0] ?? 0;
+        const vmCodec = safeCodecString(vm?.codec, 'video');
+        const vmFps = safeFinitePositiveNumber(vm?.fps) ?? 30;
+        const vmGop = safePositiveInt(vm?.gop_size) ?? 1;
         shape = vm
-          ? `${w}×${h} · ${vm.codec.toUpperCase()} @ ${vm.fps}fps (GOP ${vm.gop_size}, ${fCount}f)`
+          ? `${w}×${h} · ${vmCodec.toUpperCase()} @ ${vmFps}fps (GOP ${vmGop}, ${fCount}f)`
           : `[${fCount}, ${ch.shape.join(', ')}]`;
         const rawBytes = fCount * w * h * 3;
         if (origSize > 0 && rawBytes > 0) {
@@ -1324,14 +1355,27 @@ export async function inspectEpisodeBuffer(
         anyPerChannelTime = true;
       }
 
-      const w = ch.video?.width ?? ch.shape[1] ?? 0;
-      const h = ch.video?.height ?? ch.shape[0] ?? 0;
-      const fps = ch.video?.fps ?? ch.sampling_rate_hz ?? effectiveHz ?? 30;
-      const gopSize = ch.video?.gop_size ?? 1;
-      const codec =
-        ch.video?.codec ??
-        (ch.content_type?.startsWith('video/') ? ch.content_type.slice(6) : 'h264');
-      const pixFmt = ch.video?.pix_fmt ?? 'yuv420p';
+      const w = safePositiveInt(ch.video?.width) ?? ch.shape[1] ?? 0;
+      const h = safePositiveInt(ch.video?.height) ?? ch.shape[0] ?? 0;
+      const fps =
+        safeFinitePositiveNumber(ch.video?.fps) ??
+        safeFinitePositiveNumber(ch.sampling_rate_hz) ??
+        safeFinitePositiveNumber(effectiveHz) ??
+        30;
+      const gopSize = safePositiveInt(ch.video?.gop_size) ?? 1;
+      const codecFallback =
+        typeof ch.content_type === 'string' && ch.content_type.startsWith('video/')
+          ? ch.content_type.slice(6)
+          : 'h264';
+      const codec = safeCodecString(ch.video?.codec, codecFallback);
+      const pixFmt =
+        typeof ch.video?.pix_fmt === 'string' && ch.video.pix_fmt.length > 0
+          ? ch.video.pix_fmt
+          : 'yuv420p';
+      const codecConfigB64 =
+        typeof ch.video?.codec_config_b64 === 'string' && ch.video.codec_config_b64.length > 0
+          ? ch.video.codec_config_b64
+          : undefined;
       const bitstreamBytes = Number(sigEntry.origSize);
       const rawRgbEquivalentBytes = vIdx.frameCount * w * h * 3;
       const vsRgbCompressionRatio =
@@ -1352,13 +1396,14 @@ export async function inspectEpisodeBuffer(
         frameCount: vIdx.frameCount,
         samplingRateHz: fps,
         sampleRelNs: ptsRelNs,
-        videoMeta: ch.video ?? {
+        videoMeta: {
           codec,
           pix_fmt: pixFmt,
           width: w,
           height: h,
           gop_size: gopSize,
           fps,
+          ...(codecConfigB64 ? { codec_config_b64: codecConfigB64 } : {}),
         },
         videoIndex: vIdx,
         videoSummary: {
@@ -1368,7 +1413,7 @@ export async function inspectEpisodeBuffer(
           height: h,
           fps,
           gopSize,
-          codecConfigB64: ch.video?.codec_config_b64,
+          codecConfigB64,
           frameCount: vIdx.frameCount,
           keyframeCount: vIdx.keyframeCount,
           keyframeIndices: [...vIdx.keyframeIndices],
@@ -1395,7 +1440,7 @@ export async function inspectEpisodeBuffer(
         height: h,
         channels: c,
         frameCount,
-        samplingRateHz: ch.sampling_rate_hz,
+        samplingRateHz: safeFinitePositiveNumber(ch.sampling_rate_hz),
         sampleRelNs: perChanRelNs,
       });
     } else {
@@ -1415,7 +1460,7 @@ export async function inspectEpisodeBuffer(
         height: h,
         channels: 1,
         frameCount,
-        samplingRateHz: ch.sampling_rate_hz,
+        samplingRateHz: safeFinitePositiveNumber(ch.sampling_rate_hz),
         sampleRelNs: perChanRelNs,
       });
     }
@@ -1618,7 +1663,7 @@ export async function inspectEpisodeBuffer(
         dims: decoded.dims,
         shape: [...chDef.shape],
         unit: chDef.unit,
-        samplingRateHz: chDef.sampling_rate_hz,
+        samplingRateHz: safeFinitePositiveNumber(chDef.sampling_rate_hz),
         values: decoded.values,
         min,
         max,
@@ -1904,28 +1949,32 @@ export async function extractCameraRgbaFrame(
     inspected.timeline.totalSteps
   );
 
-  if (!cam._cachedRawBytes) {
-    cam._cachedRawBytes = await inspected.reader.readBlock(cam.signalBlock);
-  }
-  const raw = cam._cachedRawBytes;
   const w = cam.width;
   const h = cam.height;
   const pixelCount = w * h;
   const rgba = new Uint8Array(pixelCount * 4);
 
-  if (cam.frameCount === 0) {
+  if (cam.frameCount === 0 || !valid || frameIdx === null) {
+    for (let p = 0; p < pixelCount; p++) {
+      rgba[p * 4 + 3] = 255;
+    }
     return {
       channelId: cam.id,
       kind: cam.kind,
       width: w,
       height: h,
       rgba,
-      sourceFrameIdx: 0,
-      frameCount: 0,
+      sourceFrameIdx: null,
+      frameCount: cam.frameCount,
       relNs,
       valid: false,
     };
   }
+
+  if (!cam._cachedRawBytes) {
+    cam._cachedRawBytes = await inspected.reader.readBlock(cam.signalBlock);
+  }
+  const raw = cam._cachedRawBytes;
 
   if (cam.kind === 'raw_rgb') {
     const c = cam.channels;
@@ -2016,6 +2065,36 @@ export async function inspectVideoFrameGop(
     throw new Error(`Video channel "${channelId}" has 0 frames`);
   }
 
+  const codecStr = safeCodecString(cam.videoMeta.codec, 'h264');
+
+  if (!valid || frameIdx === null) {
+    return {
+      channelId: cam.id,
+      codec: codecStr,
+      width: cam.width,
+      height: cam.height,
+      sourceFrameIdx: null,
+      frameCount: cam.frameCount,
+      ptsNs: 0n,
+      relNs,
+      isKeyframe: false,
+      valid: false,
+      gop: {
+        keyframeIdx: 0,
+        frameIdx: 0,
+        byteOffset: 0,
+        byteOffsetBigInt: 0n,
+        byteLen: 0,
+        byteLenBigInt: 0n,
+        packetCount: 0,
+      },
+      packets: [],
+      targetPacket: new Uint8Array(0),
+      packetHeaderHex: '',
+      webCodecsConfigs: [],
+    };
+  }
+
   const { gop, packets } = await inspected.reader.getVideoGopPackets(cam.id, frameIdx);
   const targetEntry = cam.videoIndex.entries[frameIdx];
   const targetPacket = packets[packets.length - 1].data;
@@ -2030,7 +2109,7 @@ export async function inspectVideoFrameGop(
 
   return {
     channelId: cam.id,
-    codec: cam.videoMeta.codec,
+    codec: codecStr,
     width: cam.width,
     height: cam.height,
     sourceFrameIdx: frameIdx,
@@ -2091,9 +2170,9 @@ export function getSnapshotAtStep(inspected: InspectedEpisode, stepIdx: number):
     return {
       channelId: cam.id,
       kind: cam.kind,
-      sourceFrameIdx: resolved.index,
+      sourceFrameIdx: resolved.valid && resolved.index !== null ? resolved.index : null,
       frameCount: cam.frameCount,
-      valid: resolved.valid,
+      valid: resolved.valid && resolved.index !== null,
     };
   });
 
@@ -2105,9 +2184,10 @@ export function getSnapshotAtStep(inspected: InspectedEpisode, stepIdx: number):
       clamped,
       totalSteps
     );
-    const sIdx = resolved.index;
+    const isValid = resolved.valid && resolved.index !== null;
+    const sIdx = isValid ? resolved.index : null;
     const vals: number[] = [];
-    if (plot.steps > 0) {
+    if (isValid && sIdx !== null && plot.steps > 0) {
       const base = sIdx * plot.dims;
       for (let d = 0; d < plot.dims; d++) {
         vals.push(plot.values[base + d]);
@@ -2125,28 +2205,32 @@ export function getSnapshotAtStep(inspected: InspectedEpisode, stepIdx: number):
               totalSteps
             );
             const omVals: number[] = [];
-            for (let d = 0; d < om.dims; d++) {
-              omVals.push(om.values[omRes.index * om.dims + d]);
-            }
-            const matchingUncert = plot.uncertOverlays.find((u) => u.modelId === om.modelId);
             let stdBand: number[] | undefined;
-            if (matchingUncert && matchingUncert.steps > 0) {
-              const uRes = resolveCausalSample(
-                matchingUncert.sampleRelNs,
-                matchingUncert.steps,
-                relNs,
-                clamped,
-                totalSteps
-              );
-              stdBand = [];
+            if (omRes.valid && omRes.index !== null && om.steps > 0) {
               for (let d = 0; d < om.dims; d++) {
-                const uDim = matchingUncert.dims === om.dims ? d : 0;
-                const rawU = matchingUncert.values[uRes.index * matchingUncert.dims + uDim];
-                const std =
-                  matchingUncert.uncertType === 'variance'
-                    ? Math.sqrt(Math.max(0, rawU))
-                    : Math.abs(rawU);
-                stdBand.push(std);
+                omVals.push(om.values[omRes.index * om.dims + d]);
+              }
+              const matchingUncert = plot.uncertOverlays.find((u) => u.modelId === om.modelId);
+              if (matchingUncert && matchingUncert.steps > 0) {
+                const uRes = resolveCausalSample(
+                  matchingUncert.sampleRelNs,
+                  matchingUncert.steps,
+                  relNs,
+                  clamped,
+                  totalSteps
+                );
+                if (uRes.valid && uRes.index !== null) {
+                  stdBand = [];
+                  for (let d = 0; d < om.dims; d++) {
+                    const uDim = matchingUncert.dims === om.dims ? d : 0;
+                    const rawU = matchingUncert.values[uRes.index * matchingUncert.dims + uDim];
+                    const std =
+                      matchingUncert.uncertType === 'variance'
+                        ? Math.sqrt(Math.max(0, rawU))
+                        : Math.abs(rawU);
+                    stdBand.push(std);
+                  }
+                }
               }
             }
             return { modelId: om.modelId, values: omVals, stdBand };
@@ -2154,7 +2238,7 @@ export function getSnapshotAtStep(inspected: InspectedEpisode, stepIdx: number):
         : undefined;
 
     let residualSigns: number[] | undefined;
-    if (plot.residualOverlay && sIdx < plot.residualOverlay.steps) {
+    if (isValid && sIdx !== null && plot.residualOverlay && sIdx < plot.residualOverlay.steps) {
       residualSigns = [];
       const rDims = plot.residualOverlay.dims;
       for (let d = 0; d < rDims; d++) {
@@ -2167,12 +2251,15 @@ export function getSnapshotAtStep(inspected: InspectedEpisode, stepIdx: number):
       blockName: plot.blockName,
       lane: plot.lane,
       sampleIdx: sIdx,
-      valid: resolved.valid,
+      valid: isValid,
       values: vals,
       omenValues,
       residualSigns,
-      done: plot.doneFlags ? Boolean(plot.doneFlags[sIdx]) : undefined,
-      truncated: plot.truncationFlags ? Boolean(plot.truncationFlags[sIdx]) : undefined,
+      done: isValid && sIdx !== null && plot.doneFlags ? Boolean(plot.doneFlags[sIdx]) : undefined,
+      truncated:
+        isValid && sIdx !== null && plot.truncationFlags
+          ? Boolean(plot.truncationFlags[sIdx])
+          : undefined,
     };
   });
 

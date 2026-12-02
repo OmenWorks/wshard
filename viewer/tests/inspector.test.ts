@@ -53,6 +53,8 @@ import {
   parseBlockRole,
   sortBlockInventory,
   buildWebCodecsCandidateConfigs,
+  resolveCausalSample,
+  escapeHtml,
 } from '../src/inspector.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -656,5 +658,30 @@ describe('Block-name matching, Robotics v0.2 video GOPs, multi-rate timelines, e
     expect(bundledCode.length).toBeGreaterThan(10_000);
     expect(bundledCode).not.toMatch(/\brequire\s*\(/);
     expect(bundledCode).not.toMatch(/from\s+["'](node:|fs|path|os|crypto|stream|util|buffer)/);
+  });
+
+  it('Hour 2 P0-1 & P2-6: escapes untrusted XSS strings and never leaks future sample before S[0]', async () => {
+    const xss = '<img src=x onerror=alert(1)>';
+    expect(escapeHtml(xss)).toBe('&lt;img src=x onerror=alert(1)&gt;');
+    expect(escapeHtml(xss)).not.toContain('<img');
+
+    // P2-6: resolveCausalSample MUST return valid=false, index=null before first timestamp S[0]
+    const timestamps = [100_000_000, 200_000_000, 300_000_000];
+    const preStart = resolveCausalSample(timestamps, 3, 50_000_000, 0, 3);
+    expect(preStart.valid).toBe(false);
+    expect(preStart.index).toBeNull();
+
+    const exactFirst = resolveCausalSample(timestamps, 3, 100_000_000, 0, 3);
+    expect(exactFirst.valid).toBe(true);
+    expect(exactFirst.index).toBe(0);
+
+    const mid = resolveCausalSample(timestamps, 3, 250_000_000, 0, 3);
+    expect(mid.valid).toBe(true);
+    expect(mid.index).toBe(1);
+
+    // P0-1: viewer.ts source audit — every innerHTML interpolation escapes dynamic fields
+    const viewerSrc = fs.readFileSync(path.resolve(__dirname, '..', 'src', 'viewer.ts'), 'utf-8');
+    expect(viewerSrc).not.toContain('${vs.fps}');
+    expect(viewerSrc).toContain('esc(String(vs.fps))');
   });
 });

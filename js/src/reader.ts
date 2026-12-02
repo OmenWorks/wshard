@@ -100,6 +100,8 @@ interface NodeFsLike {
 }
 
 const HEX64_RE = /^[0-9a-f]{64}$/;
+const BASE64_STD_RE = /^[A-Za-z0-9+/]*={0,2}$/;
+const SUPPORTED_VIDEO_CODECS = new Set(['h264', 'av1', 'mjpeg']);
 const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
@@ -124,6 +126,22 @@ function validateSafeInteger(v: unknown, field: string): number {
     throw new Error(`Expected safe integer for ${field}, got ${String(v)}`);
   }
   return v;
+}
+
+function validateFinitePositiveNumber(v: unknown, field: string): number {
+  if (typeof v !== 'number' || !Number.isFinite(v) || v <= 0) {
+    throw new Error(`Expected finite positive number for ${field}, got ${String(v)}`);
+  }
+  return v;
+}
+
+function validateOptionalString(v: unknown, field: string, nonEmpty = false): void {
+  if (v === undefined) return;
+  if (typeof v !== 'string' || (nonEmpty && v.length === 0)) {
+    throw new Error(
+      `Expected ${nonEmpty ? 'non-empty ' : ''}string for ${field}, got ${typeof v}`
+    );
+  }
 }
 
 function compareUtf8Bytes(a: Uint8Array, b: Uint8Array): number {
@@ -764,6 +782,22 @@ export class WShardReader {
     if (lengthT < 0) {
       throw new Error(`Invalid meta/episode.length_T: ${lengthT} < 0`);
     }
+    validateOptionalString(epObj.env_id, 'meta/episode.env_id');
+    validateOptionalString(epObj.source, 'meta/episode.source');
+    validateOptionalString(epObj.action_space, 'meta/episode.action_space');
+    if (epObj.timebase !== undefined) {
+      if (!isPlainObject(epObj.timebase)) {
+        throw new Error('Invalid meta/episode.timebase: expected object');
+      }
+      validateOptionalString(epObj.timebase.type, 'meta/episode.timebase.type', true);
+      if (epObj.timebase.dt_ns !== undefined) {
+        validateFinitePositiveNumber(epObj.timebase.dt_ns, 'meta/episode.timebase.dt_ns');
+      }
+      if (epObj.timebase.tick_hz !== undefined) {
+        validateFinitePositiveNumber(epObj.timebase.tick_hz, 'meta/episode.timebase.tick_hz');
+      }
+      validateOptionalString(epObj.timebase.epoch_ns_str, 'meta/episode.timebase.epoch_ns_str');
+    }
     this._episodeMeta = epObj as unknown as EpisodeMeta;
 
     // 3. Required: meta/channels + strict dtype & shape bounds validation
@@ -847,6 +881,69 @@ export class WShardReader {
       }
       const stepBytes = shapeProduct * elemByteSize;
 
+      validateOptionalString(ch.signal_block, `channel "${ch.id}".signal_block`, true);
+      validateOptionalString(ch.index_block, `channel "${ch.id}".index_block`, true);
+      validateOptionalString(ch.time_block, `channel "${ch.id}".time_block`, true);
+      validateOptionalString(ch.unit, `channel "${ch.id}".unit`);
+      validateOptionalString(ch.description, `channel "${ch.id}".description`);
+      validateOptionalString(ch.modality, `channel "${ch.id}".modality`, true);
+      validateOptionalString(ch.content_type, `channel "${ch.id}".content_type`, true);
+
+      let validatedChLength: number | undefined;
+      if (ch.length !== undefined) {
+        validatedChLength = validateSafeInteger(ch.length, `channel "${ch.id}".length`);
+        if (validatedChLength < 0) {
+          throw new Error(`Invalid negative length ${validatedChLength} on channel "${ch.id}"`);
+        }
+      }
+      if (ch.sampling_rate_hz !== undefined) {
+        validateFinitePositiveNumber(
+          ch.sampling_rate_hz,
+          `channel "${ch.id}".sampling_rate_hz`
+        );
+      }
+      if (ch.video !== undefined) {
+        if (!isPlainObject(ch.video)) {
+          throw new Error(`Invalid video metadata on channel "${ch.id}": expected object`);
+        }
+        if (typeof ch.video.codec !== 'string' || !SUPPORTED_VIDEO_CODECS.has(ch.video.codec)) {
+          throw new Error(
+            `Invalid video.codec on channel "${ch.id}": expected "h264", "av1", or "mjpeg", got ${String(ch.video.codec)}`
+          );
+        }
+        if (typeof ch.video.pix_fmt !== 'string' || ch.video.pix_fmt.length === 0) {
+          throw new Error(
+            `Invalid video.pix_fmt on channel "${ch.id}": expected non-empty string`
+          );
+        }
+        const vw = validateSafeInteger(ch.video.width, `channel "${ch.id}".video.width`);
+        const vh = validateSafeInteger(ch.video.height, `channel "${ch.id}".video.height`);
+        const vgop = validateSafeInteger(ch.video.gop_size, `channel "${ch.id}".video.gop_size`);
+        if (vw <= 0 || vh <= 0) {
+          throw new Error(
+            `Invalid video dimensions ${vw}x${vh} on channel "${ch.id}": must be positive`
+          );
+        }
+        if (vgop <= 0) {
+          throw new Error(
+            `Invalid video.gop_size ${vgop} on channel "${ch.id}": must be positive`
+          );
+        }
+        validateFinitePositiveNumber(ch.video.fps, `channel "${ch.id}".video.fps`);
+        if (ch.video.codec_config_b64 !== undefined) {
+          if (
+            typeof ch.video.codec_config_b64 !== 'string' ||
+            (ch.video.codec_config_b64.length > 0 &&
+              (ch.video.codec_config_b64.length % 4 !== 0 ||
+                !BASE64_STD_RE.test(ch.video.codec_config_b64)))
+          ) {
+            throw new Error(
+              `Invalid video.codec_config_b64 on channel "${ch.id}": expected standard base64 string`
+            );
+          }
+        }
+      }
+
       const blkName =
         typeof ch.signal_block === 'string' && ch.signal_block.length > 0
           ? ch.signal_block
@@ -859,6 +956,7 @@ export class WShardReader {
       const isVideo =
         ch.modality === 'video' ||
         ch.video !== undefined ||
+        (typeof ch.content_type === 'string' && ch.content_type.startsWith('video/')) ||
         entry.contentType === CONTENT_TYPE_VIDEO;
 
       if (!isVideo) {
@@ -871,22 +969,23 @@ export class WShardReader {
 
         const isObsOrAct = blkName.startsWith('signal/') || blkName.startsWith('action/');
         if (isObsOrAct && ch.time_block === undefined) {
-          const expectedLen = ch.length !== undefined
-            ? validateSafeInteger(ch.length, `channel "${ch.id}".length`)
-            : episodeLengthT;
+          const expectedLen = validatedChLength ?? episodeLengthT;
           if (expectedLen > 0 && origBytes !== expectedLen * stepBytes) {
             throw new Error(
               `Channel "${ch.id}" (${blkName}) origSize ${origBytes} != expected ${expectedLen * stepBytes} (${expectedLen} * ${stepBytes})`
             );
           }
         }
-      } else if (ch.video !== undefined) {
-        if (!isPlainObject(ch.video)) {
-          throw new Error(`Invalid video metadata on channel "${ch.id}"`);
+      } else {
+        if (
+          isCompressed(entry) ||
+          resolveEntryCompression(entry, this.compressionDefault) !== 'none' ||
+          entry.diskSize !== entry.origSize
+        ) {
+          throw new Error(
+            `Video block "${blkName}" must be stored uncompressed (Spec §1.1)`
+          );
         }
-        validateSafeInteger(ch.video.width, `channel "${ch.id}".video.width`);
-        validateSafeInteger(ch.video.height, `channel "${ch.id}".video.height`);
-        validateSafeInteger(ch.video.gop_size, `channel "${ch.id}".video.gop_size`);
       }
     }
   }
