@@ -133,6 +133,52 @@ def cmd_inspect(args: argparse.Namespace) -> int:
 
     file_size = path.stat().st_size
 
+    # Auto-detect .wpack (Shard v2 role == 0x09 at header byte 5)
+    with open(path, "rb") as fh:
+        hdr_prefix = fh.read(64)
+
+    if len(hdr_prefix) >= 6 and hdr_prefix[:4] == b"SHRD" and hdr_prefix[5] == 0x09:
+        from wshard.wpack import WPackReader
+        try:
+            with WPackReader(path) as pack:
+                ep_target = getattr(args, "episode", None)
+                if ep_target:
+                    entry = pack.get_entry(ep_target)
+                    ep = pack.load_episode(ep_target)
+                    print(f"pack       : {path}")
+                    print(f"episode id : {entry.episode_id!r}")
+                    print(f"env id     : {entry.env_id!r}")
+                    print(f"length     : {entry.length_T} timesteps")
+                    print(f"offset     : {entry.offset:,} bytes (size={entry.size:,}, header={entry.header_bytes:,})")
+                    print(f"identity   : {entry.identity}")
+                    print(f"obs keys   : {sorted(ep.observations.keys())}")
+                    print(f"action keys: {sorted(ep.actions.keys())}")
+                    if ep.events:
+                        print(f"events     : {sorted(ep.events.keys())}")
+                    return 0
+
+                ids = pack.episode_ids()
+                print(f"path          : {path}")
+                print(f"format        : W-SHARD Pack (.wpack, role=0x09)")
+                print(f"file size     : {file_size:,} bytes")
+                print(f"episodes      : {len(ids)}")
+                print(f"pack identity : {pack.pack_identity}")
+                print()
+                print(f"{'episode_id':32s}  {'env_id':20s}  {'T':>7s}  {'offset':>12s}  {'size':>12s}  {'identity':16s}")
+                print("-" * 109)
+                for eid in ids[:50]:
+                    e = pack.get_entry(eid)
+                    print(
+                        f"{e.episode_id[:32]:32s}  {e.env_id[:20]:20s}  {e.length_T:7d}"
+                        f"  {e.offset:12,d}  {e.size:12,d}  {e.identity[:16]}"
+                    )
+                if len(ids) > 50:
+                    print(f"... ({len(ids) - 50} more episodes)")
+                return 0
+        except Exception as exc:
+            print(f"error: failed to inspect .wpack {path}: {exc}", file=sys.stderr)
+            return 1
+
     # Load via public API — gives us Channel objects with dtype/shape/data.
     from wshard import load_wshard
     try:
@@ -141,10 +187,7 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         print(f"error: failed to load {path}: {exc}", file=sys.stderr)
         return 1
 
-    # Re-read raw data for on-disk block sizes and complete block inventory.
-    with open(path, "rb") as fh:
-        raw = fh.read()
-
+    # Read only header + index + string table (never slurp multi-GB payloads).
     try:
         from wshard.wshard import (
             HEADER_SIZE as _WS_HDR_SIZE,
@@ -152,10 +195,13 @@ def cmd_inspect(args: argparse.Namespace) -> int:
             _parse_and_validate_header,
             _parse_and_validate_entries,
         )
-        hdr = _parse_and_validate_header(raw[:_WS_HDR_SIZE], len(raw), expected_role=None)
-        idx_end = _WS_HDR_SIZE + hdr["entry_count"] * _WS_ES
-        st = raw[hdr["string_table_offset"] : hdr["data_section_offset"]]
-        named_entries = _parse_and_validate_entries(raw[_WS_HDR_SIZE:idx_end], st, hdr, len(raw))
+        hdr = _parse_and_validate_header(hdr_prefix, file_size, expected_role=None)
+        with open(path, "rb") as fh:
+            fh.seek(_WS_HDR_SIZE)
+            idx_bytes = fh.read(hdr["entry_count"] * _WS_ES)
+            fh.seek(hdr["string_table_offset"])
+            st = fh.read(hdr["data_section_offset"] - hdr["string_table_offset"])
+        named_entries = _parse_and_validate_entries(idx_bytes, st, hdr, file_size)
         entry_by_name = {n: e for n, e in named_entries}
     except Exception:
         entry_by_name = {}
@@ -177,6 +223,8 @@ def cmd_inspect(args: argparse.Namespace) -> int:
             pass
     if ep.provenance is not None:
         print(f"provenance : run_id={ep.provenance.run_id!r} epoch={ep.provenance.epoch}")
+    if getattr(ep, "overlay", None) is not None:
+        print(f"overlay    : kind={ep.overlay.overlay_kind!r} parent={ep.overlay.parent_identity[:16]}...")
     print()
 
     col_w = (44, 8, 24, 10, 12)
@@ -559,7 +607,7 @@ def cmd_export(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 
 _REQUIRED_DEPS = ["numpy", "crc32c", "xxhash", "zstandard", "lz4"]
-_OPTIONAL_DEPS = ["ml_dtypes", "h5py", "torch", "pyarrow"]
+_OPTIONAL_DEPS = ["ml_dtypes", "h5py", "av", "mcap", "PIL", "torch", "pyarrow"]
 
 # Mapping from display name -> (distribution name, importable module name)
 _DEP_NAMES = {
@@ -570,9 +618,55 @@ _DEP_NAMES = {
     "lz4":       ("lz4", "lz4.block"),
     "ml_dtypes": ("ml-dtypes", "ml_dtypes"),
     "h5py":      ("h5py", "h5py"),
+    "av":        ("av", "av"),
+    "mcap":      ("mcap", "mcap"),
+    "PIL":       ("pillow", "PIL"),
     "torch":     ("torch", "torch"),
     "pyarrow":   ("pyarrow", "pyarrow"),
 }
+
+
+# ---------------------------------------------------------------------------
+# `wshard pack` / `wshard unpack`
+# ---------------------------------------------------------------------------
+
+def cmd_pack(args: argparse.Namespace) -> int:
+    from wshard.compress import CompressionType
+    from wshard.wpack import pack_wshards, WPackReader
+
+    comp = CompressionType.NONE if args.index_compression == "none" else CompressionType.ZSTD
+    try:
+        out = pack_wshards(
+            args.inputs,
+            args.output,
+            verify=not args.no_verify,
+            allow_unsealed=args.allow_unsealed,
+            compress_index=comp,
+        )
+        with WPackReader(out) as pack:
+            print(f"packed {len(pack)} episode(s) -> {out} (pack_identity={pack.pack_identity})")
+        return 0
+    except Exception as exc:
+        print(f"error: pack failed: {exc}", file=sys.stderr)
+        return 1
+
+
+def cmd_unpack(args: argparse.Namespace) -> int:
+    from wshard.wpack import unpack_wpack
+
+    ep_ids = [s.strip() for s in args.episodes.split(",") if s.strip()] if args.episodes else None
+    try:
+        paths = unpack_wpack(
+            args.path,
+            args.output,
+            episode_ids=ep_ids,
+            verify=not args.no_verify,
+        )
+        print(f"unpacked {len(paths)} episode(s) -> {args.output}")
+        return 0
+    except Exception as exc:
+        print(f"error: unpack failed: {exc}", file=sys.stderr)
+        return 1
 
 
 def _get_version(pkg: str) -> str | None:
@@ -655,8 +749,11 @@ def _build_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Subcommands:\n"
-            "  inspect   Print episode metadata and block layout\n"
-            "  verify    Validate CRC32C integrity of every block\n"
+            "  inspect   Print episode or .wpack metadata and block layout\n"
+            "  verify    Validate CRC32C and optional cryptographic identity\n"
+            "  qa        Run automated robotics data-hygiene QA & quarantine\n"
+            "  pack      Pack .wshard episodes into an aligned .wpack bundle\n"
+            "  unpack    Unpack episodes from a .wpack bundle with verification\n"
             "  convert   Convert between episode formats\n"
             "  export    Export a .wshard to another format (sugar over convert)\n"
             "  doctor    Show package version and dependency status\n"
@@ -672,14 +769,17 @@ def _build_parser() -> argparse.ArgumentParser:
     # ---- inspect ----
     p_inspect = sub.add_parser(
         "inspect",
-        help="Print episode metadata and block layout",
+        help="Print episode or .wpack metadata and block layout",
         description=(
-            "Load a .wshard file and print episode metadata (id, env_id, length) "
-            "followed by a table of every block with dtype, shape, compression flag, "
-            "and on-disk byte size."
+            "Load a .wshard or .wpack file and print episode/pack metadata "
+            "followed by block/episode inventory."
         ),
     )
-    p_inspect.add_argument("path", metavar="<path.wshard>", help="W-SHARD file to inspect")
+    p_inspect.add_argument("path", metavar="<path>", help="W-SHARD (.wshard) or W-PACK (.wpack) file to inspect")
+    p_inspect.add_argument(
+        "--episode", metavar="<id>", default=None,
+        help="Inspect a specific episode_id inside a .wpack file",
+    )
 
     # ---- verify ----
     p_verify = sub.add_parser(
@@ -751,6 +851,34 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Output file path (default: <stem>.<ext-for-format>)",
     )
 
+    # ---- pack ----
+    p_pack = sub.add_parser(
+        "pack",
+        help="Pack .wshard files/dirs into a 64B-aligned .wpack bundle",
+    )
+    p_pack.add_argument("inputs", nargs="+", metavar="<path>", help="Input .wshard files or directories")
+    p_pack.add_argument("-o", "--output", required=True, metavar="<out.wpack>", help="Output .wpack path")
+    p_pack.add_argument("--no-verify", action="store_true", help="Skip full verify_identity before packing")
+    p_pack.add_argument("--allow-unsealed", action="store_true", help="Allow legacy unsealed .wshard inputs")
+    p_pack.add_argument(
+        "--index-compression", choices=["zstd", "none"], default="zstd",
+        help="Compression for meta/pack_index (default: zstd)",
+    )
+
+    # ---- unpack ----
+    p_unpack = sub.add_parser(
+        "unpack",
+        help="Unpack episodes from a .wpack bundle",
+    )
+    p_unpack.add_argument("path", metavar="<file.wpack>", help="Input .wpack bundle")
+    p_unpack.add_argument("-o", "--output", required=True, metavar="<out_dir>", help="Output directory")
+    p_unpack.add_argument("--episodes", default=None, metavar="id1,id2", help="Comma-separated episode IDs")
+    p_unpack.add_argument("--no-verify", action="store_true", help="Skip on-disk verify_identity after unpack")
+
+    # ---- qa ----
+    from wshard.qa import add_qa_parser, cmd_qa
+    add_qa_parser(sub)
+
     # ---- doctor ----
     p_doctor = sub.add_parser(
         "doctor",
@@ -790,9 +918,13 @@ def main(argv: list[str] | None = None) -> None:
         parser.print_help()
         sys.exit(2)
 
+    from wshard.qa import cmd_qa
     dispatch = {
         "inspect": cmd_inspect,
         "verify":  cmd_verify,
+        "qa":      cmd_qa,
+        "pack":    cmd_pack,
+        "unpack":  cmd_unpack,
         "convert": cmd_convert,
         "export":  cmd_export,
         "doctor":  cmd_doctor,

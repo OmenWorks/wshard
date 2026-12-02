@@ -115,6 +115,36 @@ from .wshard import (
     get_latent_codebook,
 )
 from .convert import load, save, convert, detect_format
+from .wpack import (
+    SHARD_ROLE_WPACK,
+    WPACK_SCHEMA,
+    WPACK_ALIGNMENT,
+    MAX_PACK_EPISODES,
+    MAX_PACK_INDEX_BYTES,
+    PACK_INDEX_BLOCK,
+    PackEpisodeEntry,
+    RangeReader,
+    FileRangeReader,
+    MmapRangeReader,
+    HttpRangeReader,
+    WPackWriter,
+    pack_wshards,
+    unpack_wpack,
+    WPackReader,
+)
+from .qa import (
+    QA_REPORT_SCHEMA,
+    QUARANTINE_SCHEMA,
+    QA_CHECK_NAMES,
+    QAConfig,
+    CheckResult,
+    EpisodeQAReport,
+    QAReport,
+    run_qa,
+    format_qa_json,
+    format_qa_markdown,
+    format_quarantine_json,
+)
 
 try:
     from importlib.metadata import version as _pkg_version
@@ -217,4 +247,32 @@ __all__ = [
     "episode_identity",
     "episode_provenance",
     "verify_identity",
+    # Robotics v0.2 Pillar 4: .wpack Bundles
+    "SHARD_ROLE_WPACK",
+    "WPACK_SCHEMA",
+    "WPACK_ALIGNMENT",
+    "MAX_PACK_EPISODES",
+    "MAX_PACK_INDEX_BYTES",
+    "PACK_INDEX_BLOCK",
+    "PackEpisodeEntry",
+    "RangeReader",
+    "FileRangeReader",
+    "MmapRangeReader",
+    "HttpRangeReader",
+    "WPackWriter",
+    "pack_wshards",
+    "unpack_wpack",
+    "WPackReader",
+    # Robotics v0.2 Pillar 5: QA Hygiene Suite
+    "QA_REPORT_SCHEMA",
+    "QUARANTINE_SCHEMA",
+    "QA_CHECK_NAMES",
+    "QAConfig",
+    "CheckResult",
+    "EpisodeQAReport",
+    "QAReport",
+    "run_qa",
+    "format_qa_json",
+    "format_qa_markdown",
+    "format_quarantine_json",
 ]
