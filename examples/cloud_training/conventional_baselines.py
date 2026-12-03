@@ -30,6 +30,7 @@ import json
 import math
 import os
 from pathlib import Path
+import queue as _q
 import random
 import shutil
 import sys
@@ -120,6 +121,178 @@ def _load_quarantine_ids(qpath: Optional[Path]) -> set[str]:
     return q_ids
 
 
+def _resolve_quarantine_path(
+    explicit_path: Optional[Path],
+    raw_dir: Optional[Path],
+    dataset_subdir: str,
+    smoke: bool,
+) -> Optional[Path]:
+    """Resolve quarantine.json explicitly or auto-discover ../wpacks/<dataset>/quarantine.json."""
+    if explicit_path is not None:
+        return Path(explicit_path)
+    if smoke or raw_dir is None:
+        return None
+    rd = Path(raw_dir).resolve()
+    candidates = [
+        rd.parent.parent / "wpacks" / dataset_subdir / "quarantine.json",
+        rd.parent / "wpacks" / dataset_subdir / "quarantine.json",
+        rd / "quarantine.json",
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _np_2d_to_pa_fixed_size_list(arr: np.ndarray, pa_type: pa.DataType) -> pa.FixedSizeListArray:
+    """Convert 2D NumPy array directly to typed PyArrow FixedSizeListArray (avoids float64 .tolist() bloat)."""
+    if pa_type == pa.float16():
+        np_dtype = np.float16
+    elif pa_type == pa.float32():
+        np_dtype = np.float32
+    else:
+        raise ValueError(f"Unsupported pa_type for FixedSizeListArray: {pa_type}")
+    a = np.ascontiguousarray(arr, dtype=np_dtype)
+    if a.ndim != 2:
+        raise ValueError(f"Expected 2D array for FixedSizeListArray, got shape {a.shape}")
+    return pa.FixedSizeListArray.from_arrays(pa.array(a.reshape(-1), type=pa_type), int(a.shape[1]))
+
+
+def _put_with_stop(q: "_q.Queue[Any]", item: Any, stop_event: threading.Event) -> bool:
+    """Bounded queue put that exits immediately if consumer sets stop_event on error."""
+    while not stop_event.is_set():
+        try:
+            q.put(item, timeout=0.25)
+            return True
+        except _q.Full:
+            continue
+    return False
+
+
+def _signal_queue_done(q: "_q.Queue[Any]", stop_event: threading.Event) -> None:
+    """Deliver None sentinel without deadlocking even if consumer already aborted."""
+    while not stop_event.is_set():
+        try:
+            q.put(None, timeout=0.25)
+            return
+        except _q.Full:
+            continue
+    try:
+        q.put_nowait(None)
+    except _q.Full:
+        pass
+
+
+def _drain_queue_and_join(
+    q: "_q.Queue[Any]",
+    stop_event: threading.Event,
+    prod_thread: threading.Thread,
+) -> None:
+    """Signal stop_event, drain queued items so blocked producers unblock, and join cleanly."""
+    stop_event.set()
+    while True:
+        try:
+            q.get_nowait()
+        except _q.Empty:
+            break
+    prod_thread.join(timeout=15.0)
+
+
+class SharedTensorACJEPAWindowDataset(Dataset):
+    """Spawn-safe AC-JEPA window dataset backed by 3 contiguous shared-memory float32 tensors.
+
+    Avoids per-window float16->float32 conversion and normalization overhead while using only
+    3 shared-memory segments total (zero FD exhaustion across num_workers=4 spawn workers).
+    Mathematically bit-identical to `VerifiedCWSPWindowDataset`.
+    """
+
+    def __init__(
+        self,
+        episodes: Dict[str, Dict[str, Any]],
+        episode_ids: Sequence[str],
+        *,
+        ctx_len: int = 4,
+        horizon: int = 8,
+        stride: int = 1,
+        z_mean: np.ndarray,
+        z_std: np.ndarray,
+        s_mean: np.ndarray,
+        s_std: np.ndarray,
+        a_mean: np.ndarray,
+        a_std: np.ndarray,
+        share_memory: bool = True,
+    ) -> None:
+        self.ctx_len = int(ctx_len)
+        self.horizon = int(horizon)
+        zm = z_mean.astype(np.float32)
+        zs = z_std.astype(np.float32)
+        sm = s_mean.astype(np.float32)
+        ss = s_std.astype(np.float32)
+        am = a_mean.astype(np.float32)
+        a_s = a_std.astype(np.float32)
+
+        z_parts: List[np.ndarray] = []
+        s_parts: List[np.ndarray] = []
+        a_parts: List[np.ndarray] = []
+        self.windows: List[Tuple[str, int]] = []
+        win_bases: List[int] = []
+        win_ts: List[int] = []
+        offset = 0
+        st = max(1, int(stride))
+
+        for eid in episode_ids:
+            ep = episodes[eid]
+            T = int(ep["z"].shape[0])
+            if T < self.ctx_len + self.horizon:
+                continue
+            z_norm = (ep["z"].astype(np.float32) - zm) / zs
+            s_norm = (ep["s"].astype(np.float32) - sm) / ss
+            a_norm = (ep["a"].astype(np.float32) - am) / a_s
+            z_parts.append(np.ascontiguousarray(z_norm, dtype=np.float32))
+            s_parts.append(np.ascontiguousarray(s_norm, dtype=np.float32))
+            a_parts.append(np.ascontiguousarray(a_norm, dtype=np.float32))
+            for t in range(self.ctx_len - 1, T - self.horizon, st):
+                self.windows.append((eid, t))
+                win_bases.append(offset)
+                win_ts.append(t)
+            offset += T
+
+        if not z_parts:
+            raise RuntimeError("SharedTensorACJEPAWindowDataset built 0 valid training windows")
+
+        self.z_all = torch.from_numpy(np.ascontiguousarray(np.concatenate(z_parts, axis=0), dtype=np.float32))
+        self.s_all = torch.from_numpy(np.ascontiguousarray(np.concatenate(s_parts, axis=0), dtype=np.float32))
+        self.a_all = torch.from_numpy(np.ascontiguousarray(np.concatenate(a_parts, axis=0), dtype=np.float32))
+        self.win_bases = np.asarray(win_bases, dtype=np.int64)
+        self.win_ts = np.asarray(win_ts, dtype=np.int64)
+        if share_memory:
+            self.z_all.share_memory_()
+            self.s_all.share_memory_()
+            self.a_all.share_memory_()
+
+    def __len__(self) -> int:
+        return int(self.win_ts.shape[0])
+
+    def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
+        base = int(self.win_bases[idx])
+        t = int(self.win_ts[idx])
+        c0 = t - self.ctx_len + 1
+        c1 = t + 1
+        f0 = t + 1
+        f1 = t + 1 + self.horizon
+
+        # Strictly past transition actions [a_{tau-1} for tau in c0..c1-1] with left-pad at local t=0
+        a_ctx_local = [base + max(0, tau - 1) for tau in range(c0, c1)]
+        return {
+            "z_ctx": self.z_all[base + c0 : base + c1].clone(),
+            "z_fut": self.z_all[base + f0 : base + f1].clone(),
+            "s_ctx": self.s_all[base + c0 : base + c1].clone(),
+            "s_fut": self.s_all[base + f0 : base + f1].clone(),
+            "a_ctx": self.a_all[a_ctx_local].clone(),
+            "a_fut": self.a_all[base + t : base + t + self.horizon].clone(),
+        }
+
+
 # ---------------------------------------------------------------------------
 # Shared PyAV MP4 Utilities (Encoding for Fixtures/Derived Copies + Random Seek)
 # ---------------------------------------------------------------------------
@@ -173,7 +346,7 @@ class ForkSafePyAVRandomSeeker:
       - Converts ONLY the matched target frame to RGB24 (skips RGB conversion on intermediate GOP frames).
     """
 
-    def __init__(self, max_open_handles: int = 16) -> None:
+    def __init__(self, max_open_handles: int = 64) -> None:
         self.max_open_handles = max(1, int(max_open_handles))
         self._pid: int = -1
         self._handles: OrderedDict[str, Tuple[Any, Any, float]] = OrderedDict()
@@ -234,7 +407,7 @@ class ForkSafePyAVRandomSeeker:
         """
         container, stream, tb = self._get_handle(mp4_path)
         tol = 0.45 / max(float(fps), 1.0)
-        pts_int = max(0, int(target_ts_s / tb))
+        pts_int = max(0, int(round(target_ts_s / tb)))
         container.seek(pts_int, stream=stream, backward=True, any_frame=False)
 
         decoded = 0
@@ -253,7 +426,7 @@ class ForkSafePyAVRandomSeeker:
             return last_vf.to_ndarray(format="rgb24"), decoded
 
         # Rare edge case: target_ts_s past last keyframe/duration; step back 1.0s and grab tail frame
-        back_pts = max(0, int(max(0.0, target_ts_s - 1.0) / tb))
+        back_pts = max(0, int(round(max(0.0, target_ts_s - 1.0) / tb)))
         container.seek(back_pts, stream=stream, backward=True, any_frame=False)
         for vf in container.decode(video=0):
             decoded += 1
@@ -687,7 +860,6 @@ def run_conv_ac_jepa(args: argparse.Namespace) -> Dict[str, Any]:
     ACJEPAPredictor = ac_mod.ACJEPAPredictor
     FrozenDINOv2Encoder = ac_mod.FrozenDINOv2Encoder
     TinyFrozenConvEncoder = ac_mod.TinyFrozenConvEncoder
-    VerifiedCWSPWindowDataset = ac_mod.VerifiedCWSPWindowDataset
     encode_decoded_frames_to_latents = ac_mod.encode_decoded_frames_to_latents
     vicreg_loss = ac_mod.vicreg_loss
     update_ema = ac_mod.update_ema
@@ -746,14 +918,30 @@ def run_conv_ac_jepa(args: argparse.Namespace) -> Dict[str, Any]:
     # -----------------------------------------------------------------------
     t_enum0 = time.perf_counter()
     fps, ep_tbl, meta_files = _read_lerobot_episodes_meta(raw_dir)
-    n_avail = int(ep_tbl.num_rows) if (max_episodes <= 0) else min(int(max_episodes), int(ep_tbl.num_rows))
-    quarantined_ids = _load_quarantine_ids(args.quarantine_json)
+    n_total_rows = int(ep_tbl.num_rows)
+    n_avail = n_total_rows if (max_episodes <= 0) else min(int(max_episodes), n_total_rows)
+    quarantine_path = _resolve_quarantine_path(args.quarantine_json, raw_dir, "droid", args.smoke)
+    quarantined_ids = _load_quarantine_ids(quarantine_path)
 
     ep_descriptors: List[Dict[str, Any]] = []
     used_parquet_files: set[Path] = set()
     used_video_files: set[Path] = set()
     video_chunk_total_frames: Dict[Path, int] = {}
     parquet_chunk_total_frames: Dict[Path, int] = {}
+
+    # Compute exact full-chunk frame counts across ALL rows in ep_tbl (not just range(n_avail))
+    for i in range(n_total_rows):
+        length = int(ep_tbl["length"][i].as_py())
+        d_chunk = int(ep_tbl["data/chunk_index"][i].as_py())
+        d_file = int(ep_tbl["data/file_index"][i].as_py())
+        pq_path = raw_dir / "data" / f"chunk-{d_chunk:03d}" / f"file-{d_file:03d}.parquet"
+        parquet_chunk_total_frames[pq_path] = parquet_chunk_total_frames.get(pq_path, 0) + length
+        for cam in cams:
+            pfx = f"videos/observation.images.{cam}"
+            vc = int(ep_tbl[f"{pfx}/chunk_index"][i].as_py())
+            vf = int(ep_tbl[f"{pfx}/file_index"][i].as_py())
+            mp_path = raw_dir / "videos" / f"observation.images.{cam}" / f"chunk-{vc:03d}" / f"file-{vf:03d}.mp4"
+            video_chunk_total_frames[mp_path] = video_chunk_total_frames.get(mp_path, 0) + length
 
     for i in range(n_avail):
         ep_idx = int(ep_tbl["episode_index"][i].as_py())
@@ -788,11 +976,9 @@ def run_conv_ac_jepa(args: argparse.Namespace) -> Dict[str, Any]:
             continue
 
         used_parquet_files.add(pq_path)
-        parquet_chunk_total_frames[pq_path] = parquet_chunk_total_frames.get(pq_path, 0) + length
         for cam in cams:
             mp = vids[cam]["mp4_path"]
             used_video_files.add(mp)
-            video_chunk_total_frames[mp] = video_chunk_total_frames.get(mp, 0) + length
 
         if eid in quarantined_ids:
             continue
@@ -851,16 +1037,16 @@ def run_conv_ac_jepa(args: argparse.Namespace) -> Dict[str, Any]:
                 continue
             sub = tbl.take(pos)
             T = int(sub.num_rows)
-            jp = _extract_2d_col(sub, "observation.state", 8, T)
+            jp = np.nan_to_num(_extract_2d_col(sub, "observation.state", 8, T), nan=0.0, posinf=0.0, neginf=0.0)
             if "observation.state.cartesian" in sub.column_names:
-                cp = _extract_2d_col(sub, "observation.state.cartesian", 7, T)
+                cp = np.nan_to_num(_extract_2d_col(sub, "observation.state.cartesian", 7, T), nan=0.0, posinf=0.0, neginf=0.0)
             else:
-                c6 = _extract_2d_col(sub, "observation.state.cartesian_position", 6, T)
-                g1 = _extract_2d_col(sub, "observation.state.gripper_position", 1, T)
+                c6 = np.nan_to_num(_extract_2d_col(sub, "observation.state.cartesian_position", 6, T), nan=0.0, posinf=0.0, neginf=0.0)
+                g1 = np.nan_to_num(_extract_2d_col(sub, "observation.state.gripper_position", 1, T), nan=0.0, posinf=0.0, neginf=0.0)
                 cp = np.concatenate([c6, g1], axis=1).astype(np.float32)
             cp, _ = _sanitize_droid_kinematics(cp, np.zeros((T, 18), dtype=np.float32))
-            state_arr = np.concatenate([jp, cp], axis=1).astype(np.float32)
-            act_arr = _extract_2d_col(sub, "action", 8, T)
+            state_arr = np.nan_to_num(np.concatenate([jp, cp], axis=1), nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
+            act_arr = np.nan_to_num(_extract_2d_col(sub, "action", 8, T), nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
             episodes_data[eid] = {"s": state_arr, "a": act_arr, "T": T}
             d["T_actual"] = T
     parquet_load_sec = time.perf_counter() - t_pq0
@@ -869,6 +1055,10 @@ def run_conv_ac_jepa(args: argparse.Namespace) -> Dict[str, Any]:
     valid_ep_ids = [eid for eid in valid_ep_ids if eid in episodes_data]
     train_ids = [eid for eid in train_ids if eid in episodes_data]
     val_ids = [eid for eid in val_ids if eid in episodes_data]
+    if len(train_ids) < 1 or len(val_ids) < 1:
+        raise RuntimeError(
+            f"Insufficient DROID episodes after Parquet load: train={len(train_ids)}, val={len(val_ids)}"
+        )
 
     # -----------------------------------------------------------------------
     # Stage 1: Raw AV1 MP4 Decode + Frozen Vision Backbone -> Unverified .npy Cache
@@ -912,11 +1102,10 @@ def run_conv_ac_jepa(args: argparse.Namespace) -> Dict[str, Any]:
         for i in range(0, len(to_encode), slice_sz):
             slices.append(to_encode[i : i + slice_sz])
 
-        import queue as _q
-
         decoded_q: _q.Queue[Optional[Tuple[str, List[np.ndarray]]]] = _q.Queue(
             maxsize=max(4, n_dec_workers * 2)
         )
+        stop_event = threading.Event()
         decode_errors: List[Tuple[str, str]] = []
         decode_err_lock = threading.Lock()
 
@@ -924,6 +1113,8 @@ def run_conv_ac_jepa(args: argparse.Namespace) -> Dict[str, Any]:
             readers = {c: _SequentialChunkVideoReader() for c in cams}
             try:
                 for eid in ep_slice:
+                    if stop_event.is_set():
+                        break
                     desc = ep_desc_by_id[eid]
                     T = int(episodes_data[eid]["T"])
                     try:
@@ -937,7 +1128,8 @@ def run_conv_ac_jepa(args: argparse.Namespace) -> Dict[str, Any]:
                             )
                             for c in cams
                         ]
-                        decoded_q.put((eid, cam_frames))
+                        if not _put_with_stop(decoded_q, (eid, cam_frames), stop_event):
+                            break
                     except Exception as exc:
                         with decode_err_lock:
                             decode_errors.append((eid, str(exc)))
@@ -946,49 +1138,56 @@ def run_conv_ac_jepa(args: argparse.Namespace) -> Dict[str, Any]:
                     r.close()
 
         def _producer_driver() -> None:
-            with ThreadPoolExecutor(max_workers=n_dec_workers) as pool:
-                futs = [pool.submit(_decode_slice_worker, sl) for sl in slices]
-                for fut in futs:
-                    fut.result()
-            decoded_q.put(None)
+            try:
+                with ThreadPoolExecutor(max_workers=n_dec_workers) as pool:
+                    futs = [pool.submit(_decode_slice_worker, sl) for sl in slices]
+                    for fut in futs:
+                        fut.result()
+            finally:
+                _signal_queue_done(decoded_q, stop_event)
 
         prod_thread = threading.Thread(target=_producer_driver, daemon=True)
         prod_thread.start()
 
         processed = 0
-        while True:
-            item = decoded_q.get()
-            if item is None:
-                break
-            eid, cam_frames = item
-            z_f16 = encode_decoded_frames_to_latents(
-                cam_frames,
-                encoder,
-                device,
-                use_bf16=use_bf16,
-                frame_batch_size=frame_bs,
-            )
-            del cam_frames
-            npy_p = npy_cache_dir / f"{eid}.npy"
-            np.save(str(npy_p), z_f16)
-            episodes_data[eid]["z"] = z_f16
-            npy_paths[eid] = npy_p
-            npy_cache_writes += 1
-            processed += 1
-            if processed % 200 == 0 or processed == len(to_encode):
-                print(
-                    f"[conv:ac-jepa:stage1] extracted {processed}/{len(to_encode)} eps -> .npy "
-                    f"({time.monotonic() - t_stage1:.1f}s)",
-                    flush=True,
+        try:
+            while True:
+                item = decoded_q.get()
+                if item is None:
+                    break
+                eid, cam_frames = item
+                z_f16 = encode_decoded_frames_to_latents(
+                    cam_frames,
+                    encoder,
+                    device,
+                    use_bf16=use_bf16,
+                    frame_batch_size=frame_bs,
                 )
-
-        prod_thread.join()
+                del cam_frames
+                npy_p = npy_cache_dir / f"{eid}.npy"
+                np.save(str(npy_p), z_f16)
+                episodes_data[eid]["z"] = z_f16
+                npy_paths[eid] = npy_p
+                npy_cache_writes += 1
+                processed += 1
+                if processed % 200 == 0 or processed == len(to_encode):
+                    print(
+                        f"[conv:ac-jepa:stage1] extracted {processed}/{len(to_encode)} eps -> .npy "
+                        f"({time.monotonic() - t_stage1:.1f}s)",
+                        flush=True,
+                    )
+        finally:
+            _drain_queue_and_join(decoded_q, stop_event, prod_thread)
         if decode_errors:
             print(f"[conv:ac-jepa:stage1] WARNING: {len(decode_errors)} decode errors: {decode_errors[:3]}", flush=True)
 
     valid_ep_ids = [eid for eid in valid_ep_ids if "z" in episodes_data[eid]]
     train_ids = [eid for eid in train_ids if "z" in episodes_data[eid]]
     val_ids = [eid for eid in val_ids if "z" in episodes_data[eid]]
+    if len(train_ids) < 1 or len(val_ids) < 1:
+        raise RuntimeError(
+            f"Insufficient decoded DROID episodes after Stage 1: train={len(train_ids)}, val={len(val_ids)}"
+        )
     feature_extract_sec = time.monotonic() - t_stage1
 
     # -----------------------------------------------------------------------
@@ -1063,7 +1262,8 @@ def run_conv_ac_jepa(args: argparse.Namespace) -> Dict[str, Any]:
     action_dim = int(a_train_cat.shape[1])
 
     _seed_everything(args.seed)
-    train_ds = VerifiedCWSPWindowDataset(
+    ac_jepa_workers = int(args.num_workers) if args.num_workers is not None else (0 if args.smoke else 4)
+    train_ds = SharedTensorACJEPAWindowDataset(
         episodes_data,
         train_ids,
         ctx_len=args.ctx_len,
@@ -1075,15 +1275,18 @@ def run_conv_ac_jepa(args: argparse.Namespace) -> Dict[str, Any]:
         s_std=s_std,
         a_mean=a_mean,
         a_std=a_std,
+        share_memory=(ac_jepa_workers > 0),
     )
     train_loader = DataLoader(
         train_ds,
         batch_size=batch_size,
         shuffle=True,
-        # In-memory NumPy window slices; num_workers=0 avoids fork-after-PyAV/PyArrow mutex deadlock
-        num_workers=0,
+        num_workers=ac_jepa_workers,
         pin_memory=(device.type == "cuda"),
         drop_last=False,
+        persistent_workers=(ac_jepa_workers > 0),
+        multiprocessing_context="spawn" if ac_jepa_workers > 0 else None,
+        worker_init_fn=_flow_worker_init_fn if ac_jepa_workers > 0 else None,
     )
 
     model = ACJEPAPredictor(
@@ -1114,7 +1317,15 @@ def run_conv_ac_jepa(args: argparse.Namespace) -> Dict[str, Any]:
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.02)
     total_steps = max(1, epochs * len(train_loader))
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=total_steps, eta_min=lr * 0.05)
+    warmup_steps = max(1, int(0.05 * total_steps))
+
+    def _lr_lambda(step: int) -> float:
+        if step < warmup_steps:
+            return float(step + 1) / float(warmup_steps)
+        prog = float(step - warmup_steps) / float(max(1, total_steps - warmup_steps))
+        return 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, prog)))
+
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=_lr_lambda)
 
     amp_enabled = bool(use_bf16 and device.type == "cuda")
     epoch_history: List[Dict[str, Any]] = []
@@ -1148,8 +1359,18 @@ def run_conv_ac_jepa(args: argparse.Namespace) -> Dict[str, Any]:
                 loss_cos = 1.0 - cos_sim
                 sq_err = (z_hat.detach().float() - z_fut.float()).pow(2)
                 loss_nll = 0.5 * (torch.exp(-log_var.float()) * sq_err + log_var.float()).mean()
-                v_loss, c_loss = vicreg_loss(z_hat)
-                loss = loss_sl1 + 0.5 * loss_cos + 0.05 * loss_nll + 0.05 * v_loss + 0.005 * c_loss
+                v_loss, c_loss = (
+                    vicreg_loss(z_hat)
+                    if (args.vicreg_var_weight > 0.0 or args.vicreg_cov_weight > 0.0)
+                    else (loss_sl1.new_tensor(0.0), loss_sl1.new_tensor(0.0))
+                )
+                loss = (
+                    loss_sl1
+                    + 0.5 * loss_cos
+                    + 0.05 * loss_nll
+                    + float(args.vicreg_var_weight) * v_loss
+                    + float(args.vicreg_cov_weight) * c_loss
+                )
 
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -1228,6 +1449,11 @@ def run_conv_ac_jepa(args: argparse.Namespace) -> Dict[str, Any]:
     ep_k8_l2_shuf: List[float] = []
     ep_k8_cos_jepa: List[float] = []
     ep_k8_cos_shuf: List[float] = []
+
+    horizon_cos_jepa = np.zeros(args.horizon, dtype=np.float64)
+    horizon_cos_pers = np.zeros(args.horizon, dtype=np.float64)
+    horizon_cos_shuf = np.zeros(args.horizon, dtype=np.float64)
+    horizon_count = 0
 
     all_pred_z_for_std: List[np.ndarray] = []
     all_delta_z_for_std: List[np.ndarray] = []
@@ -1330,6 +1556,11 @@ def run_conv_ac_jepa(args: argparse.Namespace) -> Dict[str, Any]:
             ep_k8_cos_jepa.append(float(c_j[:, k8_idx].mean()))
             ep_k8_cos_shuf.append(float(c_s[:, k8_idx].mean()))
 
+            horizon_cos_jepa += c_j.mean(axis=0)
+            horizon_cos_pers += c_p.mean(axis=0)
+            horizon_cos_shuf += c_s.mean(axis=0)
+            horizon_count += 1
+
             all_pred_z_for_std.append(z_hat.reshape(-1, z_dim))
             all_delta_z_for_std.append((z_hat - z_pers).reshape(-1, z_dim))
             all_pred_std_pairs.append(pred_std.mean(axis=-1).reshape(-1))
@@ -1352,10 +1583,21 @@ def run_conv_ac_jepa(args: argparse.Namespace) -> Dict[str, Any]:
     ci_cos_vs_lin = paired_bootstrap_ci(np.array(ep_cos_jepa), np.array(ep_cos_lin), n_resamples=n_boot, alpha=0.10, seed=args.seed, mode="diff")
     ci_k8_l2_vs_shuf = paired_bootstrap_ci(np.array(ep_k8_l2_jepa), np.array(ep_k8_l2_shuf), n_resamples=n_boot, alpha=0.10, seed=args.seed, mode="diff")
     ci_k8_cos_vs_shuf = paired_bootstrap_ci(np.array(ep_k8_cos_jepa), np.array(ep_k8_cos_shuf), n_resamples=n_boot, alpha=0.10, seed=args.seed, mode="diff")
+    ci_mean_l2_vs_shuf = paired_bootstrap_ci(np.array(ep_l2_jepa), np.array(ep_l2_shuf), n_resamples=n_boot, alpha=0.10, seed=args.seed, mode="diff")
 
     pred_z_all = np.concatenate(all_pred_z_for_std, axis=0)
-    latent_std_mean = float(pred_z_all.std(axis=0).mean())
+    per_dim_std = pred_z_all.std(axis=0)
+    latent_std_mean = float(per_dim_std.mean())
+    latent_std_median = float(np.median(per_dim_std))
+    latent_std_min = float(per_dim_std.min())
     delta_z_std_mean = float(np.concatenate(all_delta_z_for_std, axis=0).std(axis=0).mean())
+
+    per_horizon = {
+        "k": list(range(1, args.horizon + 1)),
+        "cos_ac_jepa": [round(float(x), 5) for x in (horizon_cos_jepa / max(1, horizon_count))],
+        "cos_persistence": [round(float(x), 5) for x in (horizon_cos_pers / max(1, horizon_count))],
+        "cos_shuffled_action": [round(float(x), 5) for x in (horizon_cos_shuf / max(1, horizon_count))],
+    }
 
     s_t4_all = np.concatenate(probe_s_true_k4, axis=0)
     r2_jepa_k4 = r2_score_np(s_t4_all, np.concatenate(probe_s_jepa_k4, axis=0))
@@ -1388,6 +1630,7 @@ def run_conv_ac_jepa(args: argparse.Namespace) -> Dict[str, Any]:
     ov_latent_dim = min(32, z_dim)
 
     derived_parquet_bytes = 0
+    derived_omen_only_parquet_bytes = 0
     derived_video_copy_bytes = 0
     raw_episode_est_bytes = 0
     derived_file_count = 0
@@ -1430,20 +1673,37 @@ def run_conv_ac_jepa(args: argparse.Namespace) -> Dict[str, Any]:
 
                 pred_state_full = (pred_z_full @ probe_W + probe_b[None, :]).astype(np.float32)
 
+                # Typed PyArrow FixedSizeListArray Parquet (zero float64 .tolist() bloat)
+                pa_omen_latent = _np_2d_to_pa_fixed_size_list(pred_z_full[:, :ov_latent_dim], pa.float16())
+                pa_omen_state = _np_2d_to_pa_fixed_size_list(pred_state_full, pa.float16())
+                pa_uncert_std = pa.array(np.ascontiguousarray(pred_std_full[:, 0], dtype=np.float16), type=pa.float16())
+
                 # Standalone conventional Parquet with original state/action + derived predictions
                 pq_out = derived_dir / f"{eid}_derived.parquet"
                 tbl_out = pa.table(
                     {
-                        "state": ep_data["s"].tolist(),
-                        "action": ep_data["a"].tolist(),
-                        "omen_jepa_latent": pred_z_full[:, :ov_latent_dim].astype(np.float16).astype(np.float32).tolist(),
-                        "omen_state": pred_state_full.tolist(),
-                        "uncert_std": pred_std_full[:, 0].tolist(),
+                        "state": _np_2d_to_pa_fixed_size_list(ep_data["s"], pa.float32()),
+                        "action": _np_2d_to_pa_fixed_size_list(ep_data["a"], pa.float32()),
+                        "omen_jepa_latent": pa_omen_latent,
+                        "omen_state": pa_omen_state,
+                        "uncert_std": pa_uncert_std,
                     }
                 )
                 pq.write_table(tbl_out, str(pq_out), compression="zstd")
                 derived_parquet_bytes += int(pq_out.stat().st_size)
                 derived_file_count += 1
+
+                # Omen-only Parquet sidecar (without duplicating state/action; fair apples-to-apples vs overlay)
+                pq_omen_out = derived_dir / f"{eid}_omen_only.parquet"
+                tbl_omen_out = pa.table(
+                    {
+                        "omen_jepa_latent": pa_omen_latent,
+                        "omen_state": pa_omen_state,
+                        "uncert_std": pa_uncert_std,
+                    }
+                )
+                pq.write_table(tbl_omen_out, str(pq_omen_out), compression="zstd")
+                derived_omen_only_parquet_bytes += int(pq_omen_out.stat().st_size)
 
                 # Proportional raw chunk byte share for this episode
                 pq_chunk_sz = desc["pq_path"].stat().st_size
@@ -1486,6 +1746,7 @@ def run_conv_ac_jepa(args: argparse.Namespace) -> Dict[str, Any]:
             "instrument": instrument,
             "config": {
                 "raw_dir": str(raw_dir),
+                "cache_dir": str(npy_cache_dir),
                 "cams": list(cams),
                 "backbone": backbone_name,
                 "backbone_backend": encoder_backend,
@@ -1497,11 +1758,14 @@ def run_conv_ac_jepa(args: argparse.Namespace) -> Dict[str, Any]:
                 "epochs": epochs,
                 "batch_size": batch_size,
                 "lr": lr,
+                "vicreg_var_weight": float(args.vicreg_var_weight),
+                "vicreg_cov_weight": float(args.vicreg_cov_weight),
                 "train_stride": train_stride,
+                "num_workers": ac_jepa_workers,
                 "device": str(device),
                 "bf16": use_bf16,
                 "seed": args.seed,
-                "quarantine_json": str(args.quarantine_json) if args.quarantine_json else None,
+                "quarantine_json": str(quarantine_path) if quarantine_path else None,
             },
             "dataset": {
                 "episodes_valid": len(valid_ep_ids),
@@ -1555,6 +1819,8 @@ def run_conv_ac_jepa(args: argparse.Namespace) -> Dict[str, Any]:
                     "l2_linear_dynamics_mean": float(np.mean(ep_l2_lin)),
                     "l2_shuffled_action_mean": float(np.mean(ep_l2_shuf)),
                     "latent_std_mean": latent_std_mean,
+                    "latent_std_median": latent_std_median,
+                    "latent_std_min": latent_std_min,
                     "delta_z_std_mean": delta_z_std_mean,
                     "r2_proprio_probe_k4_ac_jepa": r2_jepa_k4,
                     "r2_proprio_probe_k4_persistence": r2_pers_k4,
@@ -1562,6 +1828,7 @@ def run_conv_ac_jepa(args: argparse.Namespace) -> Dict[str, Any]:
                     "r2_proprio_probe_k4_shuffled": r2_shuf_k4,
                     "uncert_spearman_rho": uncert_spearman,
                 },
+                "per_horizon": per_horizon,
                 "retrieval_k4": {
                     "ac_jepa": retr_jepa,
                     "persistence": retr_pers,
@@ -1572,15 +1839,19 @@ def run_conv_ac_jepa(args: argparse.Namespace) -> Dict[str, Any]:
                     "cos_ac_jepa_minus_linear": ci_cos_vs_lin,
                     "k8_l2_true_minus_shuffled": ci_k8_l2_vs_shuf,
                     "k8_cos_true_minus_shuffled": ci_k8_cos_vs_shuf,
+                    "mean_l2_true_minus_shuffled": ci_mean_l2_vs_shuf,
                 },
             },
             "derived_output": {
                 "episodes_exported": len(ov_ep_ids),
                 "file_count": derived_file_count,
+                "derived_omen_only_parquet_bytes": int(derived_omen_only_parquet_bytes),
                 "derived_parquet_only_bytes": int(derived_parquet_bytes),
                 "derived_video_copy_bytes": int(derived_video_copy_bytes),
                 "derived_output_bytes": int(full_copy_derived_bytes),
                 "raw_episode_est_bytes": int(raw_episode_est_bytes),
+                "omen_only_to_raw_ratio": round(derived_omen_only_parquet_bytes / max(1, raw_episode_est_bytes), 6),
+                "parquet_only_to_raw_ratio": round(derived_parquet_bytes / max(1, raw_episode_est_bytes), 6),
                 "derived_to_raw_ratio": round(full_copy_derived_bytes / max(1, raw_episode_est_bytes), 4),
                 "parent_link_verified": False,
             },
@@ -1661,7 +1932,7 @@ class ConventionalLeRobotFlowDataset(Dataset):
         img_size: int = 224,
         samples_per_epoch: int = 4096,
         seed: int = 42,
-        max_open_handles: int = 16,
+        max_open_handles: int = 64,
     ) -> None:
         super().__init__()
         self.ep_cache = ep_cache
@@ -1771,7 +2042,7 @@ def run_conv_flow_policy(args: argparse.Namespace) -> Dict[str, Any]:
         steps = int(args.steps if args.steps is not None else 1500)
         batch_size = int(args.batch_size if args.batch_size is not None else 64)
         lr = float(args.lr if args.lr is not None else 3e-4)
-        num_workers = int(args.num_workers) if args.num_workers is not None else 4
+        num_workers = int(args.num_workers) if args.num_workers is not None else 8
         img_size = int(args.img_size)
         d_model = 256
         n_heads = 4
@@ -1791,14 +2062,30 @@ def run_conv_flow_policy(args: argparse.Namespace) -> Dict[str, Any]:
     # -----------------------------------------------------------------------
     t_enum0 = time.perf_counter()
     fps, ep_tbl, meta_files = _read_lerobot_episodes_meta(raw_dir)
-    n_avail = int(ep_tbl.num_rows) if (max_episodes <= 0) else min(int(max_episodes), int(ep_tbl.num_rows))
-    quarantined_ids = _load_quarantine_ids(args.quarantine_json)
+    n_total_rows = int(ep_tbl.num_rows)
+    n_avail = n_total_rows if (max_episodes <= 0) else min(int(max_episodes), n_total_rows)
+    quarantine_path = _resolve_quarantine_path(args.quarantine_json, raw_dir, "xvla_soft_fold", args.smoke)
+    quarantined_ids = _load_quarantine_ids(quarantine_path)
 
     ep_descriptors: List[Dict[str, Any]] = []
     used_parquet_files: set[Path] = set()
     used_video_files: set[Path] = set()
     video_chunk_total_frames: Dict[Path, int] = {}
     parquet_chunk_total_frames: Dict[Path, int] = {}
+
+    # Compute exact full-chunk frame counts across ALL rows in ep_tbl (not just range(n_avail))
+    for i in range(n_total_rows):
+        length = int(ep_tbl["length"][i].as_py())
+        d_chunk = int(ep_tbl["data/chunk_index"][i].as_py())
+        d_file = int(ep_tbl["data/file_index"][i].as_py())
+        pq_path = raw_dir / "data" / f"chunk-{d_chunk:03d}" / f"file-{d_file:03d}.parquet"
+        parquet_chunk_total_frames[pq_path] = parquet_chunk_total_frames.get(pq_path, 0) + length
+        for cam in cams_3:
+            pfx = f"videos/observation.images.{cam}"
+            vc = int(ep_tbl[f"{pfx}/chunk_index"][i].as_py())
+            vf = int(ep_tbl[f"{pfx}/file_index"][i].as_py())
+            mp_path = raw_dir / "videos" / f"observation.images.{cam}" / f"chunk-{vc:03d}" / f"file-{vf:03d}.mp4"
+            video_chunk_total_frames[mp_path] = video_chunk_total_frames.get(mp_path, 0) + length
 
     for i in range(n_avail):
         ep_idx = int(ep_tbl["episode_index"][i].as_py())
@@ -1833,11 +2120,9 @@ def run_conv_flow_policy(args: argparse.Namespace) -> Dict[str, Any]:
             continue
 
         used_parquet_files.add(pq_path)
-        parquet_chunk_total_frames[pq_path] = parquet_chunk_total_frames.get(pq_path, 0) + length
         for cam in cams_3:
             mp = vids[cam]["mp4_path"]
             used_video_files.add(mp)
-            video_chunk_total_frames[mp] = video_chunk_total_frames.get(mp, 0) + length
 
         if eid in quarantined_ids or length < 2:
             continue
@@ -1961,8 +2246,15 @@ def run_conv_flow_policy(args: argparse.Namespace) -> Dict[str, Any]:
     parquet_load_sec = time.perf_counter() - t_pq0
     train_ids = [eid for eid in train_ids if eid in ep_cache]
     val_ids_eval = [eid for eid in val_ids_eval if eid in ep_cache]
+    if len(train_ids) < 1 or len(val_ids_eval) < 1:
+        raise RuntimeError(
+            f"Insufficient XVLA episodes after Parquet load: train={len(train_ids)}, val_eval={len(val_ids_eval)}"
+        )
     state_dim = int(ep_cache[train_ids[0]]["state"].shape[1])
     action_dim = int(ep_cache[train_ids[0]]["action"].shape[1])
+
+    # Zero-handicap PyAV handle LRU: keep every used MP4 chunk cached per worker (0% LRU thrash)
+    max_open_handles = max(64, len(used_video_files) + 8)
 
     # Train-only normalization stats (exact match to train_flow_policy.py)
     train_states = np.concatenate([ep_cache[e]["state"] for e in train_ids], axis=0)
@@ -1976,7 +2268,7 @@ def run_conv_flow_policy(args: argparse.Namespace) -> Dict[str, Any]:
     # Stage 2: Random-Seek Micro-Probe (20 random draws x 3 cams matching train_flow_policy.py)
     # -----------------------------------------------------------------------
     rng_probe = np.random.default_rng(args.seed)
-    probe_seeker = ForkSafePyAVRandomSeeker(max_open_handles=16)
+    probe_seeker = ForkSafePyAVRandomSeeker(max_open_handles=max_open_handles)
     probe_lat_ms: List[float] = []
     probe_frames_dec: List[int] = []
     try:
@@ -2028,7 +2320,7 @@ def run_conv_flow_policy(args: argparse.Namespace) -> Dict[str, Any]:
         img_size=img_size,
         samples_per_epoch=samples_per_epoch,
         seed=args.seed,
-        max_open_handles=16,
+        max_open_handles=max_open_handles,
     )
 
     _seed_everything(args.seed)
@@ -2150,7 +2442,7 @@ def run_conv_flow_policy(args: argparse.Namespace) -> Dict[str, Any]:
 
     # Materialize eval windows once via conventional PyAV seeker
     t_mat0 = time.perf_counter()
-    eval_seeker = ForkSafePyAVRandomSeeker(max_open_handles=16)
+    eval_seeker = ForkSafePyAVRandomSeeker(max_open_handles=max_open_handles)
     cam_lists: Dict[str, List[torch.Tensor]] = {c: [] for c in cams_3}
     st_list: List[np.ndarray] = []
     gt_list: List[np.ndarray] = []
@@ -2255,6 +2547,12 @@ def run_conv_flow_policy(args: argparse.Namespace) -> Dict[str, Any]:
     ci_vs_mean_ratio = paired_bootstrap_ci(
         eval_s10["ep_mse"], simple_b["mean_action"]["ep_mse"], n_resamples=n_boot, alpha=0.10, seed=args.seed, mode="ratio"
     )
+    ci_s10_vs_s1 = paired_bootstrap_ci(
+        eval_s10["ep_mse"], eval_s1["ep_mse"], n_resamples=n_boot, alpha=0.10, seed=args.seed, mode="diff"
+    )
+    ci_s10_vs_s4 = paired_bootstrap_ci(
+        eval_s10["ep_mse"], eval_s4["ep_mse"], n_resamples=n_boot, alpha=0.10, seed=args.seed, mode="diff"
+    )
 
     # -----------------------------------------------------------------------
     # Stage 5: Conventional Full-Copy Derived Output Cost (10 eval episodes)
@@ -2264,6 +2562,7 @@ def run_conv_flow_policy(args: argparse.Namespace) -> Dict[str, Any]:
     ov_ep_ids = val_ids_eval[: min(overlay_n, len(val_ids_eval))]
 
     derived_parquet_bytes = 0
+    derived_omen_only_parquet_bytes = 0
     derived_video_copy_bytes = 0
     raw_episode_est_bytes = 0
     derived_file_count = 0
@@ -2335,14 +2634,18 @@ def run_conv_flow_policy(args: argparse.Namespace) -> Dict[str, Any]:
                         pred_full[t:end_t] = pm[bi, :span]
                         std_full[t:end_t] = ps[bi, :span]
 
+                # Typed PyArrow FixedSizeListArray Parquet (zero float64 .tolist() bloat)
+                pa_omen_flow = _np_2d_to_pa_fixed_size_list(pred_full, pa.float32())
+                pa_uncert_flow = _np_2d_to_pa_fixed_size_list(std_full, pa.float32())
+
                 pq_out = derived_dir / f"{eid}_derived.parquet"
                 pq.write_table(
                     pa.table(
                         {
-                            "state": rec["state"].tolist(),
-                            "action": rec["action"].tolist(),
-                            "omen_flow_act_v1": pred_full.tolist(),
-                            "uncert_flow_act_std": std_full.tolist(),
+                            "state": _np_2d_to_pa_fixed_size_list(rec["state"], pa.float32()),
+                            "action": _np_2d_to_pa_fixed_size_list(rec["action"], pa.float32()),
+                            "omen_flow_act_v1": pa_omen_flow,
+                            "uncert_flow_act_std": pa_uncert_flow,
                         }
                     ),
                     str(pq_out),
@@ -2350,6 +2653,20 @@ def run_conv_flow_policy(args: argparse.Namespace) -> Dict[str, Any]:
                 )
                 derived_parquet_bytes += int(pq_out.stat().st_size)
                 derived_file_count += 1
+
+                # Omen-only Parquet sidecar (without duplicating state/action; fair apples-to-apples vs overlay)
+                pq_omen_out = derived_dir / f"{eid}_omen_only.parquet"
+                pq.write_table(
+                    pa.table(
+                        {
+                            "omen_flow_act_v1": pa_omen_flow,
+                            "uncert_flow_act_std": pa_uncert_flow,
+                        }
+                    ),
+                    str(pq_omen_out),
+                    compression="zstd",
+                )
+                derived_omen_only_parquet_bytes += int(pq_omen_out.stat().st_size)
     finally:
         for r in ov_readers.values():
             r.close()
@@ -2382,10 +2699,11 @@ def run_conv_flow_policy(args: argparse.Namespace) -> Dict[str, Any]:
                 "lr": lr,
                 "weight_decay": float(args.weight_decay),
                 "num_workers": num_workers,
+                "max_open_handles": int(max_open_handles),
                 "device": str(device),
                 "bf16": use_bf16,
                 "seed": args.seed,
-                "quarantine_json": str(args.quarantine_json) if args.quarantine_json else None,
+                "quarantine_json": str(quarantine_path) if quarantine_path else None,
             },
             "dataset": {
                 "episodes_usable": len(usable_ids),
@@ -2434,6 +2752,8 @@ def run_conv_flow_policy(args: argparse.Namespace) -> Dict[str, Any]:
                         "jerk": eval_s10["jerk_mean"],
                         "latency_ms_per_chunk": eval_s10["latency_ms_per_chunk"],
                         "dispersion_spearman_rho": float(eval_s10.get("dispersion_spearman_rho", 0.0)),
+                        "dispersion_spearman_p": float(eval_s10.get("dispersion_spearman_p", 1.0)),
+                        "dispersion_mean_std": float(eval_s10.get("dispersion_mean_std", 0.0)),
                     },
                     "flow_3cam_s4": {
                         "mse": eval_s4["mse_mean"],
@@ -2460,15 +2780,20 @@ def run_conv_flow_policy(args: argparse.Namespace) -> Dict[str, Any]:
                 "ci90": {
                     "flow_vs_persistence_ratio": ci_vs_pers_ratio,
                     "flow_vs_mean_action_ratio": ci_vs_mean_ratio,
+                    "ode_10_vs_1_diff": ci_s10_vs_s1,
+                    "ode_10_vs_4_diff": ci_s10_vs_s4,
                 },
             },
             "derived_output": {
                 "episodes_exported": len(ov_ep_ids),
                 "file_count": derived_file_count,
+                "derived_omen_only_parquet_bytes": int(derived_omen_only_parquet_bytes),
                 "derived_parquet_only_bytes": int(derived_parquet_bytes),
                 "derived_video_copy_bytes": int(derived_video_copy_bytes),
                 "derived_output_bytes": int(full_copy_derived_bytes),
                 "raw_episode_est_bytes": int(raw_episode_est_bytes),
+                "omen_only_to_raw_ratio": round(derived_omen_only_parquet_bytes / max(1, raw_episode_est_bytes), 6),
+                "parquet_only_to_raw_ratio": round(derived_parquet_bytes / max(1, raw_episode_est_bytes), 6),
                 "derived_to_raw_ratio": round(full_copy_derived_bytes / max(1, raw_episode_est_bytes), 4),
                 "parent_link_verified": False,
                 "parent_tamper_rejected": False,
@@ -2610,6 +2935,7 @@ def run_conv_vq_lam(args: argparse.Namespace) -> Dict[str, Any]:
         target_fps = 10.0
         max_frames = 50
         overlay_tt_n = 2
+        overlay_dr_n = 2
         n_boot = 1000
         max_tiktok = args.max_episodes or 0
         max_droid = min(args.max_droid_eps, 12)
@@ -2638,6 +2964,7 @@ def run_conv_vq_lam(args: argparse.Namespace) -> Dict[str, Any]:
         target_fps = float(args.tiktok_target_fps)
         max_frames = int(args.tiktok_max_frames)
         overlay_tt_n = int(args.eval_overlay_count)
+        overlay_dr_n = 5
         n_boot = 10000
         max_tiktok = args.max_episodes if args.max_episodes is not None else 2000
         max_droid = int(args.max_droid_eps)
@@ -2724,6 +3051,9 @@ def run_conv_vq_lam(args: argparse.Namespace) -> Dict[str, Any]:
         device,
     )
 
+    tt_quar_path = _resolve_quarantine_path(args.quarantine_json, raw_dir, "tiktok", args.smoke)
+    dr_quar_path = _resolve_quarantine_path(args.droid_quarantine_json, droid_raw_dir, "droid", args.smoke)
+
     # Pre-determine val candidate IDs so we compute GT shot cuts on held-out episodes during the single decode pass
     candidate_ids = [it["ep_id"] for it in tt_items]
     _, approx_val_set_list = deterministic_episode_split(candidate_ids, val_frac=0.10)
@@ -2732,88 +3062,165 @@ def run_conv_vq_lam(args: argparse.Namespace) -> Dict[str, Any]:
     tt_records: Dict[str, Dict[str, Any]] = {}
     corrupt_mp4s: List[Dict[str, str]] = []
     first_npy_path: Optional[Tuple[Path, np.ndarray]] = None
+    tt_npy_cache_hits = 0
+    tt_npy_cache_writes = 0
+    tt_to_encode: List[Dict[str, Any]] = []
 
-    import queue as _q
-
-    dec_q: _q.Queue[Optional[Tuple[Dict[str, Any], np.ndarray, float, List[float]]]] = _q.Queue(
-        maxsize=max(4, decode_workers * 2)
-    )
-    corrupt_lock = threading.Lock()
-
-    def _decode_one_tt(item: Dict[str, Any]) -> None:
-        try:
-            frames, fps_eff = _decode_raw_tiktok_mp4(
-                item["mp4_path"],
-                target_hw=target_hw,
-                target_fps=target_fps,
-                max_frames=max_frames,
-            )
-            if frames.shape[0] < 6:
-                raise RuntimeError(f"Too few frames ({frames.shape[0]} < 6)")
-            gt_cuts = _compute_hsv_ssim_shot_cuts(frames, fps_eff) if item["ep_id"] in approx_val_set else []
-            dec_q.put((item, frames, fps_eff, gt_cuts))
-        except Exception as exc:
-            with corrupt_lock:
-                corrupt_mp4s.append({"ep_id": item["ep_id"], "file": str(item["mp4_path"]), "error": str(exc)})
-
-    def _tt_producer() -> None:
-        with ThreadPoolExecutor(max_workers=max(1, decode_workers)) as pool:
-            futs = [pool.submit(_decode_one_tt, it) for it in tt_items]
-            for f in futs:
-                f.result()
-        dec_q.put(None)
-
-    tt_prod = threading.Thread(target=_tt_producer, daemon=True)
-    tt_prod.start()
-
-    done_tt = 0
-    while True:
-        got = dec_q.get()
-        if got is None:
-            break
-        item, frames, fps_eff, gt_cuts = got
-        eid = item["ep_id"]
-        feats = _encode_frames_vqlam(frames, encoder, img_size, device, use_bf16)
-        del frames
+    for it in tt_items:
+        eid = it["ep_id"]
         npy_p = npy_cache_dir / "tiktok" / f"{eid}.npy"
-        np.save(str(npy_p), feats)
-        if first_npy_path is None:
-            first_npy_path = (npy_p, feats)
-        tt_records[eid] = {
-            "feats": feats,
-            "T": int(feats.shape[0]),
-            "fps": fps_eff,
-            "mp4_path": item["mp4_path"],
-            "npy_path": str(npy_p),
-            "is_ai_generated": item["is_ai_generated"],
-            "gt_shot_times_s": gt_cuts,
-        }
-        done_tt += 1
-        if done_tt % 200 == 0 or done_tt == len(tt_items):
-            print(
-                f"[conv:vq-lam:stage1] TikTok decoded+encoded {done_tt}/{len(tt_items)} "
-                f"(corrupt={len(corrupt_mp4s)}, {time.perf_counter() - t_feat0:.1f}s)",
-                flush=True,
-            )
-    tt_prod.join()
+        if npy_p.is_file():
+            try:
+                cached = np.load(str(npy_p))
+                if cached.ndim == 2 and cached.shape[1] == feat_dim and cached.dtype == np.float32 and cached.shape[0] >= 6:
+                    if first_npy_path is None:
+                        first_npy_path = (npy_p, cached)
+                    tt_records[eid] = {
+                        "feats": cached,
+                        "T": int(cached.shape[0]),
+                        "fps": float(target_fps),
+                        "mp4_path": it["mp4_path"],
+                        "npy_path": str(npy_p),
+                        "is_ai_generated": it["is_ai_generated"],
+                        "gt_shot_times_s": [],
+                        "gt_cuts_computed": False,
+                    }
+                    tt_npy_cache_hits += 1
+                    continue
+            except Exception:
+                pass
+        tt_to_encode.append(it)
+
+    if tt_to_encode:
+        dec_q: _q.Queue[Optional[Tuple[Dict[str, Any], np.ndarray, float, List[float], bool]]] = _q.Queue(
+            maxsize=max(4, decode_workers * 2)
+        )
+        tt_stop_event = threading.Event()
+        corrupt_lock = threading.Lock()
+
+        def _decode_one_tt(item: Dict[str, Any]) -> None:
+            if tt_stop_event.is_set():
+                return
+            try:
+                frames, fps_eff = _decode_raw_tiktok_mp4(
+                    item["mp4_path"],
+                    target_hw=target_hw,
+                    target_fps=target_fps,
+                    max_frames=max_frames,
+                )
+                if frames.shape[0] < 6:
+                    raise RuntimeError(f"Too few frames ({frames.shape[0]} < 6)")
+                compute_cuts = item["ep_id"] in approx_val_set
+                gt_cuts = _compute_hsv_ssim_shot_cuts(frames, fps_eff) if compute_cuts else []
+                _put_with_stop(dec_q, (item, frames, fps_eff, gt_cuts, compute_cuts), tt_stop_event)
+            except Exception as exc:
+                with corrupt_lock:
+                    corrupt_mp4s.append({"ep_id": item["ep_id"], "file": str(item["mp4_path"]), "error": str(exc)})
+
+        def _tt_producer() -> None:
+            try:
+                with ThreadPoolExecutor(max_workers=max(1, decode_workers)) as pool:
+                    futs = [pool.submit(_decode_one_tt, it) for it in tt_to_encode]
+                    for f in futs:
+                        f.result()
+            finally:
+                _signal_queue_done(dec_q, tt_stop_event)
+
+        tt_prod = threading.Thread(target=_tt_producer, daemon=True)
+        tt_prod.start()
+
+        done_tt = 0
+        try:
+            while True:
+                got = dec_q.get()
+                if got is None:
+                    break
+                item, frames, fps_eff, gt_cuts, cuts_done = got
+                eid = item["ep_id"]
+                feats = _encode_frames_vqlam(frames, encoder, img_size, device, use_bf16)
+                del frames
+                npy_p = npy_cache_dir / "tiktok" / f"{eid}.npy"
+                np.save(str(npy_p), feats)
+                if first_npy_path is None:
+                    first_npy_path = (npy_p, feats)
+                tt_records[eid] = {
+                    "feats": feats,
+                    "T": int(feats.shape[0]),
+                    "fps": fps_eff,
+                    "mp4_path": item["mp4_path"],
+                    "npy_path": str(npy_p),
+                    "is_ai_generated": item["is_ai_generated"],
+                    "gt_shot_times_s": gt_cuts,
+                    "gt_cuts_computed": bool(cuts_done),
+                }
+                tt_npy_cache_writes += 1
+                done_tt += 1
+                if done_tt % 200 == 0 or done_tt == len(tt_to_encode):
+                    print(
+                        f"[conv:vq-lam:stage1] TikTok decoded+encoded {done_tt}/{len(tt_to_encode)} "
+                        f"(hits={tt_npy_cache_hits}, corrupt={len(corrupt_mp4s)}, {time.perf_counter() - t_feat0:.1f}s)",
+                        flush=True,
+                    )
+        finally:
+            _drain_queue_and_join(dec_q, tt_stop_event, tt_prod)
     tiktok_feature_extract_sec = time.perf_counter() - t_feat0
 
     # Recompute exact deterministic split over all successfully decoded raw TikTok episodes
     tt_all_ids = sorted(tt_records.keys())
     if len(tt_all_ids) < 2:
         raise RuntimeError(f"Need >= 2 valid TikTok clips, got {len(tt_all_ids)}")
-    tt_train_raw, tt_val_raw = deterministic_episode_split(tt_all_ids, val_frac=0.10)
+    tt_quarantined = _load_quarantine_ids(tt_quar_path)
+    tt_ai_gen_ids = {eid for eid, rec in tt_records.items() if rec["is_ai_generated"]}
+    tt_excluded = tt_quarantined | tt_ai_gen_ids
 
-    # Ensure GT shot cuts exist for every episode in tt_val_raw (in case corrupt skips shifted bucket edge)
+    tt_train_raw, tt_val_raw = deterministic_episode_split(tt_all_ids, val_frac=0.10)
+    tt_val_clean = [e for e in tt_val_raw if e not in tt_excluded]
+    if args.smoke and len(tt_val_clean) < 2 and len(tt_all_ids) >= 6:
+        tt_train_raw, tt_val_raw = deterministic_episode_split(tt_all_ids, val_frac=0.25)
+        tt_val_clean = [e for e in tt_val_raw if e not in tt_excluded]
+    if len(tt_val_clean) < 1:
+        if args.smoke:
+            tt_val_clean = list(tt_val_raw)
+        else:
+            raise RuntimeError(
+                f"TikTok clean validation set is empty after quarantine/AI exclusion ({len(tt_val_clean)}/{len(tt_val_raw)})"
+            )
+
+    # Ensure GT shot cuts exist for every episode in tt_val_raw (superset of tt_val_clean)
     for eid in tt_val_raw:
-        if eid not in approx_val_set:
+        if not tt_records[eid].get("gt_cuts_computed", False):
             try:
                 fr, fps_eff = _decode_raw_tiktok_mp4(
                     tt_records[eid]["mp4_path"], target_hw=target_hw, target_fps=target_fps, max_frames=max_frames
                 )
                 tt_records[eid]["gt_shot_times_s"] = _compute_hsv_ssim_shot_cuts(fr, fps_eff)
+                tt_records[eid]["fps"] = fps_eff
+                tt_records[eid]["gt_cuts_computed"] = True
             except Exception:
                 pass
+
+    # 20-episode TikTok cache read benchmark (live MP4 decode+encode vs unverified np.load)
+    tt_bench_ids = tt_all_ids[: min(20, len(tt_all_ids))]
+    if device.type == "cuda":
+        torch.cuda.synchronize()
+    t_tt_live0 = time.perf_counter()
+    for eid in tt_bench_ids:
+        fr_b, _ = _decode_raw_tiktok_mp4(
+            tt_records[eid]["mp4_path"],
+            target_hw=target_hw,
+            target_fps=target_fps,
+            max_frames=max_frames,
+        )
+        _ = _encode_frames_vqlam(fr_b, encoder, img_size, device, use_bf16)
+    if device.type == "cuda":
+        torch.cuda.synchronize()
+    tt_live_decode_encode_sec = max(1e-6, time.perf_counter() - t_tt_live0)
+
+    t_tt_npy0 = time.perf_counter()
+    for eid in tt_bench_ids:
+        _ = np.load(str(tt_records[eid]["npy_path"]))
+    tt_npy_read_sec = max(1e-6, time.perf_counter() - t_tt_npy0)
+    tt_npy_speedup_x = tt_live_decode_encode_sec / tt_npy_read_sec
 
     npy_tamper_probe = (
         _probe_npy_silent_tamper(first_npy_path[0], first_npy_path[1])
@@ -2828,27 +3235,53 @@ def run_conv_vq_lam(args: argparse.Namespace) -> Dict[str, Any]:
     dr_actions: Dict[str, np.ndarray] = {}
     dr_train_ids: List[str] = []
     dr_val_ids: List[str] = []
+    dr_quarantined: set[str] = set()
+    dr_decode_errors: List[Tuple[str, str]] = []
+    dr_npy_cache_hits = 0
+    dr_npy_cache_writes = 0
+    dr_video_chunk_total_frames: Dict[Path, int] = {}
+    dr_parquet_chunk_total_frames: Dict[Path, int] = {}
     droid_extract_sec = 0.0
 
-    if droid_raw_dir is not None and (droid_raw_dir / "meta" / "info.json").is_file():
+    if droid_raw_dir is not None:
+        if not (droid_raw_dir / "meta" / "info.json").is_file():
+            raise RuntimeError(f"DROID raw dir {droid_raw_dir} is missing meta/info.json")
         t_dr0 = time.perf_counter()
         dr_fps, dr_ep_tbl, _ = _read_lerobot_episodes_meta(droid_raw_dir)
-        n_dr = int(dr_ep_tbl.num_rows) if max_droid <= 0 else min(int(max_droid), int(dr_ep_tbl.num_rows))
-        dr_descs: List[Dict[str, Any]] = []
-        for i in range(n_dr):
-            ep_idx = int(dr_ep_tbl["episode_index"][i].as_py())
+        dr_quarantined = _load_quarantine_ids(dr_quar_path)
+        n_dr_total_rows = int(dr_ep_tbl.num_rows)
+        n_dr = n_dr_total_rows if max_droid <= 0 else min(int(max_droid), n_dr_total_rows)
+
+        # Full-chunk frame counts across ALL dr_ep_tbl rows (not just range(n_dr))
+        pfx = "videos/observation.images.exterior_1_left"
+        for i in range(n_dr_total_rows):
             length = int(dr_ep_tbl["length"][i].as_py())
             d_c = int(dr_ep_tbl["data/chunk_index"][i].as_py())
             d_f = int(dr_ep_tbl["data/file_index"][i].as_py())
             pq_p = droid_raw_dir / "data" / f"chunk-{d_c:03d}" / f"file-{d_f:03d}.parquet"
-            pfx = "videos/observation.images.exterior_1_left"
+            dr_parquet_chunk_total_frames[pq_p] = dr_parquet_chunk_total_frames.get(pq_p, 0) + length
+            vc = int(dr_ep_tbl[f"{pfx}/chunk_index"][i].as_py())
+            vf = int(dr_ep_tbl[f"{pfx}/file_index"][i].as_py())
+            mp4_p = droid_raw_dir / "videos" / "observation.images.exterior_1_left" / f"chunk-{vc:03d}" / f"file-{vf:03d}.mp4"
+            dr_video_chunk_total_frames[mp4_p] = dr_video_chunk_total_frames.get(mp4_p, 0) + length
+
+        dr_descs: List[Dict[str, Any]] = []
+        for i in range(n_dr):
+            ep_idx = int(dr_ep_tbl["episode_index"][i].as_py())
+            eid = f"droid_ep_{ep_idx:06d}"
+            if eid in dr_quarantined:
+                continue
+            length = int(dr_ep_tbl["length"][i].as_py())
+            d_c = int(dr_ep_tbl["data/chunk_index"][i].as_py())
+            d_f = int(dr_ep_tbl["data/file_index"][i].as_py())
+            pq_p = droid_raw_dir / "data" / f"chunk-{d_c:03d}" / f"file-{d_f:03d}.parquet"
             vc = int(dr_ep_tbl[f"{pfx}/chunk_index"][i].as_py())
             vf = int(dr_ep_tbl[f"{pfx}/file_index"][i].as_py())
             mp4_p = droid_raw_dir / "videos" / "observation.images.exterior_1_left" / f"chunk-{vc:03d}" / f"file-{vf:03d}.mp4"
             if pq_p.is_file() and mp4_p.is_file() and length > stride_k:
                 dr_descs.append(
                     {
-                        "ep_id": f"droid_ep_{ep_idx:06d}",
+                        "ep_id": eid,
                         "episode_index": ep_idx,
                         "length": length,
                         "pq_path": pq_p,
@@ -2886,7 +3319,17 @@ def run_conv_vq_lam(args: argparse.Namespace) -> Dict[str, Any]:
                 try:
                     cached = np.load(str(npy_p))
                     if cached.shape == (T, feat_dim) and cached.dtype == np.float32:
-                        dr_records[eid] = {"feats": cached, "T": T, "fps": dr_fps, "npy_path": str(npy_p)}
+                        dr_records[eid] = {
+                            "feats": cached,
+                            "T": T,
+                            "fps": dr_fps,
+                            "npy_path": str(npy_p),
+                            "mp4_path": d["mp4_path"],
+                            "pq_path": d["pq_path"],
+                            "from_timestamp": d["from_timestamp"],
+                            "to_timestamp": d["to_timestamp"],
+                        }
+                        dr_npy_cache_hits += 1
                         continue
                 except Exception:
                     pass
@@ -2897,11 +3340,15 @@ def run_conv_vq_lam(args: argparse.Namespace) -> Dict[str, Any]:
             dr_slice_sz = max(1, math.ceil(len(dr_to_encode) / max(1, n_dr_w * 2)))
             dr_slices = [dr_to_encode[i : i + dr_slice_sz] for i in range(0, len(dr_to_encode), dr_slice_sz)]
             dr_q: _q.Queue[Optional[Tuple[Dict[str, Any], np.ndarray]]] = _q.Queue(maxsize=max(4, n_dr_w * 2))
+            dr_stop_event = threading.Event()
+            dr_err_lock = threading.Lock()
 
             def _dr_slice_worker(sl: List[Dict[str, Any]]) -> None:
                 rdr = _SequentialChunkVideoReader()
                 try:
                     for d_item in sl:
+                        if dr_stop_event.is_set():
+                            break
                         try:
                             fr_arr = rdr.read_episode_frames(
                                 d_item["mp4_path"],
@@ -2910,41 +3357,72 @@ def run_conv_vq_lam(args: argparse.Namespace) -> Dict[str, Any]:
                                 dr_fps,
                                 to_ts_s=d_item["to_timestamp"],
                             )
-                            dr_q.put((d_item, fr_arr))
-                        except Exception:
-                            continue
+                            if not _put_with_stop(dr_q, (d_item, fr_arr), dr_stop_event):
+                                break
+                        except Exception as exc:
+                            with dr_err_lock:
+                                dr_decode_errors.append((d_item["ep_id"], str(exc)))
                 finally:
                     rdr.close()
 
             def _dr_prod() -> None:
-                with ThreadPoolExecutor(max_workers=n_dr_w) as pool:
-                    futs = [pool.submit(_dr_slice_worker, sl) for sl in dr_slices]
-                    for f in futs:
-                        f.result()
-                dr_q.put(None)
+                try:
+                    with ThreadPoolExecutor(max_workers=n_dr_w) as pool:
+                        futs = [pool.submit(_dr_slice_worker, sl) for sl in dr_slices]
+                        for f in futs:
+                            f.result()
+                finally:
+                    _signal_queue_done(dr_q, dr_stop_event)
 
             dr_t = threading.Thread(target=_dr_prod, daemon=True)
             dr_t.start()
-            while True:
-                got_dr = dr_q.get()
-                if got_dr is None:
-                    break
-                d_item, fr_arr = got_dr
-                eid = d_item["ep_id"]
-                feats = _encode_frames_vqlam(fr_arr, encoder, img_size, device, use_bf16)
-                del fr_arr
-                npy_p = npy_cache_dir / "droid" / f"{eid}.npy"
-                np.save(str(npy_p), feats)
-                dr_records[eid] = {"feats": feats, "T": int(feats.shape[0]), "fps": dr_fps, "npy_path": str(npy_p)}
-            dr_t.join()
+            try:
+                while True:
+                    got_dr = dr_q.get()
+                    if got_dr is None:
+                        break
+                    d_item, fr_arr = got_dr
+                    eid = d_item["ep_id"]
+                    feats = _encode_frames_vqlam(fr_arr, encoder, img_size, device, use_bf16)
+                    del fr_arr
+                    npy_p = npy_cache_dir / "droid" / f"{eid}.npy"
+                    np.save(str(npy_p), feats)
+                    dr_records[eid] = {
+                        "feats": feats,
+                        "T": int(feats.shape[0]),
+                        "fps": dr_fps,
+                        "npy_path": str(npy_p),
+                        "mp4_path": d_item["mp4_path"],
+                        "pq_path": d_item["pq_path"],
+                        "from_timestamp": d_item["from_timestamp"],
+                        "to_timestamp": d_item["to_timestamp"],
+                    }
+                    dr_npy_cache_writes += 1
+            finally:
+                _drain_queue_and_join(dr_q, dr_stop_event, dr_t)
+
+        if dr_decode_errors:
+            print(
+                f"[conv:vq-lam:stage1b] WARNING: {len(dr_decode_errors)} DROID decode errors: {dr_decode_errors[:3]}",
+                flush=True,
+            )
 
         dr_avail = sorted(dr_records.keys())
-        if len(dr_avail) >= 2:
-            dr_train_ids, dr_val_ids = deterministic_episode_split(dr_avail, val_frac=0.20)
+        if len(dr_avail) < 2:
+            raise RuntimeError(
+                f"DROID probe decode yielded < 2 episodes ({len(dr_avail)}) from {droid_raw_dir}; "
+                f"decode_errors={dr_decode_errors[:5]}"
+            )
+        dr_train_ids, dr_val_ids = deterministic_episode_split(dr_avail, val_frac=0.20)
+        if len(dr_train_ids) < 1 or len(dr_val_ids) < 1:
+            raise RuntimeError(
+                f"DROID probe split insufficient: train={len(dr_train_ids)}, val={len(dr_val_ids)}"
+            )
         droid_extract_sec = time.perf_counter() - t_dr0
         print(
             f"[conv:vq-lam:stage1b] DROID raw probe features extracted: {len(dr_records)} eps "
-            f"(train={len(dr_train_ids)}, val={len(dr_val_ids)}, {droid_extract_sec:.1f}s)",
+            f"(train={len(dr_train_ids)}, val={len(dr_val_ids)}, hits={dr_npy_cache_hits}, "
+            f"errs={len(dr_decode_errors)}, {droid_extract_sec:.1f}s)",
             flush=True,
         )
 
@@ -3021,15 +3499,27 @@ def run_conv_vq_lam(args: argparse.Namespace) -> Dict[str, Any]:
     torch.save({"model": m_raw.state_dict(), "feat_mean": feat_mean, "feat_std": feat_std}, ckpt_path)
 
     # -----------------------------------------------------------------------
-    # Stage 3: Matched Held-Out Evaluation (TikTok FDM, DROID Probe R^2, Shot F1)
+    # Stage 3: Matched Held-Out Evaluation (TikTok FDM on tt_val_clean + tt_val_raw, DROID Probe R^2, Shot F1)
     # -----------------------------------------------------------------------
+    # Primary evaluation strictly on tt_val_clean (1-to-1 with 03_vq_lam/train_vq_lam.py)
     fdm_raw = eval_fdm_and_codebook(
-        model=m_raw, records=tt_records, val_ep_ids=tt_val_raw, stride_k=stride_k, feat_mean=feat_mean, feat_std=feat_std, device=device
+        model=m_raw, records=tt_records, val_ep_ids=tt_val_clean, stride_k=stride_k, feat_mean=feat_mean, feat_std=feat_std, device=device
     )
     fdm_no_act = eval_fdm_and_codebook(
-        model=m_no_act, records=tt_records, val_ep_ids=tt_val_raw, stride_k=stride_k, feat_mean=feat_mean, feat_std=feat_std, device=device
+        model=m_no_act, records=tt_records, val_ep_ids=tt_val_clean, stride_k=stride_k, feat_mean=feat_mean, feat_std=feat_std, device=device
     )
     fdm_rand = eval_fdm_and_codebook(
+        model=m_rand_cb, records=tt_records, val_ep_ids=tt_val_clean, stride_k=stride_k, feat_mean=feat_mean, feat_std=feat_std, device=device
+    )
+
+    # Also evaluate on unfiltered tt_val_raw for full transparency
+    fdm_raw_unfiltered_val = eval_fdm_and_codebook(
+        model=m_raw, records=tt_records, val_ep_ids=tt_val_raw, stride_k=stride_k, feat_mean=feat_mean, feat_std=feat_std, device=device
+    )
+    fdm_no_act_unfiltered_val = eval_fdm_and_codebook(
+        model=m_no_act, records=tt_records, val_ep_ids=tt_val_raw, stride_k=stride_k, feat_mean=feat_mean, feat_std=feat_std, device=device
+    )
+    fdm_rand_unfiltered_val = eval_fdm_and_codebook(
         model=m_rand_cb, records=tt_records, val_ep_ids=tt_val_raw, stride_k=stride_k, feat_mean=feat_mean, feat_std=feat_std, device=device
     )
 
@@ -3038,6 +3528,7 @@ def run_conv_vq_lam(args: argparse.Namespace) -> Dict[str, Any]:
 
     # DROID Zero-Shot Action Linear Probe (reading raw DROID Parquet actions)
     droid_probe_res: Dict[str, Any] = {}
+    probe_ci: Dict[str, Any] = {}
     if dr_train_ids and dr_val_ids:
         def _target_y(eid: str) -> np.ndarray:
             a = dr_actions[eid]
@@ -3061,7 +3552,7 @@ def run_conv_vq_lam(args: argparse.Namespace) -> Dict[str, Any]:
             droid_probe_res["visual_only"] = _fit_ridge_and_eval(Xtr_vis, Y_tr, Xva_vis, Y_va)
 
             with torch.no_grad():
-                for pname, mdl in (("conv_raw_tiktok", m_raw), ("ctrl_random_codebook", m_rand_cb)):
+                for pname, mdl in (("conv_raw_unfiltered_tiktok", m_raw), ("ctrl_random_codebook", m_rand_cb)):
                     mdl.eval()
                     Xtr_l = []
                     for e in valid_tr:
@@ -3085,7 +3576,36 @@ def run_conv_vq_lam(args: argparse.Namespace) -> Dict[str, Any]:
                         Xva_d[e] = eq.float().cpu().numpy()
                     droid_probe_res[pname] = _fit_ridge_and_eval(np.concatenate(Xtr_l, axis=0), Y_tr, Xva_d, Y_va)
 
+            if "conv_raw_unfiltered_tiktok" in droid_probe_res and "ctrl_random_codebook" in droid_probe_res:
+                probe_ci["conv_raw_vs_random_r2_diff"] = paired_bootstrap_ci(
+                    droid_probe_res["conv_raw_unfiltered_tiktok"]["ep_r2"],
+                    droid_probe_res["ctrl_random_codebook"]["ep_r2"],
+                    n_resamples=n_boot,
+                    alpha=0.10,
+                    seed=args.seed,
+                    mode="diff",
+                )
+            if "conv_raw_unfiltered_tiktok" in droid_probe_res and "visual_only" in droid_probe_res:
+                probe_ci["conv_raw_vs_visual_only_r2_diff"] = paired_bootstrap_ci(
+                    droid_probe_res["conv_raw_unfiltered_tiktok"]["ep_r2"],
+                    droid_probe_res["visual_only"]["ep_r2"],
+                    n_resamples=n_boot,
+                    alpha=0.10,
+                    seed=args.seed,
+                    mode="diff",
+                )
+
     shot_eval = evaluate_shot_boundary_discovery(
+        model=m_raw,
+        tiktok_records=tt_records,
+        val_ep_ids=tt_val_clean,
+        stride_k=stride_k,
+        feat_mean=feat_mean,
+        feat_std=feat_std,
+        device=device,
+        seed=args.seed,
+    )
+    shot_eval_raw_val = evaluate_shot_boundary_discovery(
         model=m_raw,
         tiktok_records=tt_records,
         val_ep_ids=tt_val_raw,
@@ -3095,85 +3615,162 @@ def run_conv_vq_lam(args: argparse.Namespace) -> Dict[str, Any]:
         device=device,
         seed=args.seed,
     )
+    if shot_eval["episodes_with_gt_cuts"] >= 2:
+        ci_shot_vs_unif = paired_bootstrap_ci(
+            shot_eval["ep_f1_model"],
+            shot_eval["ep_f1_uniform"],
+            n_resamples=n_boot,
+            alpha=0.10,
+            seed=args.seed,
+            mode="diff",
+        )
+        ci_shot_vs_rand = paired_bootstrap_ci(
+            shot_eval["ep_f1_model"],
+            shot_eval["ep_f1_random"],
+            n_resamples=n_boot,
+            alpha=0.10,
+            seed=args.seed,
+            mode="diff",
+        )
+    else:
+        ci_shot_vs_unif = {"mean": shot_eval["f1_model_mean"] - shot_eval["f1_uniform_mean"], "ci_lo": 0.0, "ci_hi": 0.0}
+        ci_shot_vs_rand = {"mean": shot_eval["f1_model_mean"] - shot_eval["f1_random_mean"], "ci_lo": 0.0, "ci_hi": 0.0}
 
     # -----------------------------------------------------------------------
-    # Stage 4: Loose JSON + .npy Sidecars (and Full-Copy MP4 Size) for 10 Eval Clips
+    # Stage 4: Loose JSON + .npy Sidecars (and Full-Copy MP4 Size) for 10 TikTok + 5 DROID Eval Clips
     # -----------------------------------------------------------------------
     sidecar_dir = out_dir / "conventional_sidecars"
-    sidecar_dir.mkdir(parents=True, exist_ok=True)
-    ov_ep_ids = tt_val_raw[: min(overlay_tt_n, len(tt_val_raw))]
+    tt_sidecar_dir = sidecar_dir / "tiktok"
+    dr_sidecar_dir = sidecar_dir / "droid"
+    tt_sidecar_dir.mkdir(parents=True, exist_ok=True)
+    dr_sidecar_dir.mkdir(parents=True, exist_ok=True)
+    ov_tt_ids = tt_val_clean[: min(overlay_tt_n, len(tt_val_clean))]
+    ov_dr_ids = dr_val_ids[: min(overlay_dr_n, len(dr_val_ids))]
     ov_dim = min(32, code_dim)
 
     sidecar_file_count = 0
-    sidecar_only_bytes = 0
-    copied_mp4_bytes = 0
-    raw_eval_mp4_bytes = 0
+    tiktok_sidecar_bytes = 0
+    droid_sidecar_bytes = 0
+    tiktok_copied_mp4_bytes = 0
+    droid_copied_mp4_bytes = 0
+    raw_eval_tiktok_mp4_bytes = 0
+    raw_eval_droid_est_bytes = 0
+
+    def _write_sidecar_arrays(
+        target_dir: Path,
+        eid: str,
+        rec: Dict[str, Any],
+    ) -> Tuple[int, int]:
+        T = int(rec["T"])
+        fps_e = float(rec["fps"])
+        f = (rec["feats"] - feat_mean) / feat_std
+        eq_t, q_t, _, ent_t = m_raw.encode_latent_action(
+            torch.from_numpy(f[:-stride_k]).to(device),
+            torch.from_numpy(f[stride_k:]).to(device),
+            update_ema=False,
+        )
+        eq_np = eq_t.float().cpu().numpy()
+        q_np = q_t.cpu().numpy().astype(np.int32)
+        ent_np = ent_t.float().cpu().numpy().astype(np.float32)
+
+        eq_full = np.zeros((T, ov_dim), dtype=np.float16)
+        q_full = np.zeros((T,), dtype=np.int32)
+        ent_full = np.zeros((T,), dtype=np.float16)
+        n_eff = eq_np.shape[0]
+        eq_full[:n_eff] = eq_np[:, :ov_dim].astype(np.float16)
+        eq_full[n_eff:] = eq_full[n_eff - 1]
+        q_full[:n_eff] = q_np
+        q_full[n_eff:] = q_np[-1]
+        ent_full[:n_eff] = ent_np.astype(np.float16)
+        ent_full[n_eff:] = ent_full[n_eff - 1]
+
+        cut_times, cut_frames = detect_shot_boundaries_from_latents(eq_np, ent_np, fps=fps_e)
+        p_emb = target_dir / f"{eid}_embeddings.npy"
+        p_codes = target_dir / f"{eid}_codes.npy"
+        p_ent = target_dir / f"{eid}_entropy.npy"
+        p_json = target_dir / f"{eid}_shots.json"
+        np.save(str(p_emb), eq_full)
+        np.save(str(p_codes), q_full)
+        np.save(str(p_ent), ent_full)
+        p_json.write_text(
+            json.dumps(
+                {
+                    "episode_id": eid,
+                    "source_mp4": str(rec["mp4_path"]),
+                    "T": T,
+                    "fps": fps_e,
+                    "cut_times_s": cut_times,
+                    "cut_frames": cut_frames,
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        sz = sum(int(sp.stat().st_size) for sp in (p_emb, p_codes, p_ent, p_json))
+        return sz, 4
 
     m_raw.eval()
-    with torch.no_grad():
-        for eid in ov_ep_ids:
-            rec = tt_records[eid]
-            T = int(rec["T"])
-            fps_e = float(rec["fps"])
-            f = (rec["feats"] - feat_mean) / feat_std
-            eq_t, q_t, _, ent_t = m_raw.encode_latent_action(
-                torch.from_numpy(f[:-stride_k]).to(device),
-                torch.from_numpy(f[stride_k:]).to(device),
-                update_ema=False,
-            )
-            eq_np = eq_t.float().cpu().numpy()
-            q_np = q_t.cpu().numpy().astype(np.int32)
-            ent_np = ent_t.float().cpu().numpy().astype(np.float32)
+    dr_ov_reader = _SequentialChunkVideoReader()
+    try:
+        with torch.no_grad():
+            for eid in ov_tt_ids:
+                rec = tt_records[eid]
+                sz, n_files = _write_sidecar_arrays(tt_sidecar_dir, eid, rec)
+                tiktok_sidecar_bytes += sz
+                sidecar_file_count += n_files
 
-            eq_full = np.zeros((T, ov_dim), dtype=np.float16)
-            q_full = np.zeros((T,), dtype=np.int32)
-            ent_full = np.zeros((T,), dtype=np.float16)
-            n_eff = eq_np.shape[0]
-            eq_full[:n_eff] = eq_np[:, :ov_dim].astype(np.float16)
-            eq_full[n_eff:] = eq_full[n_eff - 1]
-            q_full[:n_eff] = q_np
-            q_full[n_eff:] = q_np[-1]
-            ent_full[:n_eff] = ent_np.astype(np.float16)
-            ent_full[n_eff:] = ent_full[n_eff - 1]
+                # Copy standalone MP4 to measure conventional full-copy derived dataset size
+                src_mp4 = Path(rec["mp4_path"])
+                raw_eval_tiktok_mp4_bytes += int(src_mp4.stat().st_size)
+                dst_mp4 = tt_sidecar_dir / f"{eid}.mp4"
+                shutil.copy2(src_mp4, dst_mp4)
+                tiktok_copied_mp4_bytes += int(dst_mp4.stat().st_size)
 
-            cut_times, cut_frames = detect_shot_boundaries_from_latents(eq_np, ent_np, fps=fps_e)
-            p_emb = sidecar_dir / f"{eid}_embeddings.npy"
-            p_codes = sidecar_dir / f"{eid}_codes.npy"
-            p_ent = sidecar_dir / f"{eid}_entropy.npy"
-            p_json = sidecar_dir / f"{eid}_shots.json"
-            np.save(str(p_emb), eq_full)
-            np.save(str(p_codes), q_full)
-            np.save(str(p_ent), ent_full)
-            p_json.write_text(
-                json.dumps(
-                    {
-                        "episode_id": eid,
-                        "source_mp4": str(rec["mp4_path"]),
-                        "T": T,
-                        "fps": fps_e,
-                        "cut_times_s": cut_times,
-                        "cut_frames": cut_frames,
-                    },
-                    indent=2,
+            for eid in ov_dr_ids:
+                rec = dr_records[eid]
+                T = int(rec["T"])
+                fps_e = float(rec["fps"])
+                sz, n_files = _write_sidecar_arrays(dr_sidecar_dir, eid, rec)
+                droid_sidecar_bytes += sz
+                sidecar_file_count += n_files
+
+                mp_src = Path(rec["mp4_path"])
+                pq_src = Path(rec["pq_path"])
+                raw_eval_droid_est_bytes += int(
+                    round(mp_src.stat().st_size * (T / max(1, dr_video_chunk_total_frames.get(mp_src, T))))
                 )
-                + "\n",
-                encoding="utf-8",
-            )
-            for sp in (p_emb, p_codes, p_ent, p_json):
-                sidecar_only_bytes += int(sp.stat().st_size)
-                sidecar_file_count += 1
+                raw_eval_droid_est_bytes += int(
+                    round(pq_src.stat().st_size * (T / max(1, dr_parquet_chunk_total_frames.get(pq_src, T))))
+                )
+                fr_dr = dr_ov_reader.read_episode_frames(
+                    mp_src,
+                    float(rec["from_timestamp"]),
+                    T,
+                    fps_e,
+                    to_ts_s=float(rec["to_timestamp"]),
+                )
+                dst_dr_mp4 = dr_sidecar_dir / f"{eid}_exterior_1_left.mp4"
+                droid_copied_mp4_bytes += _write_mp4_from_frames(
+                    fr_dr,
+                    dst_dr_mp4,
+                    fps=fps_e,
+                    gop_size=30,
+                    crf=23,
+                    preset="ultrafast" if args.smoke else "veryfast",
+                )
+    finally:
+        dr_ov_reader.close()
 
-            # Also copy standalone MP4 to measure conventional full-copy derived dataset size
-            src_mp4 = Path(rec["mp4_path"])
-            raw_eval_mp4_bytes += int(src_mp4.stat().st_size)
-            dst_mp4 = sidecar_dir / f"{eid}.mp4"
-            shutil.copy2(src_mp4, dst_mp4)
-            copied_mp4_bytes += int(dst_mp4.stat().st_size)
+    sidecar_only_bytes = tiktok_sidecar_bytes + droid_sidecar_bytes
+    copied_mp4_bytes = tiktok_copied_mp4_bytes + droid_copied_mp4_bytes
+    raw_eval_mp4_bytes = raw_eval_tiktok_mp4_bytes + raw_eval_droid_est_bytes
 
     def _clean_dict(d: Dict[str, Any]) -> Dict[str, Any]:
         return {k: v for k, v in d.items() if not isinstance(v, np.ndarray) and k != "ep_order"}
 
     npy_tiktok_bytes = sum(Path(r["npy_path"]).stat().st_size for r in tt_records.values() if Path(r["npy_path"]).is_file())
+    npy_droid_bytes = sum(Path(r["npy_path"]).stat().st_size for r in dr_records.values() if Path(r["npy_path"]).is_file())
     total_wall_sec = time.monotonic() - t_run_start
 
     receipt = json_sanitize(
@@ -3186,6 +3783,9 @@ def run_conv_vq_lam(args: argparse.Namespace) -> Dict[str, Any]:
             "config": {
                 "raw_dir": str(raw_dir),
                 "droid_raw_dir": str(droid_raw_dir) if droid_raw_dir else None,
+                "quarantine_json": str(tt_quar_path) if tt_quar_path else None,
+                "droid_quarantine_json": str(dr_quar_path) if dr_quar_path else None,
+                "cache_dir": str(npy_cache_dir),
                 "backbone_tag": backbone_tag,
                 "feat_dim": feat_dim,
                 "num_codes": num_codes,
@@ -3203,21 +3803,37 @@ def run_conv_vq_lam(args: argparse.Namespace) -> Dict[str, Any]:
                 "raw_mp4_discovered": len(all_mp4s),
                 "raw_mp4_selected": len(tt_items),
                 "tiktok_decoded_valid": len(tt_all_ids),
+                "tiktok_quarantined": len(tt_quarantined),
+                "tiktok_ai_generated": len(tt_ai_gen_ids),
                 "tiktok_train_raw": len(tt_train_raw),
                 "tiktok_val_raw": len(tt_val_raw),
+                "tiktok_val_clean": len(tt_val_clean),
                 "corrupt_mp4_failures": len(corrupt_mp4s),
                 "corrupt_mp4_sample": corrupt_mp4s[:10],
                 "startup_scan_sec": round(startup_scan_sec, 4),
                 "raw_storage_bytes": int(raw_storage_bytes),
                 "raw_mp4_bytes": int(raw_mp4_bytes),
                 "metadata_parquet_bytes": int(meta_pq_bytes),
+                "droid_quarantined": len(dr_quarantined),
+                "droid_decode_errors": len(dr_decode_errors),
                 "droid_probe_train": len(dr_train_ids),
                 "droid_probe_val": len(dr_val_ids),
             },
             "cache_and_lineage": {
                 "feature_extract_sec": round(tiktok_feature_extract_sec, 3),
                 "droid_feature_extract_sec": round(droid_extract_sec, 3),
+                "tiktok_npy_cache_writes": int(tt_npy_cache_writes),
+                "tiktok_npy_cache_hits": int(tt_npy_cache_hits),
+                "droid_npy_cache_writes": int(dr_npy_cache_writes),
+                "droid_npy_cache_hits": int(dr_npy_cache_hits),
                 "npy_tiktok_bytes": int(npy_tiktok_bytes),
+                "npy_droid_bytes": int(npy_droid_bytes),
+                "cache_read_bench": {
+                    "bench_episodes": len(tt_bench_ids),
+                    "live_mp4_decode_encode_sec": round(tt_live_decode_encode_sec, 4),
+                    "npy_unverified_read_sec": round(tt_npy_read_sec, 4),
+                    "npy_speedup_x": round(tt_npy_speedup_x, 2),
+                },
                 "npy_tamper_probe": npy_tamper_probe,
                 "silent_corruption_accepted": bool(npy_tamper_probe.get("silent_corruption_accepted", True)),
                 "lane_isolation_enforced": False,
@@ -3235,6 +3851,7 @@ def run_conv_vq_lam(args: argparse.Namespace) -> Dict[str, Any]:
             },
             "metrics": {
                 "primary": {
+                    "eval_val_set": "tt_val_clean",
                     "tiktok_fdm": {
                         "conv_raw_unfiltered_tiktok": _clean_dict(fdm_raw),
                         "conv_ctrl_no_action": _clean_dict(fdm_no_act),
@@ -3248,19 +3865,48 @@ def run_conv_vq_lam(args: argparse.Namespace) -> Dict[str, Any]:
                         "random_f1": round(float(shot_eval["f1_random_mean"]), 4),
                     },
                 },
+                "raw_val_diagnostic": {
+                    "eval_val_set": "tt_val_raw",
+                    "tiktok_fdm": {
+                        "conv_raw_unfiltered_tiktok": _clean_dict(fdm_raw_unfiltered_val),
+                        "conv_ctrl_no_action": _clean_dict(fdm_no_act_unfiltered_val),
+                        "conv_ctrl_random_codebook": _clean_dict(fdm_rand_unfiltered_val),
+                    },
+                    "shot_boundary_f1": {
+                        "episodes_with_gt_cuts": int(shot_eval_raw_val["episodes_with_gt_cuts"]),
+                        "vq_lam_f1": round(float(shot_eval_raw_val["f1_model_mean"]), 4),
+                        "uniform_f1": round(float(shot_eval_raw_val["f1_uniform_mean"]), 4),
+                        "random_f1": round(float(shot_eval_raw_val["f1_random_mean"]), 4),
+                    },
+                },
                 "ci90": {
                     "raw_vs_no_action_mse_diff": ci_vs_noact,
                     "raw_vs_random_codebook_mse_diff": ci_vs_rand,
+                    "droid_probe": probe_ci,
+                    "shot_f1_vs_uniform_diff": ci_shot_vs_unif,
+                    "shot_f1_vs_random_diff": ci_shot_vs_rand,
                 },
             },
             "derived_output": {
-                "episodes_exported": len(ov_ep_ids),
+                "episodes_exported": len(ov_tt_ids) + len(ov_dr_ids),
+                "tiktok_episodes_exported": len(ov_tt_ids),
+                "droid_episodes_exported": len(ov_dr_ids),
                 "loose_sidecar_file_count": int(sidecar_file_count),
                 "loose_sidecar_bytes": int(sidecar_only_bytes),
+                "tiktok_sidecar_bytes": int(tiktok_sidecar_bytes),
+                "droid_sidecar_bytes": int(droid_sidecar_bytes),
                 "full_copy_with_mp4_bytes": int(sidecar_only_bytes + copied_mp4_bytes),
+                "tiktok_full_copy_bytes": int(tiktok_sidecar_bytes + tiktok_copied_mp4_bytes),
+                "droid_full_copy_bytes": int(droid_sidecar_bytes + droid_copied_mp4_bytes),
                 "raw_eval_mp4_bytes": int(raw_eval_mp4_bytes),
+                "raw_eval_tiktok_mp4_bytes": int(raw_eval_tiktok_mp4_bytes),
+                "raw_eval_droid_est_bytes": int(raw_eval_droid_est_bytes),
                 "sidecar_to_raw_ratio": round(sidecar_only_bytes / max(1, raw_eval_mp4_bytes), 4),
                 "full_copy_to_raw_ratio": round((sidecar_only_bytes + copied_mp4_bytes) / max(1, raw_eval_mp4_bytes), 4),
+                "tiktok_sidecar_to_raw_ratio": round(tiktok_sidecar_bytes / max(1, raw_eval_tiktok_mp4_bytes), 4),
+                "tiktok_full_copy_to_raw_ratio": round(
+                    (tiktok_sidecar_bytes + tiktok_copied_mp4_bytes) / max(1, raw_eval_tiktok_mp4_bytes), 4
+                ),
                 "parent_link_verified": False,
             },
             "cost": {
@@ -3275,15 +3921,15 @@ def run_conv_vq_lam(args: argparse.Namespace) -> Dict[str, Any]:
     receipt_path = out_dir / "receipt_conv_vq_lam.json"
     receipt_path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
     dr_r2_str = (
-        f"{droid_probe_res['conv_raw_tiktok']['r2_global']:.4f}"
-        if "conv_raw_tiktok" in droid_probe_res
+        f"{droid_probe_res['conv_raw_unfiltered_tiktok']['r2_global']:.4f}"
+        if "conv_raw_unfiltered_tiktok" in droid_probe_res
         else "n/a"
     )
     print(
-        f"[conv:vq-lam] DONE in {total_wall_sec:.2f}s | FDM MSE={fdm_raw['mse_mean']:.4f} "
+        f"[conv:vq-lam] DONE in {total_wall_sec:.2f}s | FDM MSE(clean)={fdm_raw['mse_mean']:.4f} "
         f"(codes={fdm_raw['active_codes']}/{num_codes}, ppl={fdm_raw['perplexity']:.1f}) | "
-        f"DROID probe R2={dr_r2_str} | ShotF1={shot_eval['f1_model_mean']:.3f} | "
-        f"corrupt_mp4={len(corrupt_mp4s)} | receipt={receipt_path}",
+        f"DROID probe R2={dr_r2_str} | ShotF1(clean)={shot_eval['f1_model_mean']:.3f} | "
+        f"sidecars={len(ov_tt_ids)}+{len(ov_dr_ids)} | corrupt_mp4={len(corrupt_mp4s)} | receipt={receipt_path}",
         flush=True,
     )
     return receipt
@@ -3305,6 +3951,12 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--out-dir", type=Path, default=Path("/tmp/conv_baselines_out"))
     p.add_argument("--cache-dir", type=Path, default=None, help="Optional .npy cache directory (ac_jepa, vq_lam)")
     p.add_argument("--quarantine-json", type=Path, default=None, help="Optional quarantine.json for exact split matching")
+    p.add_argument(
+        "--droid-quarantine-json",
+        type=Path,
+        default=None,
+        help="Optional DROID quarantine.json for exact DROID probe split matching in vq_lam",
+    )
     p.add_argument("--max-episodes", type=int, default=None, help="Max episodes/videos (0 = all; defaults match run_all_h100.sh)")
     p.add_argument("--max-droid-eps", type=int, default=500, help="Max DROID episodes for --task vq_lam linear probe")
     p.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
@@ -3329,10 +3981,12 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--num-layers", type=int, default=6)
     p.add_argument("--nhead", type=int, default=8)
     p.add_argument("--train-stride", type=int, default=2)
+    p.add_argument("--vicreg-var-weight", type=float, default=0.0, help="VICReg variance penalty weight (default 0.0 matching 814774b)")
+    p.add_argument("--vicreg-cov-weight", type=float, default=0.0, help="VICReg covariance penalty weight (default 0.0 matching 814774b)")
 
     # Task 2 (flow_policy) knobs
     p.add_argument("--chunk-horizon", type=int, default=16)
-    p.add_argument("--num-workers", type=int, default=None, help="DataLoader workers for flow_policy (default 4 full / 0 smoke)")
+    p.add_argument("--num-workers", type=int, default=None, help="DataLoader workers (flow_policy default 8 full / 0 smoke; ac_jepa default 4 full / 0 smoke)")
     p.add_argument("--vision-backbone", type=str, default="resnet18")
     p.add_argument("--img-size", type=int, default=224)
     p.add_argument("--eval-episodes", type=int, default=50)
