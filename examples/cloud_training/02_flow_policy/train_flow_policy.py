@@ -79,6 +79,7 @@ from wshard import (
     save_wshard,
     verify_identity,
 )
+from wshard.qa import run_qa
 from wshard.residual import compute_error_residual, pack_multidim_residual_bits, pack_residual_bits
 from wshard.video import encode_video_channel
 
@@ -105,23 +106,23 @@ def _seed_everything(seed: int) -> None:
 
 
 def _extract_ci_bounds(ci: Dict[str, Any]) -> Tuple[float, float, float]:
-    """Safely extract (point, low, high) from paired_bootstrap_ci regardless of key naming."""
+    """Strictly extract (point, low, high) from paired_bootstrap_ci; fail closed if bounds missing."""
     point = float(
         ci.get("mean", ci.get("point", ci.get("estimate", ci.get("median", 0.0))))
     )
-    if "ci_low" in ci and "ci_high" in ci:
-        return point, float(ci["ci_low"]), float(ci["ci_high"])
-    if "low" in ci and "high" in ci:
-        return point, float(ci["low"]), float(ci["high"])
-    if "lo" in ci and "hi" in ci:
-        return point, float(ci["lo"]), float(ci["hi"])
-    if "lower" in ci and "upper" in ci:
-        return point, float(ci["lower"]), float(ci["upper"])
-    if "p05" in ci and "p95" in ci:
-        return point, float(ci["p05"]), float(ci["p95"])
+    for lo_k, hi_k in (
+        ("ci_lo", "ci_hi"),
+        ("ci_low", "ci_high"),
+        ("low", "high"),
+        ("lo", "hi"),
+        ("lower", "upper"),
+        ("p05", "p95"),
+    ):
+        if lo_k in ci and hi_k in ci:
+            return point, float(ci[lo_k]), float(ci[hi_k])
     if "ci90" in ci and isinstance(ci["ci90"], (list, tuple)) and len(ci["ci90"]) == 2:
         return point, float(ci["ci90"][0]), float(ci["ci90"][1])
-    return point, point, point
+    raise KeyError(f"Missing CI bounds in {list(ci.keys())}")
 
 
 def _spearman_corr(x: np.ndarray, y: np.ndarray) -> Tuple[float, float]:
@@ -172,10 +173,18 @@ def _get_wpack_reader(handle: ForkSafeWPackHandle, pack_path: Path) -> WPackRead
     return cache[pid]
 
 
+_CLOCK_STATE_FULL_INDICES = (50, 51, 94, 95)
+
+
 def _extract_state_and_action(
     ep: Episode,
-) -> Tuple[np.ndarray, np.ndarray, int]:
-    """Extract float32 state [T, D_s] and action [T, D_a] from a loaded episode."""
+) -> Tuple[np.ndarray, np.ndarray, int, List[str]]:
+    """Extract float32 state [T, D_s] and action [T, D_a] from a causally aligned episode.
+
+    Strictly prefers causally aligned per-arm semantic proprio channels
+    (eef_left, eef_right, qpos_left, qpos_right, qvel, effort, etc.) and NEVER
+    reads unaligned `state_full` or raw clock scalars `[50, 51, 94, 95]`.
+    """
     # Action channel
     if "ctrl" in ep.actions:
         act = np.asarray(ep.actions["ctrl"].data, dtype=np.float32)
@@ -188,37 +197,80 @@ def _extract_state_and_action(
         act = act[:, None]
     T = int(act.shape[0])
 
-    # State channel: prefer state_full (96D), else concat semantic proprio channels
-    if "state_full" in ep.observations and not ep.observations["state_full"].is_video:
-        state = np.asarray(ep.observations["state_full"].data, dtype=np.float32)
-    else:
-        parts: List[np.ndarray] = []
-        for k in sorted(ep.observations.keys()):
-            ch = ep.observations[k]
-            if ch.is_video or ch.dtype == DType.UINT8:
-                continue
-            arr = np.asarray(ch.data, dtype=np.float32)
-            if arr.shape[0] != T:
-                continue
-            if arr.ndim == 1:
-                arr = arr[:, None]
-            elif arr.ndim > 2:
-                arr = arr.reshape(T, -1)
-            parts.append(arr)
-        if not parts:
-            state = np.zeros((T, 14), dtype=np.float32)
+    # Build ordered list of causally aligned kinematic proprio channels (excluding state_full & clocks)
+    selected_keys: List[str] = []
+    has_per_arm_eef = "eef_left" in ep.observations and "eef_right" in ep.observations
+    has_per_arm_qpos = "qpos_left" in ep.observations and "qpos_right" in ep.observations
+
+    preferred_order: List[str] = []
+    if has_per_arm_eef:
+        preferred_order.extend(["eef_left", "eef_right"])
+    elif "eef6d" in ep.observations:
+        preferred_order.append("eef6d")
+
+    if has_per_arm_qpos:
+        preferred_order.extend(["qpos_left", "qpos_right"])
+    elif "qpos" in ep.observations:
+        preferred_order.append("qpos")
+
+    for k in ("qvel", "effort"):
+        if k in ep.observations:
+            preferred_order.append(k)
+
+    skip_keys = {"state_full"}
+    if has_per_arm_eef:
+        skip_keys.add("eef6d")
+    if has_per_arm_qpos:
+        skip_keys.add("qpos")
+
+    for k in sorted(ep.observations.keys()):
+        if k in preferred_order or k in skip_keys:
+            continue
+        lk = k.lower()
+        if "time" in lk or "clock" in lk:
+            continue
+        preferred_order.append(k)
+
+    parts: List[np.ndarray] = []
+    for k in preferred_order:
+        ch = ep.observations.get(k)
+        if ch is None or ch.is_video or ch.dtype == DType.UINT8:
+            continue
+        arr = np.asarray(ch.data, dtype=np.float32)
+        if arr.shape[0] != T:
+            continue
+        if arr.ndim == 1:
+            arr = arr[:, None]
+        elif arr.ndim > 2:
+            arr = arr.reshape(T, -1)
+        parts.append(arr)
+        selected_keys.append(k)
+
+    if not parts:
+        # Last-resort fallback only if no semantic channels exist at all; still strip raw clock indices
+        if "state_full" in ep.observations and not ep.observations["state_full"].is_video:
+            raw_sf = np.asarray(ep.observations["state_full"].data, dtype=np.float32)
+            if raw_sf.ndim == 2 and raw_sf.shape[1] == 96:
+                keep_cols = [c for c in range(96) if c not in _CLOCK_STATE_FULL_INDICES]
+                state = raw_sf[:, keep_cols]
+                selected_keys.append("state_full_no_clocks")
+            else:
+                state = raw_sf
+                selected_keys.append("state_full")
         else:
-            state = np.concatenate(parts, axis=-1)
+            state = np.zeros((T, 14), dtype=np.float32)
+    else:
+        state = np.concatenate(parts, axis=-1)
 
     if state.ndim == 1:
         state = state[:, None]
     state = np.nan_to_num(state, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
     act = np.nan_to_num(act, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
-    return state[:T], act[:T], T
+    return state[:T], act[:T], T, selected_keys
 
 
 def _detect_numeric_obs_channels(reader: WPackReader, ep_id: str) -> Tuple[List[str], List[str]]:
-    """Inspect inner blocks of ep_id to separate video cam names vs numeric obs channels."""
+    """Inspect inner blocks of ep_id to separate video cam names vs short numeric obs channel names."""
     meta = reader.get_entry(ep_id)
     _, named_entries = reader._parse_inner_header_and_entries(meta)
     block_names = {name for name, _ in named_entries}
@@ -230,7 +282,7 @@ def _detect_numeric_obs_channels(reader: WPackReader, ep_id: str) -> Tuple[List[
             if f"index/{short}" in block_names:
                 video_cams.append(short)
             else:
-                numeric_obs.append(name)
+                numeric_obs.append(short)
     return video_cams, numeric_obs
 
 
@@ -437,7 +489,7 @@ def audit_causal_alignment_on_eval(
     max_causal_lag_ms = 0.0
 
     # Include numeric channels + time lane; skip raw video bitstreams for speed
-    req_channels = list(numeric_channels) + ["action/ctrl"]
+    req_channels = list(numeric_channels) + ["ctrl"]
 
     for ep_id in eval_ep_ids:
         ep = reader.load_episode(ep_id, channels=req_channels, lanes=["signal", "action", "time"])
@@ -609,9 +661,11 @@ class FlowPolicyWPackDataset(Dataset):
         return (t - mean) / std
 
     def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
-        # Deterministic per-worker RNG seeded from (seed, pid, idx)
+        # Deterministic PID-independent per-worker RNG seeded from (seed, worker_id, idx)
+        worker_info = torch.utils.data.get_worker_info()
+        worker_id = int(worker_info.id) if worker_info is not None else 0
         rng = np.random.default_rng(
-            (self.seed * 1_000_003 + os.getpid() * 997 + idx * 31) & 0xFFFFFFFF
+            (self.seed * 1_000_003 + worker_id * 997 + idx * 31) & 0xFFFFFFFF
         )
         ep_idx = int(rng.choice(len(self.ep_ids), p=self.ep_probs))
         ep_id = self.ep_ids[ep_idx]
@@ -683,22 +737,38 @@ class TinySmokeCNN(nn.Module):
 
 
 def build_vision_backbone(name: str, smoke: bool) -> Tuple[nn.Module, int, str]:
-    """Build vision backbone (ResNet-18 via timm on H100, tiny CNN in --smoke)."""
-    if smoke or name == "tiny_cnn":
+    """Build vision backbone (pretrained ResNet-18 via timm/torchvision on H100, tiny CNN in --smoke).
+
+    Fails closed when `not smoke` if pretrained weights cannot be loaded (never silent random fallback).
+    """
+    if smoke:
         return TinySmokeCNN(out_dim=128), 128, "tiny_cnn"
+
+    errors: List[str] = []
     try:
         import timm
 
-        try:
-            m = timm.create_model(name, pretrained=True, num_classes=0)
-            used = f"timm:{name}:pretrained"
-        except Exception:
-            m = timm.create_model(name, pretrained=False, num_classes=0)
-            used = f"timm:{name}:random_init"
+        m = timm.create_model(name, pretrained=True, num_classes=0)
         feat_dim = int(m.num_features)
-        return m, feat_dim, used
-    except Exception:
-        return TinySmokeCNN(out_dim=256), 256, "fallback_tiny_cnn"
+        return m, feat_dim, f"timm:{name}:pretrained"
+    except Exception as exc:
+        errors.append(f"timm({name}): {exc}")
+
+    if "resnet18" in name.lower():
+        try:
+            import torchvision.models as tv_models
+
+            m = tv_models.resnet18(weights="DEFAULT")
+            feat_dim = int(m.fc.in_features)
+            m.fc = nn.Identity()
+            return m, feat_dim, "torchvision:resnet18:DEFAULT"
+        except Exception as exc:
+            errors.append(f"torchvision(resnet18): {exc}")
+
+    raise RuntimeError(
+        f"Failed to load pretrained vision backbone {name!r} (fail-closed, no random fallback): "
+        + "; ".join(errors)
+    )
 
 
 class SinusoidalTimeEmb(nn.Module):
@@ -1024,6 +1094,56 @@ def _action_jerk(chunk_hd: np.ndarray) -> float:
     return float(np.mean(np.linalg.norm(d2, axis=-1)))
 
 
+def _materialize_eval_windows(
+    *,
+    handle: ForkSafeWPackHandle,
+    ep_cache: Dict[str, Dict[str, np.ndarray]],
+    eval_windows: Sequence[Tuple[str, int]],
+    cams: Sequence[str],
+    chunk_horizon: int,
+    state_mean: np.ndarray,
+    state_std: np.ndarray,
+    img_size: int,
+) -> Dict[str, Any]:
+    """Decode & normalize all held-out eval window frames ONCE into RAM (~722 MB for 400x3x224x224)
+    so the 5 ablation evaluations (ode_steps=1,4,10, bc_mse, 1-cam) avoid redundant H.264 decodes."""
+    cam_lists: Dict[str, List[torch.Tensor]] = {cam: [] for cam in cams}
+    st_list: List[np.ndarray] = []
+    gt_list: List[np.ndarray] = []
+    valid_list: List[np.ndarray] = []
+
+    for ep_id, t in eval_windows:
+        rec = ep_cache[ep_id]
+        T = int(rec["T"])
+        for cam in cams:
+            frame = handle.read_video_frames(ep_id, cam, [t])[0]
+            cam_lists[cam].append(_preprocess_frame_np(frame, img_size))
+        st_list.append((rec["state"][t] - state_mean) / state_std)
+
+        act_raw = rec["action"]
+        D_a = act_raw.shape[1]
+        gt = np.zeros((chunk_horizon, D_a), dtype=np.float32)
+        vm = np.zeros((chunk_horizon,), dtype=np.float32)
+        end_t = min(T, t + chunk_horizon)
+        span = end_t - t
+        gt[:span] = act_raw[t:end_t]
+        if span < chunk_horizon:
+            gt[span:] = act_raw[end_t - 1]
+        vm[:span] = 1.0
+        gt_list.append(gt)
+        valid_list.append(vm)
+
+    return {
+        "cam_imgs": {
+            cam: torch.stack(frames, dim=0) if frames else torch.empty((0, 3, img_size, img_size))
+            for cam, frames in cam_lists.items()
+        },
+        "states": torch.from_numpy(np.stack(st_list, axis=0)) if st_list else torch.empty((0, 0)),
+        "gts": gt_list,
+        "valids": valid_list,
+    }
+
+
 @torch.no_grad()
 def evaluate_policy_on_heldout(
     *,
@@ -1043,6 +1163,7 @@ def evaluate_policy_on_heldout(
     ode_steps: int,
     n_draws: int = 1,
     seed: int = 123,
+    preloaded_eval: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Evaluate model across held-out episode windows; returns per-episode metrics + uncertainty arrays."""
     model.eval()
@@ -1059,37 +1180,46 @@ def evaluate_policy_on_heldout(
     # Batch by 16 windows for fast GPU inference while measuring per-chunk latency cleanly
     batch_sz = 16
     for i0 in range(0, len(eval_windows), batch_sz):
-        batch_wins = eval_windows[i0 : i0 + batch_sz]
-        img_list: List[torch.Tensor] = []
-        st_list: List[np.ndarray] = []
-        gt_list: List[np.ndarray] = []
-        valid_list: List[np.ndarray] = []
+        i1 = min(i0 + batch_sz, len(eval_windows))
+        batch_wins = eval_windows[i0:i1]
+        if preloaded_eval is not None:
+            imgs_t = torch.stack(
+                [preloaded_eval["cam_imgs"][cam][i0:i1] for cam in cams], dim=1
+            ).to(device)
+            st_t = preloaded_eval["states"][i0:i1].to(device)
+            gt_list = preloaded_eval["gts"][i0:i1]
+            valid_list = preloaded_eval["valids"][i0:i1]
+        else:
+            img_list: List[torch.Tensor] = []
+            st_list: List[np.ndarray] = []
+            gt_list = []
+            valid_list = []
 
-        for ep_id, t in batch_wins:
-            rec = ep_cache[ep_id]
-            T = int(rec["T"])
-            frames = [
-                _preprocess_frame_np(reader.read_video_frames(ep_id, cam, [t])[0], img_size)
-                for cam in cams
-            ]
-            img_list.append(torch.stack(frames, dim=0))
-            st_list.append((rec["state"][t] - state_mean) / state_std)
+            for ep_id, t in batch_wins:
+                rec = ep_cache[ep_id]
+                T = int(rec["T"])
+                frames = [
+                    _preprocess_frame_np(reader.read_video_frames(ep_id, cam, [t])[0], img_size)
+                    for cam in cams
+                ]
+                img_list.append(torch.stack(frames, dim=0))
+                st_list.append((rec["state"][t] - state_mean) / state_std)
 
-            act_raw = rec["action"]
-            D_a = act_raw.shape[1]
-            gt = np.zeros((chunk_horizon, D_a), dtype=np.float32)
-            vm = np.zeros((chunk_horizon,), dtype=np.float32)
-            end_t = min(T, t + chunk_horizon)
-            span = end_t - t
-            gt[:span] = act_raw[t:end_t]
-            if span < chunk_horizon:
-                gt[span:] = act_raw[end_t - 1]
-            vm[:span] = 1.0
-            gt_list.append(gt)
-            valid_list.append(vm)
+                act_raw = rec["action"]
+                D_a = act_raw.shape[1]
+                gt = np.zeros((chunk_horizon, D_a), dtype=np.float32)
+                vm = np.zeros((chunk_horizon,), dtype=np.float32)
+                end_t = min(T, t + chunk_horizon)
+                span = end_t - t
+                gt[:span] = act_raw[t:end_t]
+                if span < chunk_horizon:
+                    gt[span:] = act_raw[end_t - 1]
+                vm[:span] = 1.0
+                gt_list.append(gt)
+                valid_list.append(vm)
 
-        imgs_t = torch.stack(img_list, dim=0).to(device)
-        st_t = torch.from_numpy(np.stack(st_list, axis=0)).to(device)
+            imgs_t = torch.stack(img_list, dim=0).to(device)
+            st_t = torch.from_numpy(np.stack(st_list, axis=0)).to(device)
 
         if device.type == "cuda":
             torch.cuda.synchronize()
@@ -1361,7 +1491,7 @@ def emit_and_verify_overlays(
                 try:
                     load_wshard(tampered_base, overlays=[ov_path], verify_links=True)
                     tamper_rejected = False
-                except (OverlayLinkError, ValueError):
+                except OverlayLinkError:
                     tamper_rejected = True
 
             overlay_records.append(
@@ -1481,12 +1611,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     pack_identity = reader.pack_identity
     all_ep_ids = reader.episode_ids()
 
-    # Load optional quarantine list (G0.2)
+    # Load quarantine list (G0.2) — run real wshard qa automatically in --smoke if not passed
     quarantined_ids: set[str] = set()
     qa_cid_hex = ""
-    if args.quarantine_json is not None and args.quarantine_json.exists():
-        qdoc = json.loads(args.quarantine_json.read_text())
-        for item in qdoc.get("quarantined", qdoc.get("episodes", [])):
+    quarantine_path = args.quarantine_json
+    if args.smoke and quarantine_path is None:
+        smoke_qa_rep = run_qa(pack_path)
+        quarantine_path = out_dir / "smoke_corpus" / "quarantine.json"
+        quarantine_path.parent.mkdir(parents=True, exist_ok=True)
+        quarantine_path.write_text(json.dumps(smoke_qa_rep.to_quarantine_dict(), indent=2) + "\n")
+
+    qa_gate_loaded = False
+    if quarantine_path is not None and Path(quarantine_path).exists():
+        qdoc = json.loads(Path(quarantine_path).read_text())
+        for item in qdoc.get("entries", qdoc.get("quarantined", qdoc.get("episodes", []))):
             if isinstance(item, str):
                 quarantined_ids.add(item)
             elif isinstance(item, dict) and "episode_id" in item:
@@ -1495,16 +1633,34 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             qdoc, authority=cowrie.AUTH_VERIFIED_TOOL, epistemic=cowrie.EPI_OBSERVED
         )
         qa_cid_hex = cowrie.verify_frame(qframe)["cid"].hex()
+        qa_gate_loaded = True
+    elif args.qa_json is not None and args.qa_json.exists():
+        qadoc = json.loads(args.qa_json.read_text())
+        qframe = cowrie.encode_json(
+            qadoc, authority=cowrie.AUTH_VERIFIED_TOOL, epistemic=cowrie.EPI_OBSERVED
+        )
+        qa_cid_hex = cowrie.verify_frame(qframe)["cid"].hex()
+        qa_gate_loaded = True
 
-    # Deterministic episode-level 90/10 split (zero frame leakage)
+    # Deterministic episode-level 90/10 split (zero frame leakage); NEVER silently re-admit quarantined eps
     usable_ids = [eid for eid in all_ep_ids if eid not in quarantined_ids]
     if len(usable_ids) < 2:
-        usable_ids = list(all_ep_ids)
+        raise RuntimeError(
+            f"G0.2 quarantine left too few usable episodes ({len(usable_ids)}/{len(all_ep_ids)}); "
+            "refusing to silently re-admit quarantined episodes."
+        )
     train_ids, val_ids = deterministic_episode_split(usable_ids, val_frac=0.10)
     if not args.smoke and len(val_ids) > args.eval_episodes:
         val_ids_eval = val_ids[: args.eval_episodes]
     else:
         val_ids_eval = list(val_ids)
+
+    gate_G0_2_pass = bool(
+        qa_gate_loaded
+        and len(usable_ids) >= 2
+        and all(eid not in quarantined_ids for eid in train_ids)
+        and all(eid not in quarantined_ids for eid in val_ids_eval)
+    )
 
     # Detect available cameras & numeric state channels
     avail_cams, numeric_obs = _detect_numeric_obs_channels(reader, train_ids[0])
@@ -1544,13 +1700,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     causal_audit = audit_causal_alignment_on_eval(reader, val_ids_eval, numeric_obs)
     ledger.log_event("causal_align_audit", causal_audit)
 
-    # 2. Pre-load numeric proprio/actions ONLY (never video bitstreams!)
-    req_num_channels = list(numeric_obs) + ["action/ctrl"]
+    # 2. Pre-load & CAUSALLY ALIGN numeric proprio/actions ONLY (never video bitstreams, never unaligned state_full!)
+    semantic_obs = [c for c in numeric_obs if c != "state_full"]
+    req_num_channels = (semantic_obs if semantic_obs else list(numeric_obs)) + ["ctrl"]
     ep_cache: Dict[str, Dict[str, np.ndarray]] = {}
+    state_channels_used: List[str] = []
     for eid in train_ids + val_ids_eval:
         ep = reader.load_episode(eid, channels=req_num_channels, lanes=["signal", "action", "time"])
-        st, act, T = _extract_state_and_action(ep)
+        ep = ep.align(to="episode", policy="causal_nearest", fill_value=0.0)
+        st, act, T, used_chs = _extract_state_and_action(ep)
+        if not state_channels_used:
+            state_channels_used = list(used_chs)
         ep_cache[eid] = {"state": st, "action": act, "T": T}
+
+    ep_cache_causally_aligned = True
+    clock_scalars_excluded = bool("state_full" not in state_channels_used)
 
     state_dim = int(ep_cache[train_ids[0]]["state"].shape[1])
     action_dim = int(ep_cache[train_ids[0]]["action"].shape[1])
@@ -1600,26 +1764,36 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         epistemic=cowrie.EPI_DERIVED,
     )
 
-    # 4. Measure seek-only WVID GOP bytes vs full video block bytes across 20 random probes
+    # 4. Measure live seek-only WVID GOP bytes vs ideal GOP bytes & full video block bytes (H2.1)
     rng_probe = np.random.default_rng(args.seed)
-    gop_bytes_total = 0
+    ideal_gop_bytes_total = 0
     full_bytes_total = 0
     probe_calls = 0
+    probe_handle = ForkSafeWPackHandle(pack_path, use_mmap=True)
     for _ in range(min(20, len(train_ids) * 2)):
         pe = train_ids[int(rng_probe.integers(0, len(train_ids)))]
         pt = int(rng_probe.integers(0, ep_cache[pe]["T"]))
         for cam in cams_3:
             gb, fb = _measure_gop_vs_full_bytes(reader, pe, cam, [pt])
-            gop_bytes_total += gb
+            _ = probe_handle.read_video_frames(pe, cam, [pt])
+            ideal_gop_bytes_total += gb
             full_bytes_total += fb
             probe_calls += 1
-    gop_read_ratio = gop_bytes_total / max(full_bytes_total, 1)
+    probe_telem = probe_handle.telemetry()
+    probe_handle.close()
+    actual_bytes_read = int(probe_telem["gop_bytes_read"])
+    actual_vs_ideal_gop_ratio = actual_bytes_read / max(ideal_gop_bytes_total, 1)
+    gop_read_ratio = ideal_gop_bytes_total / max(full_bytes_total, 1)
     gop_telemetry = {
         "probe_calls": probe_calls,
-        "gop_bytes_read": gop_bytes_total,
+        "ideal_gop_bytes": ideal_gop_bytes_total,
+        "actual_bytes_read": actual_bytes_read,
+        "actual_vs_ideal_gop_ratio": round(actual_vs_ideal_gop_ratio, 6),
+        "gop_bytes_read": actual_bytes_read,
         "full_video_block_bytes": full_bytes_total,
         "gop_vs_full_ratio": round(gop_read_ratio, 6),
         "bytes_avoided_pct": round((1.0 - gop_read_ratio) * 100.0, 2),
+        "handle_telemetry": probe_telem,
     }
     ledger.log_event("wvid_gop_seek_telemetry", gop_telemetry)
 
@@ -1761,11 +1935,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     ledger.log_event("train_complete_flow_1cam", train_log_flow_1cam)
 
-    # 9. Controlled Evaluations on Held-Out Episodes
-    print(f"[flow-act] Evaluating baselines + ablations on {len(eval_windows)} held-out windows...", flush=True)
+    # 9. Controlled Evaluations on Held-Out Episodes (pre-materialize eval windows ONCE)
+    print(f"[flow-act] Materializing & evaluating {len(eval_windows)} held-out windows once...", flush=True)
     simple_b = evaluate_simple_baselines(
         ep_cache, eval_windows, int(args.chunk_horizon), action_mean
     )
+    eval_handle = ForkSafeWPackHandle(pack_path, use_mmap=True)
+    preloaded_eval = _materialize_eval_windows(
+        handle=eval_handle,
+        ep_cache=ep_cache,
+        eval_windows=eval_windows,
+        cams=cams_3,
+        chunk_horizon=int(args.chunk_horizon),
+        state_mean=state_mean,
+        state_std=state_std,
+        img_size=img_size,
+    )
+    eval_handle_telem = eval_handle.telemetry()
+    eval_handle.close()
 
     eval_flow_s1 = evaluate_policy_on_heldout(
         model=model_flow_3cam,
@@ -1784,6 +1971,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         ode_steps=1,
         n_draws=1,
         seed=args.seed + 1,
+        preloaded_eval=preloaded_eval,
     )
     eval_flow_s4 = evaluate_policy_on_heldout(
         model=model_flow_3cam,
@@ -1802,6 +1990,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         ode_steps=4,
         n_draws=1,
         seed=args.seed + 4,
+        preloaded_eval=preloaded_eval,
     )
     eval_flow_s10 = evaluate_policy_on_heldout(
         model=model_flow_3cam,
@@ -1820,6 +2009,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         ode_steps=10,
         n_draws=8,  # N=8 multi-draw dispersion uncertainty (E2.G5)
         seed=args.seed + 10,
+        preloaded_eval=preloaded_eval,
     )
     eval_bc = evaluate_policy_on_heldout(
         model=model_bc_3cam,
@@ -1838,6 +2028,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         ode_steps=1,
         n_draws=1,
         seed=args.seed + 20,
+        preloaded_eval=preloaded_eval,
     )
     eval_flow_1cam = evaluate_policy_on_heldout(
         model=model_flow_1cam,
@@ -1856,7 +2047,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         ode_steps=10,
         n_draws=1,
         seed=args.seed + 30,
+        preloaded_eval=preloaded_eval,
     )
+    del preloaded_eval
 
     # Paired 90% Bootstrap CIs across held-out episodes
     ci_vs_pers_ratio = paired_bootstrap_ci(
@@ -1909,9 +2102,56 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
 
     _, _, pers_ratio_ub = _extract_ci_bounds(ci_vs_pers_ratio)
-    gate_E2_G3_pass = bool(pers_ratio_ub <= 0.50)
+    gate_E2_G3_pass = bool(math.isfinite(pers_ratio_ub) and pers_ratio_ub <= 0.50)
     disp_rho = float(eval_flow_s10.get("dispersion_spearman_rho", 0.0))
-    gate_E2_G5_pass = bool(disp_rho > 0.05)
+    gate_E2_G5_pass = bool(math.isfinite(disp_rho) and disp_rho > 0.05)
+
+    # Explicit E2.G4 verification across all 3 ablations + honest winner selection
+    def _all_finite_eval(ev: Dict[str, Any]) -> bool:
+        return all(
+            math.isfinite(float(ev.get(k, float("nan"))))
+            for k in ("mse_mean", "l1_mean", "jerk_mean", "latency_ms_per_chunk")
+        )
+
+    def _ci_finite(ci: Dict[str, Any]) -> bool:
+        try:
+            pt, lo, hi = _extract_ci_bounds(ci)
+            return math.isfinite(pt) and math.isfinite(lo) and math.isfinite(hi)
+        except Exception:
+            return False
+
+    ablation_evals_ok = all(
+        _all_finite_eval(e) for e in (eval_flow_s1, eval_flow_s4, eval_flow_s10, eval_bc, eval_flow_1cam)
+    )
+    ablation_cis_ok = all(
+        _ci_finite(c) for c in (ci_flow_vs_bc, ci_3cam_vs_1cam, ci_s10_vs_s1, ci_s10_vs_s4)
+    )
+    ode_mse_map = {
+        "1": float(eval_flow_s1["mse_mean"]),
+        "4": float(eval_flow_s4["mse_mean"]),
+        "10": float(eval_flow_s10["mse_mean"]),
+    }
+    _, flow_bc_lo, flow_bc_hi = _extract_ci_bounds(ci_flow_vs_bc)
+    _, cam3_1_lo, cam3_1_hi = _extract_ci_bounds(ci_3cam_vs_1cam)
+    ablation_winners = {
+        "flow_vs_bc_mse": {
+            "winner": "flow_3cam_s10" if eval_flow_s10["mse_mean"] <= eval_bc["mse_mean"] else "bc_mse_3cam",
+            "flow_mse": float(eval_flow_s10["mse_mean"]),
+            "bc_mse": float(eval_bc["mse_mean"]),
+            "ci90_separated": bool(flow_bc_hi < 0.0 or flow_bc_lo > 0.0),
+        },
+        "ode_steps": {
+            "winner": min(ode_mse_map, key=lambda k: ode_mse_map[k]),
+            "mse_by_steps": ode_mse_map,
+        },
+        "camera_views": {
+            "winner": "3_cam" if eval_flow_s10["mse_mean"] <= eval_flow_1cam["mse_mean"] else "1_cam",
+            "mse_3cam": float(eval_flow_s10["mse_mean"]),
+            "mse_1cam": float(eval_flow_1cam["mse_mean"]),
+            "ci90_separated": bool(cam3_1_hi < 0.0 or cam3_1_lo > 0.0),
+        },
+    }
+    gate_E2_G4_pass = bool(ablation_evals_ok and ablation_cis_ok)
 
     # 10. Emit & Verify Derived Overlays (E2.G6 / G0.3)
     overlay_ep_ids = val_ids_eval[: min(overlay_n, len(val_ids_eval))]
@@ -1939,23 +2179,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         {k: v for k, v in overlay_report.items() if k != "records"},
     )
 
-    # 11. CAP_V2 Release-Gate Approval (E2.G2) & Offline-Verifiable CWRF Bundle (G0.4)
-    approvals: List[Dict[str, Any]] = []
-    cap_v2_issued = False
-    if gate_E2_G3_pass:
-        appr = ledger.make_cap_v2_approval(
-            action="release_gate.flow_act_policy",
-            target_cid_hex=ckpt_cid,
-            summary={
-                "gate": "E2.G3",
-                "flow_s10_mse": round(eval_flow_s10["mse_mean"], 6),
-                "persistence_mse": round(simple_b["persistence"]["mse_mean"], 6),
-                "ratio_ci90_ub": round(pers_ratio_ub, 6),
-                "norm_stats_cid": norm_cid_a,
-            },
-        )
-        approvals.append(appr)
-        cap_v2_issued = True
+    # 11. Unconditional CAP_V2 Release-Gate Approval (E2.G2) & Offline-Verifiable CWRF Bundle (G0.4)
+    appr = ledger.make_cap_v2_approval(
+        action="release_gate.flow_act_policy",
+        target_cid_hex=ckpt_cid,
+        summary={
+            "gate": "E2.G3",
+            "gate_E2_G3_pass": bool(gate_E2_G3_pass),
+            "flow_s10_mse": round(eval_flow_s10["mse_mean"], 6),
+            "persistence_mse": round(simple_b["persistence"]["mse_mean"], 6),
+            "ratio_ci90_ub": round(pers_ratio_ub, 6),
+            "norm_stats_cid": norm_cid_a,
+            "ckpt_cid": ckpt_cid,
+        },
+    )
+    approvals: List[Dict[str, Any]] = [appr]
+    cap_v2_issued = True
 
     eval_summary_payload = {
         "flow_3cam_s10_mse": round(eval_flow_s10["mse_mean"], 6),
@@ -1976,16 +2215,29 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     gate_E2_G2_pass = bool(
         norm_stats_deterministic
         and cwrf_report.get("verify_cli_ok", False)
-        and (cap_v2_verified >= 1 if cap_v2_issued else True)
+        and cap_v2_verified >= 1
     )
 
     wall_sec = time.perf_counter() - t_wall0
     reader.close()
 
+    gates_dict = {
+        "G0.1_wpack_integrity": bool(len(wpack_verify_errors) == 0 if isinstance(wpack_verify_errors, list) else int(wpack_verify_errors) == 0),
+        "G0.2_qa_gate": gate_G0_2_pass,
+        "G0.3_overlay_link_integrity": bool(overlay_report["all_verified"] and overlay_report["parent_tamper_rejected"]),
+        "G0.4_cowrie_evidence_verify": bool(cwrf_report.get("verify_cli_ok", False) and cwrf_report.get("tamper_rejected", False)),
+        "E2.G1_causal_align_zero_leaks": bool(causal_audit["gate_E2_G1_pass"] and ep_cache_causally_aligned and clock_scalars_excluded),
+        "E2.G2_cowr_norm_and_cap_v2": gate_E2_G2_pass,
+        "E2.G3_beats_persistence_50pct": gate_E2_G3_pass,
+        "E2.G4_ablations_complete": gate_E2_G4_pass,
+        "E2.G5_dispersion_uncertainty_corr": gate_E2_G5_pass,
+        "E2.G6_overlay_dedup_20x": overlay_report["gate_E2_G6_pass"],
+    }
+
     # Build machine-readable receipt (omen.wshard_exp_receipt.v1)
     receipt = {
         "schema": "omen.wshard_exp_receipt.v1",
-        "pipeline": "fm-policy",
+        "pipeline": "flow-act",
         "smoke": bool(args.smoke),
         "git_sha": instrument.get("git_sha", "unknown"),
         "prereg_sha256": instrument.get("prereg_sha256", ""),
@@ -2008,14 +2260,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "eval_windows": len(eval_windows),
             "qa_cid": qa_cid_hex,
             "cams_3": list(cams_3),
+            "state_channels_used": state_channels_used,
             "state_dim": state_dim,
             "action_dim": action_dim,
             "chunk_horizon": int(args.chunk_horizon),
         },
         "controls": {
             "causal_alignment_audit": causal_audit,
+            "ep_cache_causally_aligned": ep_cache_causally_aligned,
+            "clock_scalars_excluded": clock_scalars_excluded,
+            "state_channels_used": state_channels_used,
             "norm_stats_deterministic": norm_stats_deterministic,
             "wvid_gop_seek": gop_telemetry,
+            "eval_materialize_telemetry": eval_handle_telem,
             "tamper_fail_closed": {
                 "overlay_parent_tamper_rejected": overlay_report["parent_tamper_rejected"],
                 "cwrf_bundle_tamper_rejected": bool(cwrf_report.get("tamper_rejected", False)),
@@ -2087,6 +2344,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     },
                 },
             },
+            "ablation_winners": ablation_winners,
             "ci90": {
                 "flow_vs_persistence_ratio": ci_vs_pers_ratio,
                 "flow_vs_mean_action_ratio": ci_vs_mean_ratio,
@@ -2096,17 +2354,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "ode_10_vs_4_diff": ci_s10_vs_s4,
             },
         },
-        "gates": {
-            "G0.1_wpack_integrity": bool(len(wpack_verify_errors) == 0 if isinstance(wpack_verify_errors, list) else int(wpack_verify_errors) == 0),
-            "G0.3_overlay_link_integrity": bool(overlay_report["all_verified"] and overlay_report["parent_tamper_rejected"]),
-            "G0.4_cowrie_evidence_verify": bool(cwrf_report.get("verify_cli_ok", False) and cwrf_report.get("tamper_rejected", False)),
-            "E2.G1_causal_align_zero_leaks": causal_audit["gate_E2_G1_pass"],
-            "E2.G2_cowr_norm_and_cap_v2": gate_E2_G2_pass,
-            "E2.G3_beats_persistence_50pct": gate_E2_G3_pass,
-            "E2.G4_ablations_complete": True,
-            "E2.G5_dispersion_uncertainty_corr": gate_E2_G5_pass,
-            "E2.G6_overlay_dedup_20x": overlay_report["gate_E2_G6_pass"],
-        },
+        "gates": gates_dict,
         "artifacts": {
             "checkpoint_path": str(ckpt_path),
             "checkpoint_sha256": ckpt_sha256,
@@ -2140,6 +2388,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         f"| rho={disp_rho:.3f} | cap_v2={cap_v2_verified} | receipt={receipt_path}",
         flush=True,
     )
+    class1_gates = (
+        "G0.1_wpack_integrity",
+        "G0.2_qa_gate",
+        "G0.3_overlay_link_integrity",
+        "G0.4_cowrie_evidence_verify",
+        "E2.G1_causal_align_zero_leaks",
+        "E2.G2_cowr_norm_and_cap_v2",
+    )
+    failed_class1 = [g for g in class1_gates if not gates_dict.get(g, False)]
+    if failed_class1:
+        print(f"[flow-act] FAIL-CLOSED: Class 1 gates failed: {failed_class1}", file=sys.stderr, flush=True)
+        return 1
     return 0
 
 
