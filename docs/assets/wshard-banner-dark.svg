@@ -1,49 +1,39 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 192" width="960" height="192" fill="none">
-  <defs>
-    <pattern id="wd-dots" width="20" height="20" patternUnits="userSpaceOnUse">
-      <circle cx="2" cy="2" r="0.9" fill="#f5f4ef" opacity="0.12"/>
-    </pattern>
-    <linearGradient id="wd-bg" x1="0" y1="0" x2="960" y2="192" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#131416"/>
-      <stop offset="55%" stop-color="#191b1f"/>
-      <stop offset="100%" stop-color="#121315"/>
-    </linearGradient>
-  </defs>
-  <rect x="0.5" y="0.5" width="959" height="191" rx="6" fill="url(#wd-bg)" stroke="#2b2d32"/>
-  <rect x="656" y="1" width="303" height="190" fill="url(#wd-dots)"/>
-  <circle cx="852" cy="96" r="116" stroke="#f5f4ef" stroke-opacity="0.09" stroke-width="1"/>
-  <circle cx="852" cy="96" r="72" stroke="#f5f4ef" stroke-opacity="0.06" stroke-width="1" stroke-dasharray="3 5"/>
-  <line x1="654" y1="28" x2="654" y2="164" stroke="#f5f4ef" stroke-opacity="0.13" stroke-width="1"/>
-
-  <!-- Geometric W-SHARD Container Mark -->
-  <g transform="translate(40, 46)">
-    <rect x="0" y="0" width="100" height="100" rx="5" fill="#121315" stroke="#2e3138" stroke-width="1.2"/>
-    <path d="M88 34V14H14V86H88V66" stroke="#f5f4ef" stroke-width="2.2" stroke-linecap="square"/>
-    <path d="M26 30L35 70L50 42L65 70L74 30" stroke="#f5f4ef" stroke-width="2.6" stroke-linecap="square" stroke-linejoin="miter"/>
-    <line x1="24" y1="78" x2="76" y2="78" stroke="#d96b43" stroke-width="2" stroke-linecap="square"/>
-    <rect x="84" y="46" width="8" height="8" fill="#d96b43"/>
-  </g>
-
-  <!-- Wordmark & Tagline -->
-  <text x="164" y="84" fill="#f5f4ef" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="38" font-weight="300" letter-spacing="0.05em">W-SHARD</text>
-  <rect x="374" y="58" width="176" height="24" rx="3" fill="#271c18" stroke="#d96b43" stroke-opacity="0.48"/>
-  <text x="462" y="74" text-anchor="middle" fill="#d96b43" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="500" letter-spacing="0.05em">SHARD v2 · APACHE-2.0</text>
-
-  <text x="164" y="114" fill="#d4d3cc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14.5" font-weight="400">Sealed single-file trajectories for robotics, RL &amp; world models.</text>
-  <text x="164" y="140" fill="#8b8e94" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" letter-spacing="0.05em">OMENWORKS · PYTHON / ZERO-CGO GO / TYPESCRIPT · WEBCODECS VIEWER</text>
-
-  <!-- Measured Readout Column -->
-  <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12">
-    <text x="676" y="58" fill="#d96b43" font-weight="600">0 leaks</text>
-    <text x="752" y="58" fill="#c9c8c1">vs 54.7% Parquet leak</text>
-
-    <text x="676" y="88" fill="#d96b43" font-weight="600">331–420×</text>
-    <text x="752" y="88" fill="#c9c8c1">smaller than HDF5 / NPZ</text>
-
-    <text x="676" y="118" fill="#d96b43" font-weight="600">1,790×</text>
-    <text x="752" y="118" fill="#c9c8c1">Cowrie CWSP vs live H.264</text>
-
-    <text x="676" y="148" fill="#d96b43" font-weight="600">10 / 10</text>
-    <text x="752" y="148" fill="#c9c8c1">H100 DataComp-VLM gates</text>
-  </g>
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="320" viewBox="0 0 1280 320" role="img" aria-label="W-SHARD by OmenWorks: cryptographically sealed single-file trajectories for robotics, RL, and world models.">
+<!-- Isometric style after iso-glow (MIT, April Zhu) and iso-figure (MIT, Tolga Cohce). -->
+<style>
+.f{fill:#181719;stroke:#434045;stroke-width:1.1;vector-effect:non-scaling-stroke;stroke-linejoin:round}
+.fs{fill:#131214;stroke:#434045;stroke-width:1.1;vector-effect:non-scaling-stroke;stroke-linejoin:round}
+.t{fill:#201e21}
+.dt{fill:none;stroke:#2c2a2e;stroke-width:1;vector-effect:non-scaling-stroke}
+.glon{fill:#291810;stroke:#ff7426;stroke-width:1.35;vector-effect:non-scaling-stroke}
+.w{fill:none;stroke:#434045;stroke-width:1.25;vector-effect:non-scaling-stroke;stroke-linecap:round;stroke-linejoin:round;stroke-opacity:.65}
+.won{fill:none;stroke:#ff7426;stroke-width:1.5;vector-effect:non-scaling-stroke;stroke-linecap:round;stroke-linejoin:round}
+.pl{fill:none;stroke:#ffb07a;stroke-width:3;stroke-linecap:round;stroke-dasharray:56 3000;stroke-dashoffset:56;opacity:0;vector-effect:non-scaling-stroke}
+.a{fill:#ff7426}.ah{fill:#ffb07a}
+.lit-t{fill:#ffb07a;stroke:#ffb07a}.lit-f{fill:#ff7426;stroke:#ffb07a}.lit-s{fill:#963b0c;stroke:#ff7426}
+.halo{fill:#ff7426;opacity:.30}
+.lab{font-family:ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;font-size:16.5px;fill:#f2f0ec;font-weight:500}
+@media (prefers-reduced-motion:reduce){*{animation:none!important}}
+.L{animation-duration:6.5s;animation-iteration-count:infinite;animation-timing-function:linear}@keyframes wp0{0%{stroke-dashoffset:56;opacity:0}5.38%{stroke-dashoffset:56;opacity:0}5.48%{stroke-dashoffset:56;opacity:1}12.31%{stroke-dashoffset:-1000;opacity:1}12.41%{stroke-dashoffset:-1000;opacity:0}100%{stroke-dashoffset:-1000;opacity:0}}@keyframes wk0{0%{opacity:0}11.81%{opacity:0}14.51%{opacity:1}87%{opacity:1}96%{opacity:0}100%{opacity:0}}#wp0{animation:wp0 6.5s linear infinite}#wk0,#ww0{animation-name:wk0}@keyframes wp1{0%{stroke-dashoffset:56;opacity:0}18.46%{stroke-dashoffset:56;opacity:0}18.56%{stroke-dashoffset:56;opacity:1}25.38%{stroke-dashoffset:-1000;opacity:1}25.48%{stroke-dashoffset:-1000;opacity:0}100%{stroke-dashoffset:-1000;opacity:0}}@keyframes wk1{0%{opacity:0}24.88%{opacity:0}27.58%{opacity:1}87%{opacity:1}96%{opacity:0}100%{opacity:0}}#wp1{animation:wp1 6.5s linear infinite}#wk1,#ww1{animation-name:wk1}@keyframes wp2{0%{stroke-dashoffset:56;opacity:0}31.54%{stroke-dashoffset:56;opacity:0}31.64%{stroke-dashoffset:56;opacity:1}38.46%{stroke-dashoffset:-1000;opacity:1}38.56%{stroke-dashoffset:-1000;opacity:0}100%{stroke-dashoffset:-1000;opacity:0}}@keyframes wk2{0%{opacity:0}37.96%{opacity:0}40.66%{opacity:1}87%{opacity:1}96%{opacity:0}100%{opacity:0}}#wp2{animation:wp2 6.5s linear infinite}#wk2,#ww2{animation-name:wk2}@keyframes wp3{0%{stroke-dashoffset:56;opacity:0}44.62%{stroke-dashoffset:56;opacity:0}44.72%{stroke-dashoffset:56;opacity:1}51.54%{stroke-dashoffset:-1000;opacity:1}51.64%{stroke-dashoffset:-1000;opacity:0}100%{stroke-dashoffset:-1000;opacity:0}}@keyframes wk3{0%{opacity:0}51.04%{opacity:0}53.74%{opacity:1}87%{opacity:1}96%{opacity:0}100%{opacity:0}}#wp3{animation:wp3 6.5s linear infinite}#wk3,#ww3{animation-name:wk3}@keyframes wp4{0%{stroke-dashoffset:56;opacity:0}57.69%{stroke-dashoffset:56;opacity:0}57.79%{stroke-dashoffset:56;opacity:1}64.62%{stroke-dashoffset:-1000;opacity:1}64.72%{stroke-dashoffset:-1000;opacity:0}100%{stroke-dashoffset:-1000;opacity:0}}@keyframes wk4{0%{opacity:0}64.12%{opacity:0}66.82%{opacity:1}87%{opacity:1}96%{opacity:0}100%{opacity:0}}#wp4{animation:wp4 6.5s linear infinite}#wk4,#ww4{animation-name:wk4}</style>
+<defs>
+<linearGradient id="wd-bg" x1="0" y1="0" x2="1280" y2="320" gradientUnits="userSpaceOnUse">
+  <stop offset="0%" stop-color="#131314"/>
+  <stop offset="55%" stop-color="#19181a"/>
+  <stop offset="100%" stop-color="#131314"/>
+</linearGradient>
+<pattern id="wd-grid" width="32" height="32" patternUnits="userSpaceOnUse">
+  <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#434045" stroke-opacity="0.10" stroke-width="1"/>
+</pattern>
+<filter id="wd-glow" filterUnits="userSpaceOnUse" x="-2000" y="-2000" width="6000" height="6000"><feGaussianBlur stdDeviation="3.5" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
+<filter id="wd-soft" filterUnits="userSpaceOnUse" x="-2000" y="-2000" width="6000" height="6000"><feGaussianBlur stdDeviation="2" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
+<filter id="wd-bloom" filterUnits="userSpaceOnUse" x="-2000" y="-2000" width="6000" height="6000"><feGaussianBlur stdDeviation="15"/></filter>
+</defs>
+<rect x="0.5" y="0.5" width="1279" height="319" rx="16" fill="url(#wd-bg)" stroke="#29282b"/>
+<rect x="1" y="1" width="1278" height="318" rx="15.5" fill="url(#wd-grid)"/>
+<path class="w" d="M278.19 145L324.09 171.5"/><path class="w" d="M257.41 157L324.09 195.5"/><path class="w" d="M236.62 169L324.09 219.5"/><path class="w" d="M215.84 181L324.09 243.5"/><path class="w" d="M195.05 193L324.09 267.5"/><g id="ww0" class="L"><path class="won" d="M278.19 145L324.09 171.5"/></g><g id="ww1" class="L"><path class="won" d="M257.41 157L324.09 195.5"/></g><g id="ww2" class="L"><path class="won" d="M236.62 169L324.09 219.5"/></g><g id="ww3" class="L"><path class="won" d="M215.84 181L324.09 243.5"/></g><g id="ww4" class="L"><path class="won" d="M195.05 193L324.09 267.5"/></g><path id="wp0" class="pl" pathLength="1000" filter="url(#wd-glow)" d="M278.19 145L324.09 171.5"/><path id="wp1" class="pl" pathLength="1000" filter="url(#wd-glow)" d="M257.41 157L324.09 195.5"/><path id="wp2" class="pl" pathLength="1000" filter="url(#wd-glow)" d="M236.62 169L324.09 219.5"/><path id="wp3" class="pl" pathLength="1000" filter="url(#wd-glow)" d="M215.84 181L324.09 243.5"/><path id="wp4" class="pl" pathLength="1000" filter="url(#wd-glow)" d="M195.05 193L324.09 267.5"/><path class="f" d="M291.16 134L291.09 134.83L290.87 135.66L290.52 136.46L290.04 137.25L289.42 138L288.68 138.71L287.82 139.38L286.85 140L186.39 198L184.17 199.06L181.62 199.84L178.87 200.32L176 200.49L173.13 200.32L170.38 199.84L167.83 199.06L165.61 198L65.15 140L64.18 139.38L63.32 138.71L62.58 138L61.96 137.25L61.48 136.46L61.13 135.66L60.91 134.83L60.84 134L60.84 126L60.91 126.83L61.13 127.66L61.48 128.46L61.96 129.25L62.58 130L63.32 130.71L64.18 131.38L65.15 132L165.61 190L167.83 191.06L170.38 191.84L173.13 192.32L176 192.49L178.87 192.32L181.62 191.84L184.17 191.06L186.39 190L286.85 132L287.82 131.38L288.68 130.71L289.42 130L290.04 129.25L290.52 128.46L290.87 127.66L291.09 126.83L291.16 126Z"/><path class="f t" d="M286.85 120L288.68 121.29L290.04 122.75L290.87 124.34L291.16 126L290.87 127.66L290.04 129.25L288.68 130.71L286.85 132L186.39 190L184.17 191.06L181.62 191.84L178.87 192.32L176 192.49L173.13 192.32L170.38 191.84L167.83 191.06L165.61 190L65.15 132L63.32 130.71L61.96 129.25L61.13 127.66L60.84 126L61.13 124.34L61.96 122.75L63.32 121.29L65.15 120L165.61 62L167.83 60.94L170.38 60.16L173.13 59.68L176 59.51L178.87 59.68L181.62 60.16L184.17 60.94L186.39 62Z"/><g transform="matrix(0.866 0.5 -0.866 0.5 176 56)"><rect class="dt" x="7" y="7" width="126" height="126" rx="7"/></g><rect transform="matrix(0.866 -0.5 0 1 176 144)" class="fs" width="96" height="30"/><rect transform="matrix(0.866 0.5 0 1 92.8616 96)" class="f" width="96" height="30"/><rect transform="matrix(0.866 0.5 -0.866 0.5 176 48)" class="f t" width="96" height="96"/><g transform="matrix(0.866 0.5 0 1 92.8616 96)"><line class="dt" x1="5" y1="5" x2="91" y2="5"/><line class="dt" x1="5" y1="10" x2="91" y2="10"/><line class="dt" x1="5" y1="15" x2="91" y2="15"/><line class="dt" x1="5" y1="20" x2="91" y2="20"/><line class="dt" x1="5" y1="25" x2="91" y2="25"/></g><g transform="matrix(0.866 -0.5 0 1 176 144)"><line class="dt" x1="5" y1="5" x2="91" y2="5"/><line class="dt" x1="5" y1="10" x2="91" y2="10"/><line class="dt" x1="5" y1="15" x2="91" y2="15"/><line class="dt" x1="5" y1="20" x2="91" y2="20"/><line class="dt" x1="5" y1="25" x2="91" y2="25"/></g><g transform="matrix(0.866 0.5 0 1 92.8616 96)"><rect x="6" y="13" width="84" height="3.2" fill="#ff7426" fill-opacity="0.82"/></g><g transform="matrix(0.866 -0.5 0 1 176 144)"><rect x="6" y="13" width="84" height="3.2" fill="#ff7426" fill-opacity="0.52"/></g><g filter="url(#wd-bloom)"><g transform="matrix(0.866 0.5 -0.866 0.5 176 48)"><rect class="halo" x="-4" y="-4" width="104" height="104" rx="10"/></g></g><g filter="url(#wd-soft)"><g transform="matrix(0.866 0.5 -0.866 0.5 176 48)"><rect class="glon" x="8" y="8" width="80" height="80" rx="5"/><rect class="a" x="17" y="33" width="62" height="28" rx="3"/><text x="48" y="52" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" font-weight="700" fill="#131214">SHRD</text></g></g><rect transform="matrix(0.866 -0.5 0 1 330.1525 178.5)" class="fs" width="14" height="3.5"/><rect transform="matrix(0.866 0.5 0 1 318.0282 171.5)" class="f" width="14" height="3.5"/><rect transform="matrix(0.866 0.5 -0.866 0.5 330.1525 164.5)" class="f t" width="14" height="14"/><g id="wk0" class="L"><g filter="url(#wd-soft)"><rect transform="matrix(0.866 -0.5 0 1 330.1525 178.5)" class="f lit-s" width="14" height="3.5"/><rect transform="matrix(0.866 0.5 0 1 318.0282 171.5)" class="f lit-f" width="14" height="3.5"/><rect transform="matrix(0.866 0.5 -0.866 0.5 330.1525 164.5)" class="f lit-t" width="14" height="14"/></g></g><text x="348.21" y="182.2" class="lab">WVID</text><rect transform="matrix(0.866 -0.5 0 1 330.1525 202.5)" class="fs" width="14" height="3.5"/><rect transform="matrix(0.866 0.5 0 1 318.0282 195.5)" class="f" width="14" height="3.5"/><rect transform="matrix(0.866 0.5 -0.866 0.5 330.1525 188.5)" class="f t" width="14" height="14"/><g id="wk1" class="L"><g filter="url(#wd-soft)"><rect transform="matrix(0.866 -0.5 0 1 330.1525 202.5)" class="f lit-s" width="14" height="3.5"/><rect transform="matrix(0.866 0.5 0 1 318.0282 195.5)" class="f lit-f" width="14" height="3.5"/><rect transform="matrix(0.866 0.5 -0.866 0.5 330.1525 188.5)" class="f lit-t" width="14" height="14"/></g></g><text x="348.21" y="206.2" class="lab">Causal</text><rect transform="matrix(0.866 -0.5 0 1 330.1525 226.5)" class="fs" width="14" height="3.5"/><rect transform="matrix(0.866 0.5 0 1 318.0282 219.5)" class="f" width="14" height="3.5"/><rect transform="matrix(0.866 0.5 -0.866 0.5 330.1525 212.5)" class="f t" width="14" height="14"/><g id="wk2" class="L"><g filter="url(#wd-soft)"><rect transform="matrix(0.866 -0.5 0 1 330.1525 226.5)" class="f lit-s" width="14" height="3.5"/><rect transform="matrix(0.866 0.5 0 1 318.0282 219.5)" class="f lit-f" width="14" height="3.5"/><rect transform="matrix(0.866 0.5 -0.866 0.5 330.1525 212.5)" class="f lit-t" width="14" height="14"/></g></g><text x="348.21" y="230.2" class="lab">Overlay</text><rect transform="matrix(0.866 -0.5 0 1 330.1525 250.5)" class="fs" width="14" height="3.5"/><rect transform="matrix(0.866 0.5 0 1 318.0282 243.5)" class="f" width="14" height="3.5"/><rect transform="matrix(0.866 0.5 -0.866 0.5 330.1525 236.5)" class="f t" width="14" height="14"/><g id="wk3" class="L"><g filter="url(#wd-soft)"><rect transform="matrix(0.866 -0.5 0 1 330.1525 250.5)" class="f lit-s" width="14" height="3.5"/><rect transform="matrix(0.866 0.5 0 1 318.0282 243.5)" class="f lit-f" width="14" height="3.5"/><rect transform="matrix(0.866 0.5 -0.866 0.5 330.1525 236.5)" class="f lit-t" width="14" height="14"/></g></g><text x="348.21" y="254.2" class="lab">.wpack</text><rect transform="matrix(0.866 -0.5 0 1 330.1525 274.5)" class="fs" width="14" height="3.5"/><rect transform="matrix(0.866 0.5 0 1 318.0282 267.5)" class="f" width="14" height="3.5"/><rect transform="matrix(0.866 0.5 -0.866 0.5 330.1525 260.5)" class="f t" width="14" height="14"/><g id="wk4" class="L"><g filter="url(#wd-soft)"><rect transform="matrix(0.866 -0.5 0 1 330.1525 274.5)" class="f lit-s" width="14" height="3.5"/><rect transform="matrix(0.866 0.5 0 1 318.0282 267.5)" class="f lit-f" width="14" height="3.5"/><rect transform="matrix(0.866 0.5 -0.866 0.5 330.1525 260.5)" class="f lit-t" width="14" height="14"/></g></g><text x="348.21" y="278.2" class="lab">QA</text>
+  <text x="504" y="88" fill="#ff7426" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="600" letter-spacing="0.11em">OMENWORKS &#x00B7; SHARD v2 &#x00B7; APACHE-2.0</text>
+  <text x="502" y="160" fill="#f2f0ec" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="76" font-weight="700" letter-spacing="-1.6">W-SHARD</text>
+  <text x="505" y="204" fill="#a7a29d" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="20.5" font-weight="400">Sealed single-file trajectories for robotics, RL, and world models.</text>
+  <line x1="505" y1="230" x2="1216" y2="230" stroke="#29282b" stroke-width="1"/>
+  <text x="505" y="260" fill="#918c88" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5"><tspan fill="#ff7426" font-weight="600">0</tspan> Future Leaks  &#x00B7;  <tspan fill="#ff7426" font-weight="600">331&#x2013;420&#x00D7;</tspan> vs HDF5/NPZ  &#x00B7;  <tspan fill="#ff7426" font-weight="600">1,790&#x00D7;</tspan> CWSP Cache  &#x00B7;  <tspan fill="#ff7426" font-weight="600">Py / Go / TS</tspan></text>
 </svg>
