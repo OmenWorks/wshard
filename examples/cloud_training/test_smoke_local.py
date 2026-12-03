@@ -37,10 +37,26 @@ if str(CLOUD_ROOT) not in sys.path:
 
 
 def _cowrie_cli_cmd() -> List[str]:
-    """Locate the `cowrie` CLI binary (preferring same venv bin dir as sys.executable)."""
-    venv_bin = Path(sys.executable).resolve().parent / "cowrie"
-    if venv_bin.exists():
-        return [str(venv_bin)]
+    """Locate the native `cowrie` CLI binary (handling venv symlinks, wheel `_bin`, and ~/.local/bin)."""
+    candidates: List[Path] = [
+        Path(sys.executable).parent / "cowrie",
+    ]
+    try:
+        import cowrie as _cowrie
+
+        candidates.append(Path(_cowrie.__file__).resolve().parent / "_bin" / "cowrie")
+    except Exception:
+        pass
+    candidates.extend(
+        [
+            Path.home() / ".local" / "bin" / "cowrie",
+            Path(sys.executable).resolve().parent / "cowrie",
+            Path.home() / ".cargo" / "bin" / "cowrie",
+        ]
+    )
+    for cand in candidates:
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return [str(cand)]
     found = shutil.which("cowrie")
     if found:
         return [found]
@@ -205,9 +221,9 @@ def test_wshard_qa_overlay_and_cwsp_primitives() -> None:
         tamper_caught = False
         try:
             load_wshard(tampered_parent, overlays=[ov_p], verify_links=True)
-        except (OverlayLinkError, ValueError):
+        except OverlayLinkError:
             tamper_caught = True
-        assert tamper_caught, "1-byte tampered parent was NOT rejected by load_wshard(..., verify_links=True)!"
+        assert tamper_caught, "1-byte tampered parent was NOT rejected with OverlayLinkError!"
 
         # 3. Cowrie 16 KB CWSP StatePage round-trip + tamper rejection
         cwsp_dir = root / "cwsp"
@@ -219,13 +235,13 @@ def test_wshard_qa_overlay_and_cwsp_primitives() -> None:
             episode_identity_64=parent_id,
             ctx_tokens=T,
             array=arr,
-            runtime_id="wshard-smoke-test",
+            runtime_id="ws-smoke-v02",
         )
         arr_rt = load_episode_statepage(
             sp_path,
             expected_model_sha64=model_sha64,
             expected_episode_identity_64=parent_id,
-            expected_runtime_id="wshard-smoke-test",
+            expected_runtime_id="ws-smoke-v02",
             dtype=np.dtype(np.float32),
             shape=(T, 16),
         )
@@ -234,11 +250,110 @@ def test_wshard_qa_overlay_and_cwsp_primitives() -> None:
             sp_path,
             expected_model_sha64=model_sha64,
             expected_episode_identity_64=parent_id,
-            expected_runtime_id="wshard-smoke-test",
+            expected_runtime_id="ws-smoke-v02",
         )
         assert probe.get("payload_tamper_rejected") is True, f"CWSP payload tamper not rejected: {probe}"
         assert probe.get("identity_mismatch_rejected") is True, f"CWSP identity mismatch not rejected: {probe}"
     print("[smoke] PASS primitives (wshard qa + overlay verify/tamper + CWSP verify/tamper)")
+
+
+def test_wpack_window_dataset_and_h100_script_hygiene() -> None:
+    """Verify WPackWindowDataset (bare camera align_to + lane isolation) and run_all_h100.sh stdout hygiene."""
+    from wshard import (
+        Channel,
+        CompressionType,
+        DType,
+        Episode,
+        TimebaseSpec,
+        TimebaseType,
+        pack_wshards,
+        save_wshard,
+    )
+    from wshard.video import encode_video_channel
+
+    from common.wpack_dataset import WPackWindowDataset
+
+    # 1. WPackWindowDataset: lane isolation + bare camera-name align_to
+    with tempfile.TemporaryDirectory(prefix="wpack_ds_smoke_") as td:
+        root = Path(td)
+        T = 16
+        ts = np.arange(T, dtype=np.int64) * np.int64(100_000_000)
+        arm_ts = ts - np.int64(5_000_000)
+        frames = np.zeros((T, 32, 32, 3), dtype=np.uint8)
+        for t in range(T):
+            frames[t, :, :, 0] = np.uint8((t * 15) % 250)
+        ep = Episode(
+            id="ds_ep_0",
+            env_id="smoke-ds",
+            length=T,
+            timebase=TimebaseSpec(type=TimebaseType.TIMESTAMPS_NS, tick_hz=10.0),
+            timestamps_ns=ts,
+            observations={
+                "cam": encode_video_channel("cam", frames, codec="h264", fps=10.0, gop_size=8, crf=23, timestamps_ns=ts),
+                "eef_left": Channel(
+                    name="eef_left",
+                    dtype=DType.FLOAT32,
+                    shape=[4],
+                    data=np.arange(T * 4, dtype=np.float32).reshape(T, 4),
+                    timestamps_ns=arm_ts,
+                ),
+            },
+            actions={
+                "ctrl": Channel(
+                    name="ctrl",
+                    dtype=DType.FLOAT32,
+                    shape=[4],
+                    data=np.ones((T, 4), dtype=np.float32),
+                )
+            },
+        )
+        ep_p = root / "ds_ep_0.wshard"
+        save_wshard(ep, ep_p, compression=CompressionType.ZSTD)
+        pack_p = root / "ds.wpack"
+        pack_wshards([ep_p], pack_p, verify=True)
+
+        ds = WPackWindowDataset(
+            pack_p,
+            cams=("cam",),
+            state_channels=("eef_left",),
+            action_channel="ctrl",
+            lanes=["signal", "time"],
+            obs_horizon=2,
+            pred_horizon=2,
+            align_to="cam",
+            align_policy="causal_nearest",
+        )
+        assert ds.action_allowed is False, "lanes=['signal','time'] MUST disable action_allowed"
+        assert len(ds) > 0, "Expected non-empty WPackWindowDataset"
+        sample = ds[0]
+        assert "action" not in sample, "Action lane leaked into lanes=['signal','time'] sample!"
+        assert "cam" in sample["frames"] and "eef_left" in sample["state"]
+        ds.handle.close()
+
+    # 2. Bash hygiene: run_all_h100.sh log() & setup_nvme_scratch() emit zero stdout pollution
+    script_p = CLOUD_ROOT / "run_all_h100.sh"
+    assert script_p.exists(), f"Missing {script_p}"
+    # Extract log() and setup_nvme_scratch() cleanly and run with mocked mountpoint/lsblk/HOME
+    bash_test = f"""
+set -euo pipefail
+eval "$(awk '/^log\\(\\)/,/^\\}}/' '{script_p}')"
+eval "$(awk '/^setup_nvme_scratch\\(\\)/,/^\\}}/' '{script_p}')"
+HOME="$(mktemp -d)"
+trap 'rm -rf "$HOME"' EXIT
+mountpoint() {{ return 1; }}
+lsblk() {{ return 0; }}
+findmnt() {{ return 1; }}
+out="$(setup_nvme_scratch)"
+printf '%s' "$out"
+"""
+    proc = subprocess.run(["bash", "-c", bash_test], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"setup_nvme_scratch bash test failed: {proc.stderr}"
+    lines = proc.stdout.splitlines()
+    assert len(lines) == 1, f"setup_nvme_scratch polluted stdout ({len(lines)} lines): {proc.stdout!r}"
+    assert lines[0].endswith("/wshard-nvme-scratch"), f"Unexpected stdout path: {lines[0]!r}"
+    assert "[" not in lines[0], f"Log timestamp leaked into stdout: {lines[0]!r}"
+    assert "No unmounted local NVMe found" in proc.stderr, f"Expected log message on stderr, got: {proc.stderr!r}"
+    print("[smoke] PASS WPackWindowDataset (align_to + lane isolation) & run_all_h100.sh stdout hygiene")
 
 
 def test_example_1_ac_jepa_smoke() -> None:
@@ -266,12 +381,17 @@ def test_example_2_flow_policy_smoke() -> None:
         rec_path = out_dir / "receipt_flow_policy.json"
         assert rec_path.exists(), f"Missing receipt: {rec_path}"
         rec = json.loads(rec_path.read_text())
+        assert rec.get("pipeline") == "flow-act", f"Unexpected pipeline name: {rec.get('pipeline')}"
+        assert rec["controls"].get("ep_cache_causally_aligned") is True
+        assert rec["controls"].get("clock_scalars_excluded") is True
         gates = rec.get("gates", {})
         assert gates.get("G0.1_wpack_integrity") is True, f"G0.1 failed: {gates}"
+        assert gates.get("G0.2_qa_gate") is True, f"G0.2 failed: {gates}"
         assert gates.get("G0.3_overlay_link_integrity") is True, f"G0.3 failed: {gates}"
         assert gates.get("G0.4_cowrie_evidence_verify") is True, f"G0.4 failed: {gates}"
         assert gates.get("E2.G1_causal_align_zero_leaks") is True, f"E2.G1 failed: {gates}"
         assert gates.get("E2.G2_cowr_norm_and_cap_v2") is True, f"E2.G2 failed: {gates}"
+        assert gates.get("E2.G4_ablations_complete") is True, f"E2.G4 failed: {gates}"
         art = rec["artifacts"]
         _verify_cwrf_via_cli(
             Path(art["cwrf_bundle"]),
@@ -290,9 +410,13 @@ def test_example_3_vq_lam_smoke() -> None:
         rec = json.loads(rec_path.read_text())
         gates = rec.get("gates", {})
         assert gates.get("G0.1_wpack_integrity") is True, f"G0.1 failed: {gates}"
+        assert gates.get("G0.2_qa_gate") is True, f"G0.2 failed: {gates}"
         assert gates.get("G0.3_overlay_link_integrity") is True, f"G0.3 failed: {gates}"
         assert gates.get("G0.4_cowrie_evidence_verify") is True, f"G0.4 failed: {gates}"
         assert gates.get("E3.G1_lane_isolation_and_taint") is True, f"E3.G1 failed: {gates}"
+        assert gates.get("E3.G4_dcvlm_3arm_complete") is True, f"E3.G4 failed: {gates}"
+        assert gates.get("E3.G6_overlay_roundtrip_and_dedup") is True, f"E3.G6 failed: {gates}"
+        assert rec["dataset"]["tiktok_quarantined"] >= 2, f"Expected >=2 quarantined smoke clips: {rec['dataset']}"
         assert rec["controls"]["tiktok_taint_verified"] is True
         assert rec["controls"]["lane_isolation_clean"] is True
         art = rec["artifacts"]
@@ -307,6 +431,7 @@ def main() -> int:
     t0 = time.perf_counter()
     tests = [
         test_wshard_qa_overlay_and_cwsp_primitives,
+        test_wpack_window_dataset_and_h100_script_hygiene,
         test_example_1_ac_jepa_smoke,
         test_example_2_flow_policy_smoke,
         test_example_3_vq_lam_smoke,

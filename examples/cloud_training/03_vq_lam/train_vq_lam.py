@@ -105,7 +105,7 @@ from common.wshard_cowrie_bridge import (
 
 PREREG_DEFAULT_PATH = _CLOUD_ROOT / "PREREGISTERED_TRAINING.md"
 UNSUPERVISED_LANES = ["signal", "time"]
-RUNTIME_ID_CWSP = "wshard-vq-lam-v02"
+RUNTIME_ID_CWSP = "ws-vq-lam-v02"
 
 
 def _seed_everything(seed: int) -> None:
@@ -117,15 +117,23 @@ def _seed_everything(seed: int) -> None:
 
 
 def _extract_ci_bounds(ci: Dict[str, Any]) -> Tuple[float, float, float]:
+    """Strictly extract (point, low, high) from paired_bootstrap_ci; fail closed if bounds missing."""
     point = float(
         ci.get("mean", ci.get("point", ci.get("estimate", ci.get("median", 0.0))))
     )
-    for lo_k, hi_k in (("ci_low", "ci_high"), ("low", "high"), ("lo", "hi"), ("lower", "upper"), ("p05", "p95")):
+    for lo_k, hi_k in (
+        ("ci_lo", "ci_hi"),
+        ("ci_low", "ci_high"),
+        ("low", "high"),
+        ("lo", "hi"),
+        ("lower", "upper"),
+        ("p05", "p95"),
+    ):
         if lo_k in ci and hi_k in ci:
             return point, float(ci[lo_k]), float(ci[hi_k])
     if "ci90" in ci and isinstance(ci["ci90"], (list, tuple)) and len(ci["ci90"]) == 2:
         return point, float(ci["ci90"][0]), float(ci["ci90"][1])
-    return point, point, point
+    raise KeyError(f"Missing CI bounds in {list(ci.keys())}")
 
 
 def _model_param_sha64(model: nn.Module) -> str:
@@ -160,7 +168,7 @@ def build_smoke_tiktok_and_droid(
     dr_dir.mkdir(exist_ok=True)
 
     rng = np.random.default_rng(2026)
-    H_img, W_img = 64, 64
+    H_img, W_img = 96, 96
 
     # 1. Synthetic TikTok videos (10 FPS, 5.0 seconds = 50 frames, 2-3 clear shot cuts per video)
     tt_paths: List[Path] = []
@@ -190,15 +198,17 @@ def build_smoke_tiktok_and_droid(
             shot_bounds = [(0, cut1), (cut1, cut2), (cut2, T_tiktok)]
             p_order = rng.permutation(len(palettes))
             for s_idx, (s0, s1) in enumerate(shot_bounds):
-                bg = palettes[p_order[s_idx]]
+                bg = palettes[p_order[s_idx]].astype(np.int16)
+                shot_tex = rng.integers(-22, 23, size=(H_img, W_img, 3), dtype=np.int16)
                 vx = float(rng.choice([-3.0, -1.5, 1.5, 3.0]))
                 vy = float(rng.choice([-2.5, 0.0, 2.5]))
-                x0, y0 = 32.0, 32.0
+                x0, y0 = 48.0, 48.0
                 for t in range(s0, s1):
-                    frames[t] = bg
+                    grain = rng.integers(-10, 11, size=(H_img, W_img, 3), dtype=np.int16)
+                    frames[t] = np.clip(bg[None, None, :] + shot_tex + grain, 0, 255).astype(np.uint8)
                     cx = int(np.clip(x0 + vx * (t - s0), 8, W_img - 9))
                     cy = int(np.clip(y0 + vy * (t - s0), 8, H_img - 9))
-                    frames[t, cy - 6 : cy + 6, cx - 6 : cx + 6] = 255 - bg
+                    frames[t, cy - 6 : cy + 6, cx - 6 : cx + 6] = 255 - palettes[p_order[s_idx]]
                     # Subtle background motion gradient
                     frames[t, :6, :, :] = np.uint8((t * 17 + s_idx * 50) % 255)
 
@@ -255,13 +265,16 @@ def build_smoke_tiktok_and_droid(
             cur = np.clip(cur + vel, -1.0, 1.0)
 
         frames = np.zeros((T_droid, H_img, W_img, 3), dtype=np.uint8)
-        frames[:, :, :, :] = np.array([35, 45, 60], dtype=np.uint8)
+        scene_tex = rng.integers(-20, 21, size=(H_img, W_img, 3), dtype=np.int16)
+        base_dr = np.array([35, 45, 60], dtype=np.int16)
         for t in range(T_droid):
+            grain = rng.integers(-10, 11, size=(H_img, W_img, 3), dtype=np.int16)
+            frames[t] = np.clip(base_dr[None, None, :] + scene_tex + grain, 0, 255).astype(np.uint8)
             # End-effector blob driven by joints 0..3 & gripper color by joint 7
-            cx = int(np.clip(32 + 22 * pos[t, 0], 8, W_img - 9))
-            cy = int(np.clip(32 + 22 * pos[t, 1], 8, H_img - 9))
-            c2x = int(np.clip(32 + 20 * pos[t, 2], 6, W_img - 7))
-            c2y = int(np.clip(32 + 20 * pos[t, 3], 6, H_img - 7))
+            cx = int(np.clip(48 + 32 * pos[t, 0], 8, W_img - 9))
+            cy = int(np.clip(48 + 32 * pos[t, 1], 8, H_img - 9))
+            c2x = int(np.clip(48 + 28 * pos[t, 2], 6, W_img - 7))
+            c2y = int(np.clip(48 + 28 * pos[t, 3], 6, H_img - 7))
             grip_c = int(np.clip(128 + 110 * pos[t, 7], 20, 240))
             frames[t, cy - 6 : cy + 6, cx - 6 : cx + 6] = np.array([230, grip_c, 50], dtype=np.uint8)
             frames[t, c2y - 4 : c2y + 4, c2x - 4 : c2x + 4] = np.array([60, 210, 220], dtype=np.uint8)
@@ -322,10 +335,27 @@ class SmokeFeatureEncoder(nn.Module):
         return self.net(x)
 
 
+class _HFDinoV2Wrapper(nn.Module):
+    """Thin wrapper around HuggingFace transformers facebook/dinov2-small returning CLS features."""
+
+    def __init__(self, model: nn.Module) -> None:
+        super().__init__()
+        self.model = model
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        out = self.model(pixel_values=x)
+        return out.last_hidden_state[:, 0, :]
+
+
 def load_frozen_vision_encoder(
     backbone_name: str, smoke: bool, device: torch.device
 ) -> Tuple[nn.Module, int, int, str, str]:
-    """Returns (frozen_model, feat_dim, img_size, tag, model_sha64)."""
+    """Returns (frozen_model, feat_dim, img_size, tag, model_sha64).
+
+    In non-smoke mode, loads pretrained DINOv2-ViT-S/14 ONCE with `dynamic_img_size=True`
+    (`timm` -> `torch.hub` -> `transformers` `facebook/dinov2-small`), failing closed with
+    `RuntimeError` if pretrained weights cannot be loaded (never silent ResNet/random CNN fallback).
+    """
     if smoke:
         _seed_everything(999)
         m = SmokeFeatureEncoder(out_dim=64).to(device).eval()
@@ -333,45 +363,63 @@ def load_frozen_vision_encoder(
             p.requires_grad_(False)
         return m, 64, 64, "smoke_cnn_64", _model_param_sha64(m)
 
-    candidates = [
-        backbone_name,
-        "vit_small_patch14_dinov2.lvd142m",
-        "vit_small_patch14_dinov2",
-        "resnet18",
-    ]
+    errors: List[str] = []
+    candidates = list(
+        dict.fromkeys(
+            [
+                backbone_name,
+                "vit_small_patch14_dinov2.lvd142m",
+                "vit_small_patch14_dinov2",
+            ]
+        )
+    )
+    # 1. timm (single instantiation with dynamic_img_size=True)
     try:
         import timm
 
         for cand in candidates:
             try:
-                m = timm.create_model(cand, pretrained=True, num_classes=0)
+                m = timm.create_model(
+                    cand, pretrained=True, num_classes=0, dynamic_img_size=True
+                )
                 m = m.to(device).eval()
                 for p in m.parameters():
                     p.requires_grad_(False)
-                img_sz = 518 if "dinov2" in cand else 224
-                # DINOv2 ViT-S/14 accepts dynamic_img_size or 224 if configured
-                if "dinov2" in cand:
-                    try:
-                        m = timm.create_model(
-                            cand, pretrained=True, num_classes=0, img_size=224
-                        ).to(device).eval()
-                        for p in m.parameters():
-                            p.requires_grad_(False)
-                        img_sz = 224
-                    except Exception:
-                        img_sz = 518
                 feat_dim = int(m.num_features)
-                return m, feat_dim, img_sz, f"timm:{cand}", _model_param_sha64(m)
-            except Exception:
-                continue
-    except Exception:
-        pass
+                return m, feat_dim, 224, f"timm:{cand}", _model_param_sha64(m)
+            except Exception as exc:
+                errors.append(f"timm({cand}): {exc}")
+    except Exception as exc:
+        errors.append(f"timm import: {exc}")
 
-    _seed_everything(999)
-    m = SmokeFeatureEncoder(out_dim=128).to(device).eval()
-    for p in m.parameters():
-        p.requires_grad_(False)
-    return m, 128, 64, "fallback_cnn_128", _model_param_sha64(m)
+    # 2. torch.hub facebookresearch/dinov2
+    try:
+        m = torch.hub.load("facebookresearch/dinov2", "dinov2_vits14", pretrained=True)
+        m = m.to(device).eval()
+        for p in m.parameters():
+            p.requires_grad_(False)
+        feat_dim = int(getattr(m, "embed_dim", getattr(m, "num_features", 384)))
+        return m, feat_dim, 224, "torch.hub:dinov2_vits14", _model_param_sha64(m)
+    except Exception as exc:
+        errors.append(f"torch.hub(dinov2_vits14): {exc}")
+
+    # 3. HuggingFace transformers facebook/dinov2-small
+    try:
+        from transformers import AutoModel
+
+        hf_model = AutoModel.from_pretrained("facebook/dinov2-small")
+        m = _HFDinoV2Wrapper(hf_model).to(device).eval()
+        for p in m.parameters():
+            p.requires_grad_(False)
+        feat_dim = int(getattr(hf_model.config, "hidden_size", 384))
+        return m, feat_dim, 224, "transformers:facebook/dinov2-small", _model_param_sha64(m)
+    except Exception as exc:
+        errors.append(f"transformers(facebook/dinov2-small): {exc}")
+
+    raise RuntimeError(
+        f"Failed to load pretrained DINOv2 backbone {backbone_name!r} (fail-closed, no random fallback): "
+        + "; ".join(errors)
+    )
 
 
 def _compute_hsv_ssim_shot_cuts(frames_u8: np.ndarray, fps: float) -> List[float]:
@@ -570,6 +618,11 @@ def extract_and_cache_cwsp_features(
         if first_cwsp_info is None:
             first_cwsp_info = (cwsp_path, ep_ident64)
 
+        rel_ts_ns: Optional[np.ndarray] = None
+        if ep.timestamps_ns is not None and len(ep.timestamps_ns) >= T:
+            raw_ts = np.asarray(ep.timestamps_ns[:T], dtype=np.int64)
+            rel_ts_ns = raw_ts - raw_ts[0]
+
         records[ep_id] = {
             "feats": feats,
             "T": T,
@@ -580,6 +633,7 @@ def extract_and_cache_cwsp_features(
             "is_ai_generated": is_ai_gen,
             "provenance_source": prov_src,
             "gt_shot_times_s": gt_shot_times,
+            "rel_timestamps_ns": rel_ts_ns,
         }
 
         if (idx_ep + 1) % 200 == 0 or (idx_ep + 1) == len(ep_ids):
@@ -1334,12 +1388,22 @@ def emit_and_verify_lam_overlays(
 
             _, cut_frames = detect_shot_boundaries_from_latents(eq_np, ent_np, fps=fps)
             bounds = [0] + [c for c in cut_frames if 0 < c < T] + [T]
-            # Segment timestamps MUST be relative ns within [-2^53+1, 2^53-1] per W-SHARD spec!
+            # Anchor segment timestamps to actual rebased ep.timestamps_ns for VFR clips
+            # (strictly relative ns within [-2^53+1, 2^53-1] per W-SHARD spec)
+            rel_ts_ns = rec.get("rel_timestamps_ns")
+            use_rel_ts = rel_ts_ns is not None and len(rel_ts_ns) >= T
             segments: List[EventSegment] = []
             for s_i in range(len(bounds) - 1):
                 a_f, b_f = bounds[s_i], bounds[s_i + 1]
-                start_ns = int(a_f * dt_ns)
-                end_ns = int(max(b_f * dt_ns, start_ns + 1))
+                if use_rel_ts:
+                    start_ns = int(rel_ts_ns[min(a_f, T - 1)])
+                    if b_f < T:
+                        end_ns = int(max(int(rel_ts_ns[b_f]), start_ns + 1))
+                    else:
+                        end_ns = int(max(int(rel_ts_ns[T - 1]) + dt_ns, start_ns + 1))
+                else:
+                    start_ns = int(a_f * dt_ns)
+                    end_ns = int(max(b_f * dt_ns, start_ns + 1))
                 top_code = int(np.bincount(q_full[a_f:b_f]).argmax()) if b_f > a_f else 0
                 segments.append(
                     EventSegment(
@@ -1351,14 +1415,17 @@ def emit_and_verify_lam_overlays(
                 )
 
             ov_ep = Episode(id=ep_id, env_id=f"vq-lam-{domain_tag}", length=T)
+            # Compact FLOAT16 projection (ov_dim<=32) keeps overlay <= 0.06x base TikTok .wshard
+            # while codebook_indices + vq_lam_arm_c.pt preserve full 128D embeddings losslessly.
+            ov_dim = min(32, model.code_dim)
             set_latent_actions(
                 ov_ep,
                 "vq_lam_v1",
                 embeddings=Channel(
                     name="omen/latent_action/vq_lam_v1",
-                    dtype=DType.FLOAT32,
-                    shape=[model.code_dim],
-                    data=eq_full,
+                    dtype=DType.FLOAT16,
+                    shape=[ov_dim],
+                    data=eq_full[:, :ov_dim].astype(np.float16),
                 ),
                 codebook_indices=Channel(
                     name="omen/latent_action_codebook/vq_lam_v1",
@@ -1378,9 +1445,9 @@ def emit_and_verify_lam_overlays(
                 "vq_lam_v1": {
                     "entropy": Channel(
                         name="uncert/latent_action/vq_lam_v1/entropy",
-                        dtype=DType.FLOAT32,
+                        dtype=DType.FLOAT16,
                         shape=[],
-                        data=ent_full,
+                        data=ent_full.astype(np.float16),
                     )
                 }
             }
@@ -1426,7 +1493,7 @@ def emit_and_verify_lam_overlays(
                 try:
                     load_wshard(tampered_base, overlays=[ov_path], verify_links=True)
                     tamper_rejected = False
-                except (OverlayLinkError, ValueError):
+                except OverlayLinkError:
                     tamper_rejected = True
 
             ov_records.append(
@@ -1474,6 +1541,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--tiktok-qa-json", type=Path, default=None)
     p.add_argument("--tiktok-quarantine-json", type=Path, default=None)
     p.add_argument("--droid-pack", type=Path, default=None)
+    p.add_argument("--droid-quarantine-json", type=Path, default=None)
     p.add_argument("--out-dir", type=Path, default=Path("out_vq_lam"))
     p.add_argument("--statepage-dir", type=Path, default=None)
     p.add_argument("--steps", type=int, default=2500, help="Matched steps across all 3 DCVLM arms + controls")
@@ -1558,24 +1626,37 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if not args.smoke and args.max_droid_eps > 0:
         dr_all_ids = dr_all_ids[: args.max_droid_eps]
 
-    # Parse TikTok quarantine JSON (G0.2)
-    tt_quarantined: set[str] = set()
-    qa_cid_hex = ""
-    if tiktok_quar_path is not None and Path(tiktok_quar_path).exists():
-        qdoc = json.loads(Path(tiktok_quar_path).read_text())
-        for item in qdoc.get("quarantined", qdoc.get("episodes", [])):
+    # Parse TikTok & DROID quarantine JSONs (G0.2)
+    def _parse_quarantine(qpath: Optional[Path]) -> Tuple[set[str], str, bool]:
+        q_ids: set[str] = set()
+        q_cid = ""
+        if qpath is None or not Path(qpath).exists():
+            return q_ids, q_cid, False
+        qdoc = json.loads(Path(qpath).read_text())
+        for item in qdoc.get("entries", qdoc.get("quarantined", qdoc.get("episodes", []))):
             if isinstance(item, str):
-                tt_quarantined.add(item)
+                q_ids.add(item)
             elif isinstance(item, dict) and "episode_id" in item:
-                tt_quarantined.add(str(item["episode_id"]))
+                q_ids.add(str(item["episode_id"]))
         qframe = cowrie.encode_json(
             qdoc, authority=cowrie.AUTH_VERIFIED_TOOL, epistemic=cowrie.EPI_OBSERVED
         )
-        qa_cid_hex = cowrie.verify_frame(qframe)["cid"].hex()
+        q_cid = cowrie.verify_frame(qframe)["cid"].hex()
+        return q_ids, q_cid, True
+
+    tt_quarantined, qa_cid_hex, tt_qa_loaded = _parse_quarantine(tiktok_quar_path)
+    dr_quarantined, dr_qa_cid_hex, dr_qa_loaded = _parse_quarantine(args.droid_quarantine_json)
+
+    # Exclude quarantined DROID episodes from Arm C training & linear probe (G0.2)
+    dr_usable_ids = [e for e in dr_all_ids if e not in dr_quarantined]
+    if len(dr_usable_ids) < 2:
+        raise RuntimeError(
+            f"G0.2 DROID quarantine left too few usable episodes ({len(dr_usable_ids)}/{len(dr_all_ids)})"
+        )
 
     # Deterministic episode-level splits (zero leakage)
     tt_train_raw, tt_val_all = deterministic_episode_split(tt_all_ids, val_frac=0.10)
-    dr_train_ids, dr_val_ids = deterministic_episode_split(dr_all_ids, val_frac=0.20)
+    dr_train_ids, dr_val_ids = deterministic_episode_split(dr_usable_ids, val_frac=0.20)
 
     # Load frozen visual backbone (DINOv2-ViT-S/14 on H100, tiny CNN in --smoke)
     encoder, feat_dim, img_size, backbone_tag, backbone_sha64 = load_frozen_vision_encoder(
@@ -1709,13 +1790,27 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     tt_train_arm_a = [e for e in tt_train_raw if e in tt_records]
     tt_train_arm_b = [e for e in tt_train_raw if e in tt_records and e not in tt_excluded]
     if len(tt_train_arm_b) < 2:
-        tt_train_arm_b = list(tt_train_arm_a)
+        raise RuntimeError(
+            f"G0.2 TikTok quarantine left too few clean Arm B episodes ({len(tt_train_arm_b)}/{len(tt_train_arm_a)}); "
+            "refusing to silently re-admit quarantined episodes."
+        )
     tt_val_clean = [e for e in tt_val_all if e in tt_records and e not in tt_excluded]
     if len(tt_val_clean) < 1:
-        tt_val_clean = [e for e in tt_val_all if e in tt_records]
+        raise RuntimeError(
+            f"G0.2 TikTok quarantine left 0 clean val episodes ({len(tt_val_clean)}/{len(tt_val_all)})"
+        )
 
-    dr_train_avail = [e for e in dr_train_ids if e in dr_records]
-    dr_val_avail = [e for e in dr_val_ids if e in dr_records]
+    dr_train_avail = [e for e in dr_train_ids if e in dr_records and e not in dr_quarantined]
+    dr_val_avail = [e for e in dr_val_ids if e in dr_records and e not in dr_quarantined]
+
+    gate_G0_2_pass = bool(
+        tt_qa_loaded
+        and all(e not in tt_quarantined for e in tt_train_arm_b)
+        and all(e not in tt_quarantined for e in tt_val_clean)
+        and all(e not in dr_quarantined for e in dr_train_avail)
+        and all(e not in dr_quarantined for e in dr_val_avail)
+        and (args.droid_quarantine_json is None or dr_qa_loaded)
+    )
 
     # Train-only feature normalization (computed from Arm B curated TikTok train set)
     tr_stack = np.concatenate([tt_records[e]["feats"] for e in tt_train_arm_b], axis=0)
@@ -1828,6 +1923,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "arm_a": m_arm_a.state_dict(),
             "arm_b": m_arm_b.state_dict(),
             "arm_c": m_arm_c.state_dict(),
+            "feat_mean": feat_mean,
+            "feat_std": feat_std,
             "config": run_config,
         },
         ckpt_path,
@@ -1985,8 +2082,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             mode="diff",
         )
     else:
-        ci_shot_vs_unif = {"mean": shot_eval["f1_model_mean"] - shot_eval["f1_uniform_mean"], "ci_low": 0.0, "ci_high": 0.0}
-        ci_shot_vs_rand = {"mean": shot_eval["f1_model_mean"] - shot_eval["f1_random_mean"], "ci_low": 0.0, "ci_high": 0.0}
+        ci_shot_vs_unif = {"mean": shot_eval["f1_model_mean"] - shot_eval["f1_uniform_mean"], "ci_lo": 0.0, "ci_hi": 0.0}
+        ci_shot_vs_rand = {"mean": shot_eval["f1_model_mean"] - shot_eval["f1_random_mean"], "ci_lo": 0.0, "ci_hi": 0.0}
 
     # 5. Derived Overlays (10 held-out TikTok + 5 held-out DROID) & Synthetic Provenance (E3.G6)
     tt_ov_ids = tt_val_clean[: min(overlay_tt_n, len(tt_val_clean))]
@@ -2070,10 +2167,58 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         and fdm_eval["arm_c_curated_plus_droid"]["active_codes"] >= (num_codes // 2)
         and fdm_eval["arm_c_curated_plus_droid"]["perplexity"] >= 16.0
     )
-    gate_E3_G3 = bool(
-        (b_noact_ub < 0.0 and b_rand_ub < 0.0) or (c_noact_ub < 0.0 and c_rand_ub < 0.0)
+    arm_b_beats_controls = bool(
+        math.isfinite(b_noact_ub) and math.isfinite(b_rand_ub) and b_noact_ub < 0.0 and b_rand_ub < 0.0
     )
-    gate_E3_G5 = bool(shot_unif_lb > 0.0 and shot_rand_lb > 0.0)
+    arm_c_beats_controls = bool(
+        math.isfinite(c_noact_ub) and math.isfinite(c_rand_ub) and c_noact_ub < 0.0 and c_rand_ub < 0.0
+    )
+    gate_E3_G3 = bool(arm_b_beats_controls and arm_c_beats_controls)
+    gate_E3_G5 = bool(
+        math.isfinite(shot_unif_lb) and math.isfinite(shot_rand_lb) and shot_unif_lb > 0.0 and shot_rand_lb > 0.0
+    )
+
+    # Explicit E3.G4 check across all 3 DCVLM arms + DROID linear probe + paired 90% CIs
+    def _ci_finite(ci: Dict[str, Any]) -> bool:
+        try:
+            pt, lo, hi = _extract_ci_bounds(ci)
+            return math.isfinite(pt) and math.isfinite(lo) and math.isfinite(hi)
+        except Exception:
+            return False
+
+    dcvlm_arms = ("arm_a_raw_tiktok", "arm_b_curated_tiktok", "arm_c_curated_plus_droid")
+    dcvlm_arms_ok = all(
+        arm in train_logs
+        and int(train_logs[arm].get("steps", 0)) == steps
+        and arm in fdm_eval
+        and math.isfinite(float(fdm_eval[arm].get("mse_mean", float("nan"))))
+        and math.isfinite(float(fdm_eval[arm].get("cos_mean", float("nan"))))
+        and len(fdm_eval[arm].get("ep_mse", [])) > 0
+        for arm in dcvlm_arms
+    )
+    probe_required_keys = (*dcvlm_arms, "visual_only", "ctrl_random_codebook")
+    droid_probe_ok = (
+        "error" not in droid_probe
+        and all(
+            k in droid_probe
+            and isinstance(droid_probe[k], dict)
+            and math.isfinite(float(droid_probe[k].get("r2_global", float("nan"))))
+            and math.isfinite(float(droid_probe[k].get("mse_global", float("nan"))))
+            for k in probe_required_keys
+        )
+    )
+    probe_ci_required = (
+        "arm_c_vs_arm_b_r2_diff",
+        "arm_c_vs_arm_a_r2_diff",
+        "arm_c_vs_random_r2_diff",
+        "arm_c_vs_visual_only_r2_diff",
+    )
+    dcvlm_cis_ok = (
+        _ci_finite(ci_b_vs_a_fdm)
+        and _ci_finite(ci_c_vs_b_fdm)
+        and all(k in probe_ci and _ci_finite(probe_ci[k]) for k in probe_ci_required)
+    )
+    gate_E3_G4 = bool(dcvlm_arms_ok and droid_probe_ok and dcvlm_cis_ok)
 
     total_ov_bytes = ov_tiktok["overlay_bytes"] + ov_droid["overlay_bytes"]
     total_base_bytes = ov_tiktok["full_copy_bytes"] + ov_droid["full_copy_bytes"]
@@ -2142,6 +2287,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "droid_hf_sha": "71da9dcba338f53889907ac5762a2ebc6c2e55ff" if not args.smoke else "synthetic-smoke",
             "droid_pack_path": str(droid_pack),
             "droid_pack_identity": dr_pack_identity,
+            "droid_quarantined": len(dr_quarantined),
+            "droid_qa_cid": dr_qa_cid_hex,
             "droid_train": len(dr_train_avail),
             "droid_val": len(dr_val_avail),
         },
@@ -2151,6 +2298,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "tiktok_authority_hex": hex(tiktok_meta_auth),
             "tiktok_taint_verified": tiktok_taint_verified,
             "synth_epistemic_verified": synth_epistemic_verified,
+            "arm_b_beats_controls": arm_b_beats_controls,
+            "arm_c_beats_controls": arm_c_beats_controls,
             "cwsp_tiktok": tt_cwsp_stats,
             "cwsp_droid": dr_cwsp_stats,
             "tamper_fail_closed": {
@@ -2187,12 +2336,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         },
         "gates": {
             "G0.1_wpack_integrity": bool(len(tt_verify_errs) == 0 and len(dr_verify_errs) == 0),
+            "G0.2_qa_gate": gate_G0_2_pass,
             "G0.3_overlay_link_integrity": all_ov_verified,
             "G0.4_cowrie_evidence_verify": bool(cwrf_report.get("verify_cli_ok", False) and cwrf_report.get("tamper_rejected", False)),
             "E3.G1_lane_isolation_and_taint": gate_E3_G1,
             "E3.G2_codebook_health": gate_E3_G2,
             "E3.G3_beats_noact_and_random": gate_E3_G3,
-            "E3.G4_dcvlm_3arm_complete": True,
+            "E3.G4_dcvlm_3arm_complete": gate_E3_G4,
             "E3.G5_shot_boundary_beats_baselines": gate_E3_G5,
             "E3.G6_overlay_roundtrip_and_dedup": gate_E3_G6,
         },
@@ -2231,6 +2381,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         f"receipt={receipt_path}",
         flush=True,
     )
+    class1_gates = (
+        "G0.1_wpack_integrity",
+        "G0.2_qa_gate",
+        "G0.3_overlay_link_integrity",
+        "G0.4_cowrie_evidence_verify",
+        "E3.G1_lane_isolation_and_taint",
+        "E3.G6_overlay_roundtrip_and_dedup",
+    )
+    gates_dict = receipt["gates"]
+    failed_class1 = [g for g in class1_gates if not gates_dict.get(g, False)]
+    if failed_class1:
+        print(f"[vq-lam] FAIL-CLOSED: Class 1 gates failed: {failed_class1}", file=sys.stderr, flush=True)
+        return 1
     return 0
 
 
