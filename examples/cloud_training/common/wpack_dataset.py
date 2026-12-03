@@ -254,8 +254,10 @@ class WPackWindowDataset(Dataset):
 
         if self.align_policy is not None and (ep.observations or ep.actions):
             target = self.align_to or "episode"
-            # If align_to names an unloaded video channel, align to episode's hardware timeline
-            if target.startswith("signal/") and target[len("signal/") :] not in ep.observations:
+            # If align_to names an unloaded video channel (bare or signal/-prefixed), align to episode's hardware timeline
+            if target in self.cams or (
+                target.startswith("signal/") and target[7:] not in ep.observations
+            ):
                 target = "episode"
             ep = ep.align(to=target, policy=self.align_policy, fill_value=0.0)
 

@@ -84,10 +84,22 @@ def json_sanitize(obj: Any) -> Any:
 
 def _find_cowrie_cli() -> Optional[str]:
     """Locate the native `cowrie` v1.3.1 CLI binary."""
+    priority_candidates: List[Path] = [
+        Path(sys.executable).parent / "cowrie",
+    ]
+    cowrie_file = getattr(cowrie, "__file__", None)
+    if cowrie_file:
+        priority_candidates.append(Path(cowrie_file).resolve().parent / "_bin" / "cowrie")
+    priority_candidates.append(Path.home() / ".local" / "bin" / "cowrie")
+    for p in priority_candidates:
+        if p.is_file() and os.access(p, os.X_OK):
+            return str(p)
+
     found = shutil.which("cowrie")
     if found:
         return found
-    candidates = [
+
+    fallback_candidates = [
         Path(sys.executable).resolve().parent / "cowrie",
         Path(os.environ.get("CARGO_TARGET_DIR", "/tmp/cowrie-cargo-target")) / "release" / "cowrie",
         Path("/tmp/cowrie-v131-clean-bin/release/cowrie"),
@@ -96,7 +108,7 @@ def _find_cowrie_cli() -> Optional[str]:
         Path("/home/omen/cowrie/target/release/cowrie"),
         Path.home() / ".cargo" / "bin" / "cowrie",
     ]
-    for p in candidates:
+    for p in fallback_candidates:
         if p.is_file() and os.access(p, os.X_OK):
             return str(p)
     return None
@@ -534,6 +546,21 @@ def save_episode_statepage(
 
     cdir = Path(cache_dir)
     cdir.mkdir(parents=True, exist_ok=True)
+    if os.environ.get("COWRIE_REFUSE_OVERLAYFS", "1") != "0":
+        detect_fs = None
+        try:
+            from cowrie import profiles as _cowrie_profiles
+
+            detect_fs = getattr(_cowrie_profiles, "detect_filesystem_type", None)
+        except Exception:
+            detect_fs = getattr(getattr(cowrie, "profiles", None), "detect_filesystem_type", None)
+        if callable(detect_fs):
+            fs_type = str(detect_fs(cdir)).strip().lower()
+            if fs_type in ("overlay", "overlayfs"):
+                raise RuntimeError(
+                    f"Refusing to write Cowrie CWSP StatePage on {fs_type!r} filesystem ({cdir}); "
+                    "use local NVMe/ext4/tmpfs or set COWRIE_REFUSE_OVERLAYFS=0"
+                )
     out_path = cdir / f"{ep_sha}.state.cowrie"
 
     arr_c = np.ascontiguousarray(array)

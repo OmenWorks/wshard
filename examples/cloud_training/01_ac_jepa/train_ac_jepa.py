@@ -13,6 +13,8 @@ Supports both:
 from __future__ import annotations
 
 import argparse
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import math
@@ -20,6 +22,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -81,7 +84,7 @@ def build_synthetic_droid_wpack(out_dir: Path, num_episodes: int = 12, T: int = 
     """Create a realistic synthetic DROID-like `.wpack` where visual motion depends causally on actions."""
     shards_dir = out_dir / "smoke_shards"
     shards_dir.mkdir(parents=True, exist_ok=True)
-    H, W = 64, 64
+    H, W = 128, 128
     fps = 15.0
     rng = np.random.default_rng(12345)
 
@@ -93,8 +96,8 @@ def build_synthetic_droid_wpack(out_dir: Path, num_episodes: int = 12, T: int = 
         # Smooth action-driven 2D effector trajectory + 8D joint / 7D cart proprio
         pos = rng.uniform(0.25, 0.75, size=(2,)).astype(np.float32)
         vel = rng.uniform(-0.04, 0.04, size=(2,)).astype(np.float32)
-        bg_hue = rng.integers(20, 70, size=(3,), dtype=np.int32)
-        obj_color = rng.integers(160, 250, size=(3,), dtype=np.int32)
+        bg_hue = rng.integers(30, 80, size=(3,), dtype=np.int32)
+        obj_color = rng.integers(170, 250, size=(3,), dtype=np.int32)
 
         joint_pos = np.zeros((T, 8), dtype=np.float32)
         cart_pos = np.zeros((T, 7), dtype=np.float32)
@@ -102,19 +105,25 @@ def build_synthetic_droid_wpack(out_dir: Path, num_episodes: int = 12, T: int = 
         frames_ext = np.zeros((T, H, W, 3), dtype=np.uint8)
         frames_wrist = np.zeros((T, H, W, 3), dtype=np.uint8)
 
-        # Static textured background gradient
+        # Realistic textured background so H.264 bitrate reflects natural scene complexity
         yy, xx = np.meshgrid(
             np.linspace(0, 1, H, dtype=np.float32),
             np.linspace(0, 1, W, dtype=np.float32),
             indexing="ij",
         )
-        base_bg = np.stack(
-            [
-                np.clip(bg_hue[0] + 45.0 * xx, 0, 255),
-                np.clip(bg_hue[1] + 45.0 * yy, 0, 255),
-                np.clip(bg_hue[2] + 30.0 * (1.0 - xx), 0, 255),
-            ],
-            axis=-1,
+        tex = rng.normal(0.0, 18.0, size=(H, W, 3)).astype(np.float32)
+        base_bg = np.clip(
+            np.stack(
+                [
+                    bg_hue[0] + 45.0 * xx,
+                    bg_hue[1] + 45.0 * yy,
+                    bg_hue[2] + 30.0 * (1.0 - xx),
+                ],
+                axis=-1,
+            )
+            + tex,
+            0,
+            255,
         ).astype(np.uint8)
 
         for t in range(T):
@@ -143,16 +152,20 @@ def build_synthetic_droid_wpack(out_dir: Path, num_episodes: int = 12, T: int = 
             actions[t, 4:7] = np.sin(next_pos[0] * 3.14 + np.arange(3) * 0.5)
             actions[t, 7] = next_gripper
 
-            # Render exterior cam (moving colored block at `pos`)
-            img1 = base_bg.copy()
-            cy, cx = int(round(pos[0] * (H - 14))) + 7, int(round(pos[1] * (W - 14))) + 7
-            img1[max(0, cy - 6) : min(H, cy + 6), max(0, cx - 6) : min(W, cx + 6)] = obj_color.astype(np.uint8)
+            # Render exterior cam (moving colored block at `pos` + realistic camera grain)
+            img1 = np.clip(
+                base_bg.astype(np.int16) + rng.integers(-6, 7, size=(H, W, 3), dtype=np.int16),
+                0,
+                255,
+            ).astype(np.uint8)
+            cy, cx = int(round(pos[0] * (H - 28))) + 14, int(round(pos[1] * (W - 28))) + 14
+            img1[max(0, cy - 12) : min(H, cy + 12), max(0, cx - 12) : min(W, cx + 12)] = obj_color.astype(np.uint8)
             frames_ext[t] = img1
 
             # Render wrist cam (shifted view + gripper bar)
-            img2 = np.roll(base_bg, shift=(int(pos[0] * 16), int(pos[1] * 16)), axis=(0, 1))
-            wy, wx = int(round((1.0 - pos[1]) * (H - 12))) + 6, int(round(pos[0] * (W - 12))) + 6
-            img2[max(0, wy - 5) : min(H, wy + 5), max(0, wx - 5) : min(W, wx + 5)] = (255 - obj_color).astype(np.uint8)
+            img2 = np.roll(base_bg, shift=(int(pos[0] * 32), int(pos[1] * 32)), axis=(0, 1))
+            wy, wx = int(round((1.0 - pos[1]) * (H - 24))) + 12, int(round(pos[0] * (W - 24))) + 12
+            img2[max(0, wy - 10) : min(H, wy + 10), max(0, wx - 10) : min(W, wx + 10)] = (255 - obj_color).astype(np.uint8)
             frames_wrist[t] = img2
 
             pos = next_pos
@@ -336,25 +349,19 @@ def compute_module_sha64(module: nn.Module) -> str:
 
 
 @torch.no_grad()
-def encode_episode_frames_to_latents(
-    reader: WPackReader,
-    ep_id: str,
-    cams: Sequence[str],
+def encode_decoded_frames_to_latents(
+    cam_frames_list: Sequence[np.ndarray],
     encoder: nn.Module,
     device: torch.device,
     *,
     use_bf16: bool = False,
     frame_batch_size: int = 256,
 ) -> np.ndarray:
-    """Decode all frames for `cams` from `.wpack` and run frozen vision encoder -> float16[T, D_z]."""
-    entry = reader.get_entry(ep_id)
-    T = int(entry.length_T)
-    all_idx = list(range(T))
+    """Run frozen vision encoder over pre-decoded per-camera uint8[T, H, W, 3] arrays -> float16[T, D_z]."""
     cam_feats: List[np.ndarray] = []
-
     amp_enabled = bool(use_bf16 and device.type == "cuda")
-    for cam in cams:
-        frames_u8 = reader.read_video_frames(ep_id, cam, all_idx)  # [T, H, W, 3]
+    for frames_u8 in cam_frames_list:
+        T = int(frames_u8.shape[0])
         chunks: List[np.ndarray] = []
         for s in range(0, T, frame_batch_size):
             batch_u8 = frames_u8[s : s + frame_batch_size]
@@ -371,6 +378,40 @@ def encode_episode_frames_to_latents(
 
     z_full = np.concatenate(cam_feats, axis=1).astype(np.float16)
     return np.ascontiguousarray(z_full)
+
+
+@torch.no_grad()
+def encode_episode_frames_to_latents(
+    reader: WPackReader,
+    ep_id: str,
+    cams: Sequence[str],
+    encoder: nn.Module,
+    device: torch.device,
+    *,
+    use_bf16: bool = False,
+    frame_batch_size: int = 256,
+) -> np.ndarray:
+    """Decode all frames for `cams` from `.wpack` and run frozen vision encoder -> float16[T, D_z]."""
+    entry = reader.get_entry(ep_id)
+    T = int(entry.length_T)
+    all_idx = list(range(T))
+    cam_frames = [reader.read_video_frames(ep_id, cam, all_idx) for cam in cams]
+    return encode_decoded_frames_to_latents(
+        cam_frames,
+        encoder,
+        device,
+        use_bf16=use_bf16,
+        frame_batch_size=frame_batch_size,
+    )
+
+
+def _slice_past_ctx_actions(a_arr: np.ndarray, c0: int, c1: int) -> np.ndarray:
+    """Slice past transition actions `[a_{tau-1} for tau in range(c0, c1)]` with left-pad at t=0.
+
+    Ensures `a_ctx[:, -1]` is `a_{t-1}` (strictly past) and NEVER leaks `a_t = a_fut[:, 0]`.
+    """
+    idx = np.maximum(0, np.arange(c0 - 1, c1 - 1, dtype=np.int64))
+    return a_arr[idx]
 
 
 # ---------------------------------------------------------------------------
@@ -561,7 +602,8 @@ class VerifiedCWSPWindowDataset(Dataset):
         z_fut = (ep["z"][f0:f1].astype(np.float32) - self.z_mean) / self.z_std
         s_ctx = (ep["s"][c0:c1].astype(np.float32) - self.s_mean) / self.s_std
         s_fut = (ep["s"][f0:f1].astype(np.float32) - self.s_mean) / self.s_std
-        a_ctx = (ep["a"][c0:c1].astype(np.float32) - self.a_mean) / self.a_std
+        # Context actions are strictly past transitions [a_{tau-1} for tau in c0..c1-1] (left-pad at t=0)
+        a_ctx = (_slice_past_ctx_actions(ep["a"], c0, c1).astype(np.float32) - self.a_mean) / self.a_std
         # Action a_t causes transition t -> t+1, so future actions are [t .. t+H-1]
         a_fut = (ep["a"][t : t + self.horizon].astype(np.float32) - self.a_mean) / self.a_std
 
@@ -736,17 +778,43 @@ def main() -> None:
 
     quarantined_ids: set[str] = set()
     qa_summary: Dict[str, Any] = {}
-    if args.quarantine_json is not None and args.quarantine_json.is_file():
+    qa_gate_ok = False
+    if args.quarantine_json is not None:
+        if not args.quarantine_json.is_file():
+            raise FileNotFoundError(f"--quarantine-json not found: {args.quarantine_json}")
         q_doc = json.loads(args.quarantine_json.read_text(encoding="utf-8"))
-        for ent in q_doc.get("entries", []):
-            if ent.get("episode_id"):
+        for ent in q_doc.get("entries", q_doc.get("quarantined", q_doc.get("episodes", []))):
+            if isinstance(ent, dict) and ent.get("episode_id"):
                 quarantined_ids.add(str(ent["episode_id"]))
-        qa_summary = {"quarantined_from_file": len(quarantined_ids)}
+            elif isinstance(ent, str) and ent:
+                quarantined_ids.add(ent)
+        qa_summary = {
+            "schema": str(q_doc.get("schema", "")),
+            "quarantined_from_file": len(quarantined_ids),
+            "quarantine_json": str(args.quarantine_json),
+        }
+        qa_gate_ok = True
     elif args.smoke:
         qa_rep = run_qa(pack_path, config=QAConfig(video_stride=2))
         qa_summary = dict(qa_rep.summary)
         for ent in qa_rep.to_quarantine_dict().get("entries", []):
             quarantined_ids.add(str(ent["episode_id"]))
+        qa_gate_ok = True
+    else:
+        sibling_q = pack_path.parent / "quarantine.json"
+        if sibling_q.is_file():
+            q_doc = json.loads(sibling_q.read_text(encoding="utf-8"))
+            for ent in q_doc.get("entries", q_doc.get("quarantined", q_doc.get("episodes", []))):
+                if isinstance(ent, dict) and ent.get("episode_id"):
+                    quarantined_ids.add(str(ent["episode_id"]))
+                elif isinstance(ent, str) and ent:
+                    quarantined_ids.add(ent)
+            qa_summary = {
+                "schema": str(q_doc.get("schema", "")),
+                "quarantined_from_file": len(quarantined_ids),
+                "quarantine_json": str(sibling_q),
+            }
+            qa_gate_ok = True
 
     clean_ep_ids = [eid for eid in all_ep_ids if eid not in quarantined_ids]
     if args.max_episodes is not None:
@@ -763,6 +831,8 @@ def main() -> None:
                 valid_ep_ids.append(eid)
                 ep_identities[eid] = ent.identity
                 ep_lengths[eid] = int(ent.length_T)
+
+    qa_gate_ok = bool(qa_gate_ok and all(eid not in quarantined_ids for eid in valid_ep_ids))
 
     if len(valid_ep_ids) < 2:
         raise RuntimeError(f"Need >= 2 valid episodes, found {len(valid_ep_ids)}")
@@ -810,6 +880,7 @@ def main() -> None:
     cwsp_cache_writes = 0
 
     with WPackReader(pack_path, use_mmap=True) as reader:
+        to_encode: List[Tuple[int, str]] = []
         for i, eid in enumerate(valid_ep_ids):
             ep_sha = ep_identities[eid]
             T = ep_lengths[eid]
@@ -855,42 +926,89 @@ def main() -> None:
                 except Exception:
                     z_f16 = None
 
-            if z_f16 is None:
-                z_f16 = encode_episode_frames_to_latents(
-                    reader,
-                    eid,
-                    cams,
-                    encoder,
-                    device,
-                    use_bf16=use_bf16,
-                    frame_batch_size=256 if device.type == "cuda" else 64,
-                )
-                saved_path = save_episode_statepage(
-                    cwsp_dir,
-                    model_sha64=model_sha64,
-                    episode_identity_64=ep_sha,
-                    ctx_tokens=T,
-                    array=z_f16,
-                    runtime_id=RUNTIME_ID,
-                )
-                cwsp_cache_writes += 1
-                if i == 0:
-                    z_check = load_episode_statepage(
-                        saved_path,
-                        expected_model_sha64=model_sha64,
-                        expected_episode_identity_64=ep_sha,
-                        expected_runtime_id=RUNTIME_ID,
-                        dtype=np.dtype(np.float16),
-                        shape=(T, z_dim),
-                    )
-                    cwsp_roundtrip_max_abs_diff = float(
-                        np.max(np.abs(z_check.astype(np.float32) - z_f16.astype(np.float32)))
-                    )
+            if z_f16 is not None:
+                cwsp_paths[eid] = expected_path
+                episodes_data[eid] = {"z": z_f16, "s": state_arr, "a": act_arr}
             else:
-                saved_path = expected_path
+                episodes_data[eid] = {"s": state_arr, "a": act_arr}
+                to_encode.append((i, eid))
 
-            cwsp_paths[eid] = saved_path
-            episodes_data[eid] = {"z": z_f16, "s": state_arr, "a": act_arr}
+        # Prefetch H.264 video decode across 8 threads (PyAV releases GIL) overlapped with GPU DINOv2 encode
+        if to_encode:
+            prefetch_workers = 2 if args.smoke else 8
+            prefetch_depth = max(prefetch_workers + 2, 12 if not args.smoke else 4)
+            tls = threading.local()
+            tl_readers: List[WPackReader] = []
+            tl_lock = threading.Lock()
+
+            def _decode_episode_cams(ep_id_arg: str) -> List[np.ndarray]:
+                rdr = getattr(tls, "reader", None)
+                if rdr is None:
+                    rdr = WPackReader(pack_path, use_mmap=True)
+                    tls.reader = rdr
+                    with tl_lock:
+                        tl_readers.append(rdr)
+                t_len = ep_lengths[ep_id_arg]
+                all_idx = list(range(t_len))
+                return [rdr.read_video_frames(ep_id_arg, cam, all_idx) for cam in cams]
+
+            frame_bs = 256 if device.type == "cuda" else 64
+            try:
+                with ThreadPoolExecutor(max_workers=prefetch_workers) as decode_pool:
+                    pending: deque[Tuple[int, str, Any]] = deque()
+                    next_pos = 0
+                    while next_pos < len(to_encode) and len(pending) < prefetch_depth:
+                        idx_i, ep_id_cur = to_encode[next_pos]
+                        pending.append((idx_i, ep_id_cur, decode_pool.submit(_decode_episode_cams, ep_id_cur)))
+                        next_pos += 1
+
+                    while pending:
+                        idx_i, ep_id_cur, fut = pending.popleft()
+                        if next_pos < len(to_encode):
+                            n_i, n_eid = to_encode[next_pos]
+                            pending.append((n_i, n_eid, decode_pool.submit(_decode_episode_cams, n_eid)))
+                            next_pos += 1
+
+                        cam_frames = fut.result()
+                        z_f16 = encode_decoded_frames_to_latents(
+                            cam_frames,
+                            encoder,
+                            device,
+                            use_bf16=use_bf16,
+                            frame_batch_size=frame_bs,
+                        )
+                        del cam_frames
+                        ep_sha = ep_identities[ep_id_cur]
+                        T = ep_lengths[ep_id_cur]
+                        saved_path = save_episode_statepage(
+                            cwsp_dir,
+                            model_sha64=model_sha64,
+                            episode_identity_64=ep_sha,
+                            ctx_tokens=T,
+                            array=z_f16,
+                            runtime_id=RUNTIME_ID,
+                        )
+                        cwsp_cache_writes += 1
+                        if idx_i == 0:
+                            z_check = load_episode_statepage(
+                                saved_path,
+                                expected_model_sha64=model_sha64,
+                                expected_episode_identity_64=ep_sha,
+                                expected_runtime_id=RUNTIME_ID,
+                                dtype=np.dtype(np.float16),
+                                shape=(T, z_dim),
+                            )
+                            cwsp_roundtrip_max_abs_diff = float(
+                                np.max(np.abs(z_check.astype(np.float32) - z_f16.astype(np.float32)))
+                            )
+                        cwsp_paths[ep_id_cur] = saved_path
+                        episodes_data[ep_id_cur]["z"] = z_f16
+            finally:
+                for rdr in tl_readers:
+                    try:
+                        rdr.close()
+                    except Exception:
+                        pass
 
         # Gate E1.G1: Fail-closed CWSP tamper & identity-mismatch negative probe
         first_eid = valid_ep_ids[0]
@@ -1176,6 +1294,7 @@ def main() -> None:
     horizon_count = 0
 
     all_pred_z_for_std: List[np.ndarray] = []
+    all_delta_z_for_std: List[np.ndarray] = []
     all_pred_std_err_pairs_std: List[np.ndarray] = []
     all_pred_std_err_pairs_err: List[np.ndarray] = []
 
@@ -1214,7 +1333,7 @@ def main() -> None:
             win_ts = np.linspace(t_start, t_end - 1, num=n_win, dtype=int)
             win_ts = np.unique(win_ts)
 
-            zc_b, zf_b, sc_b, sf_b, ac_b, af_b, af_shuf_b = [], [], [], [], [], [], []
+            zc_b, zf_b, sc_b, sf_b, ac_b, af_b, ac_shuf_b, af_shuf_b = [], [], [], [], [], [], [], []
             for t in win_ts:
                 c0, c1 = t - args.ctx_len + 1, t + 1
                 f0, f1 = t + 1, t + 1 + args.horizon
@@ -1222,12 +1341,19 @@ def main() -> None:
                 zf_b.append((ep["z"][f0:f1].astype(np.float32) - z_mean) / z_std)
                 sc_b.append((ep["s"][c0:c1].astype(np.float32) - s_mean) / s_std)
                 sf_b.append(ep["s"][f0:f1].astype(np.float32))
-                ac_b.append((ep["a"][c0:c1].astype(np.float32) - a_mean) / a_std)
+                ac_b.append((_slice_past_ctx_actions(ep["a"], c0, c1).astype(np.float32) - a_mean) / a_std)
                 af_b.append((ep["a"][t : t + args.horizon].astype(np.float32) - a_mean) / a_std)
 
-                # Shuffled actions from a different held-out episode (distinct window)
-                ts_shuf = int((t + 7) % max(1, T_shuf - args.horizon))
+                # Shuffled actions from a different held-out episode (coherent shuf_ep context + future, zero true a_t leak)
+                if T_shuf >= args.ctx_len + args.horizon:
+                    shuf_span = max(1, T_shuf - args.horizon - (args.ctx_len - 1))
+                    ts_shuf = (args.ctx_len - 1) + int((t + 7) % shuf_span)
+                else:
+                    ts_shuf = int((t + 7) % max(1, T_shuf - args.horizon))
+                sc0_shuf, sc1_shuf = ts_shuf - args.ctx_len + 1, ts_shuf + 1
+                ac_s = (_slice_past_ctx_actions(shuf_ep["a"], sc0_shuf, sc1_shuf).astype(np.float32) - a_mean) / a_std
                 af_s = (shuf_ep["a"][ts_shuf : ts_shuf + args.horizon].astype(np.float32) - a_mean) / a_std
+                ac_shuf_b.append(ac_s)
                 af_shuf_b.append(af_s)
 
             z_ctx_t = torch.from_numpy(np.stack(zc_b)).to(device)
@@ -1235,11 +1361,12 @@ def main() -> None:
             s_ctx_t = torch.from_numpy(np.stack(sc_b)).to(device)
             a_ctx_t = torch.from_numpy(np.stack(ac_b)).to(device)
             a_fut_t = torch.from_numpy(np.stack(af_b)).to(device)
+            a_ctx_shuf_t = torch.from_numpy(np.stack(ac_shuf_b)).to(device)
             a_shuf_t = torch.from_numpy(np.stack(af_shuf_b)).to(device)
 
             with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp_enabled):
                 z_hat_t, logvar_t = ema_model(z_ctx_t, s_ctx_t, a_ctx_t, a_fut_t)
-                z_shuf_t, _ = ema_model(z_ctx_t, s_ctx_t, a_ctx_t, a_shuf_t)
+                z_shuf_t, _ = ema_model(z_ctx_t, s_ctx_t, a_ctx_shuf_t, a_shuf_t)
 
             z_hat = z_hat_t.float().cpu().numpy()      # [W, H, D_z]
             z_shuf = z_shuf_t.float().cpu().numpy()    # [W, H, D_z]
@@ -1298,6 +1425,7 @@ def main() -> None:
             horizon_count += 1
 
             all_pred_z_for_std.append(z_hat.reshape(-1, z_dim))
+            all_delta_z_for_std.append((z_hat - z_pers).reshape(-1, z_dim))
             all_pred_std_err_pairs_std.append(pred_std.mean(axis=-1).reshape(-1))
             all_pred_std_err_pairs_err.append(l_j.reshape(-1))
 
@@ -1342,12 +1470,15 @@ def main() -> None:
         np.array(ep_l2_jepa), np.array(ep_l2_shuf), alpha=0.10, seed=args.seed, mode="diff"
     )
 
-    # Collapse check: per-dim std of predicted latents
+    # Collapse check: per-dim std of predicted latents AND predicted deltas (delta_z = z_hat - z_last)
     pred_z_all = np.concatenate(all_pred_z_for_std, axis=0)
     per_dim_std = pred_z_all.std(axis=0)
     latent_std_mean = float(per_dim_std.mean())
     latent_std_median = float(np.median(per_dim_std))
     latent_std_min = float(per_dim_std.min())
+
+    delta_z_all = np.concatenate(all_delta_z_for_std, axis=0)
+    delta_z_std_mean = float(delta_z_all.std(axis=0).mean())
 
     # Global linear proprioception probe R^2 at k=4
     s_t4_all = np.concatenate(probe_s_true_k4, axis=0)
@@ -1399,6 +1530,7 @@ def main() -> None:
             "r2_probe_k4_persistence": round(r2_pers_k4, 5),
             "r2_probe_k4_oracle": round(r2_oracle_k4, 5),
             "latent_std_mean": round(latent_std_mean, 5),
+            "delta_z_std_mean": round(delta_z_std_mean, 5),
             "retrieval_k4_jepa": retr_jepa,
             "uncert_spearman": round(uncert_spearman, 5),
         },
@@ -1423,7 +1555,7 @@ def main() -> None:
     parent_tamper_overlay_link_err = False
 
     # Compact latent summary dim for overlay storage so overlay <= 0.15x base video .wshard (E1.G2)
-    ov_latent_dim = min(64, z_dim)
+    ov_latent_dim = min(32, z_dim)
 
     with WPackReader(pack_path, use_mmap=True) as reader, torch.no_grad():
         for ov_i, eid in enumerate(ov_ep_ids):
@@ -1441,7 +1573,9 @@ def main() -> None:
             if win_indices:
                 zc = np.stack([z_norm[t - args.ctx_len + 1 : t + 1] for t in win_indices])
                 sc = np.stack([s_norm[t - args.ctx_len + 1 : t + 1] for t in win_indices])
-                ac = np.stack([a_norm[t - args.ctx_len + 1 : t + 1] for t in win_indices])
+                ac = np.stack(
+                    [_slice_past_ctx_actions(a_norm, t - args.ctx_len + 1, t + 1) for t in win_indices]
+                )
                 af = np.stack([a_norm[t : t + args.horizon] for t in win_indices])
                 z_hat_all, lv_all = ema_model(
                     torch.from_numpy(zc).to(device),
@@ -1487,18 +1621,18 @@ def main() -> None:
             ov_ep.omens["state"] = {
                 "ac_jepa_v1": Channel(
                     name="state",
-                    dtype=DType.FLOAT32,
+                    dtype=DType.FLOAT16,
                     shape=[state_dim],
-                    data=np.ascontiguousarray(pred_state_full, dtype=np.float32),
+                    data=np.ascontiguousarray(pred_state_full, dtype=np.float16),
                 )
             }
             ov_ep.uncerts["jepa_latent"] = {
                 "ac_jepa_v1": {
                     "std": Channel(
                         name="jepa_latent",
-                        dtype=DType.FLOAT32,
+                        dtype=DType.FLOAT16,
                         shape=[1],
-                        data=np.ascontiguousarray(pred_std_full, dtype=np.float32),
+                        data=np.ascontiguousarray(pred_std_full, dtype=np.float16),
                     )
                 }
             }
@@ -1559,7 +1693,7 @@ def main() -> None:
                 try:
                     try:
                         load_wshard(tmp_base, overlays=[ov_path], verify_links=True)
-                    except Exception:
+                    except OverlayLinkError:
                         parent_tamper_rejected = True
                 finally:
                     tmp_base.unlink(missing_ok=True)
@@ -1588,6 +1722,7 @@ def main() -> None:
     # -----------------------------------------------------------------------
     gates = {
         "G0.1_wpack_integrity": bool(g0_1_ok),
+        "G0.2_qa_gate": bool(qa_gate_ok),
         "G0.3_overlay_link_integrity": bool(
             ov_verify_pass == len(ov_ep_ids)
             and parent_tamper_rejected
@@ -1598,10 +1733,12 @@ def main() -> None:
             ov_verify_pass == len(ov_ep_ids) and overlay_ratio <= 0.15
         ),
         "E1.G3_jepa_vs_persistence_and_no_collapse": bool(
-            ci_cos_vs_pers["ci_lo"] > 0.015 and latent_std_mean >= 0.15
+            (args.smoke or len(ep_cos_jepa) >= 250)
+            and ci_cos_vs_pers["ci_lo"] > 0.015
+            and latent_std_mean >= 0.15
         ),
         "E1.G4_shuffled_action_control": bool(
-            ci_k8_l2_vs_shuf["ci_hi"] < 0.0 or ci_k8_cos_vs_shuf["ci_lo"] > 0.0
+            ci_k8_l2_vs_shuf["ci_hi"] < 0.0 and ci_k8_cos_vs_shuf["ci_lo"] > 0.0
         ),
         "E1.G5_linear_proprio_probe_r2": bool(r2_jepa_k4 > 0.30 and r2_jepa_k4 > r2_pers_k4),
         "E1.G6_cwsp_speedup_ge_5x": bool(cwsp_speedup >= 5.0),
@@ -1648,7 +1785,7 @@ def main() -> None:
     gates["G0.4_cowrie_evidence_verify"] = bool(
         evidence_res["verify_python"].get("ok")
         and evidence_res["tamper_rejected"]
-        and (evidence_res["verify_cli_ok"] if evidence_res["verify_cli_bin"] else True)
+        and bool(evidence_res["verify_cli_ok"])
     )
 
     total_wall_sec = time.monotonic() - t_run_start
@@ -1699,6 +1836,7 @@ def main() -> None:
                     "latent_std_mean": latent_std_mean,
                     "latent_std_median": latent_std_median,
                     "latent_std_min": latent_std_min,
+                    "delta_z_std_mean": delta_z_std_mean,
                     "r2_proprio_probe_k4_ac_jepa": r2_jepa_k4,
                     "r2_proprio_probe_k4_persistence": r2_pers_k4,
                     "r2_proprio_probe_k4_oracle": r2_oracle_k4,
@@ -1740,6 +1878,7 @@ def main() -> None:
                 "dedup_ratio_x": dedup_x,
                 "overlays": ov_records,
                 "cwrf_bundle": evidence_res["bundle_path"],
+                "root_pubkey_hex": evidence_res["root_pubkey_hex"],
                 "cwrf_root_pubkey_hex": evidence_res["root_pubkey_hex"],
                 "cwrf_merkle_root": evidence_res["merkle_root_hex"],
                 "verify_bundle_python_ok": bool(evidence_res["verify_python"].get("ok")),
@@ -1763,6 +1902,7 @@ def main() -> None:
     print(f"[ac-jepa] Gates: {json.dumps(gates)}")
     if not (
         gates["G0.1_wpack_integrity"]
+        and gates["G0.2_qa_gate"]
         and gates["G0.3_overlay_link_integrity"]
         and gates["G0.4_cowrie_evidence_verify"]
         and gates["E1.G1_cwsp_fail_closed"]

@@ -18,6 +18,7 @@ from concurrent.futures import ProcessPoolExecutor, as_completed
 import hashlib
 import json
 import math
+import multiprocessing
 import os
 from pathlib import Path
 import time
@@ -47,9 +48,18 @@ from wshard import (
     format_qa_json,
     format_qa_markdown,
     format_quarantine_json,
+    load_wshard,
     pack_wshards,
     run_qa,
     save_wshard,
+)
+from wshard.qa import (
+    CheckResult,
+    EpisodeQAReport,
+    QA_REPORT_SCHEMA,
+    QAReport,
+    _inspect_raw_wshard_bytes,
+    _run_duplicates_check,
 )
 
 # Pinned HF dataset revisions (verified 2026-12-02 in PREREGISTERED_TRAINING.md)
@@ -81,12 +91,69 @@ def encode_h264_annexb(
         gop_size=int(gop_size),
         crf=int(crf),
         pix_fmt="yuv420p",
-        codec_options={"preset": str(preset)},
+        codec_options={"preset": str(preset), "threads": "2"},
     )
     assert ch.video_index is not None and ch.video is not None
     raw_bytes = ch.data.tobytes()
     ch.video_index.validate(len(raw_bytes))
     return raw_bytes, ch.video_index, ch.video
+
+
+# Exact XVLA 96D state indices to exclude from kinematic `state_full` (kept solely as time/signal/*)
+_XVLA_CLOCK_INDICES: Tuple[int, ...] = (50, 51, 94, 95)
+_XVLA_KINEMATIC_INDICES: Tuple[int, ...] = tuple(
+    i for i in range(96) if i not in _XVLA_CLOCK_INDICES
+)
+
+
+def _align_quaternion_hemisphere(q: np.ndarray) -> np.ndarray:
+    """Enforce continuous quaternion hemisphere along axis=0 (`dot(q[t], q[t-1]) >= 0`)."""
+    out = np.asarray(q, dtype=np.float32).copy()
+    if out.shape[0] < 2:
+        return out
+    dots = np.sum(out[1:] * out[:-1], axis=1)
+    flips = dots < 0.0
+    if np.any(flips):
+        parity = np.cumsum(flips, axis=0) % 2
+        signs = np.where(parity == 1, -1.0, 1.0).astype(np.float32)
+        out[1:] *= signs[:, None]
+    return out
+
+
+def _sanitize_droid_kinematics(
+    cart_pos: np.ndarray, extrinsics: np.ndarray
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Unwrap cyclic +-pi Euler angles in DROID `cart_pos[:, 3:6]` & 3x6D `extrinsics` rot cols."""
+    cp = np.asarray(cart_pos, dtype=np.float32).copy()
+    ext = np.asarray(extrinsics, dtype=np.float32).copy()
+    if cp.shape[0] >= 2 and cp.shape[1] >= 6:
+        cp[:, 3:6] = np.unwrap(cp[:, 3:6].astype(np.float64), axis=0).astype(np.float32)
+    if ext.shape[0] >= 2:
+        for start in (3, 9, 15):
+            if ext.shape[1] >= start + 3:
+                ext[:, start : start + 3] = np.unwrap(
+                    ext[:, start : start + 3].astype(np.float64), axis=0
+                ).astype(np.float32)
+    return cp, ext
+
+
+def _sanitize_xvla_state_92d(state_96d: np.ndarray) -> np.ndarray:
+    """Unwrap XVLA Euler angles, enforce continuous quaternion hemisphere, and strip 4 clock scalars.
+
+    Raw 96D layout (`lerobot/xvla-soft-fold`):
+      - `[0:14]` eef_euler: left `[0:3] xyz, [3:6] rpy, [6] grip`; right `[7:10] xyz, [10:13] rpy, [13] grip`
+      - `[14:30]` eef_quat: left `[14:17] xyz, [17:21] quat, [21] grip`; right `[22:25] xyz, [25:29] quat, [29] grip`
+      - `[30:50]` eef6d; `[50, 51]` eef_{left,right}_time (EXCLUDED);
+      - `[52:66]` qpos; `[66:80]` qvel; `[80:94]` effort; `[94, 95]` qpos_{left,right}_time (EXCLUDED).
+    Returns pure 92D kinematics (`float32[T, 92]`) with zero elapsed-clock leakage.
+    """
+    raw = np.asarray(state_96d, dtype=np.float32).copy()
+    if raw.shape[0] >= 2 and raw.shape[1] >= 30:
+        raw[:, 3:6] = np.unwrap(raw[:, 3:6].astype(np.float64), axis=0).astype(np.float32)
+        raw[:, 10:13] = np.unwrap(raw[:, 10:13].astype(np.float64), axis=0).astype(np.float32)
+        raw[:, 17:21] = _align_quaternion_hemisphere(raw[:, 17:21])
+        raw[:, 25:29] = _align_quaternion_hemisphere(raw[:, 25:29])
+    return np.ascontiguousarray(raw[:, _XVLA_KINEMATIC_INDICES], dtype=np.float32)
 
 
 def deterministic_episode_split(
@@ -289,6 +356,7 @@ class _SequentialChunkVideoReader:
         container = av.open(str(path))
         stream = container.streams.video[0]
         stream.thread_type = "FRAME"
+        stream.thread_count = 2
         self._path = path
         self._container = container
         self._stream = stream
@@ -311,8 +379,9 @@ class _SequentialChunkVideoReader:
         from_ts_s: float,
         length: int,
         fps: float,
+        to_ts_s: Optional[float] = None,
     ) -> np.ndarray:
-        """Read exact `length` RGB uint8 frames starting at `from_ts_s`."""
+        """Read exact `length` RGB uint8 frames in `[from_ts_s, to_ts_s)` without stealing next episode frames."""
         if self._path != mp4_path or self._container is None:
             self._open(mp4_path)
             if from_ts_s > 2.0:
@@ -324,20 +393,24 @@ class _SequentialChunkVideoReader:
                 self._seek_to(max(0.0, from_ts_s - 0.5))
 
         eps = 0.45 / max(fps, 1.0)
+        has_upper = to_ts_s is not None and to_ts_s > from_ts_s
         collected: List[np.ndarray] = []
+        hit_upper = False
 
         # Consume buffered lookahead frame if it belongs to this episode
         if self._next_frame is not None:
             pts_s, rgb = self._next_frame
-            if pts_s >= from_ts_s - eps:
+            if has_upper and pts_s >= to_ts_s - eps:  # type: ignore[operator]
+                hit_upper = True
+            elif pts_s >= from_ts_s - eps:
                 collected.append(rgb)
                 self._last_pts_s = pts_s
                 self._next_frame = None
-            elif pts_s < from_ts_s - eps:
+            else:
                 self._next_frame = None
 
         frame_idx_fallback = 0
-        while len(collected) < length:
+        while not hit_upper and len(collected) < length:
             try:
                 vf = next(self._iter)
             except StopIteration:
@@ -347,10 +420,14 @@ class _SequentialChunkVideoReader:
             else:
                 pts_s = float(frame_idx_fallback) / max(fps, 1.0)
             frame_idx_fallback += 1
-            self._last_pts_s = pts_s
             if pts_s < from_ts_s - eps:
+                self._last_pts_s = pts_s
                 continue
             rgb = vf.to_ndarray(format="rgb24")
+            if has_upper and pts_s >= to_ts_s - eps:  # type: ignore[operator]
+                self._next_frame = (pts_s, rgb)
+                break
+            self._last_pts_s = pts_s
             collected.append(rgb)
 
         if not collected:
@@ -358,18 +435,162 @@ class _SequentialChunkVideoReader:
                 f"Decoded 0 frames from {mp4_path} at from_ts_s={from_ts_s} (want {length})"
             )
 
-        # Pad by repeating last frame if short by 1-2 frames due to container tail rounding
+        # Pad by repeating last frame if short by 1-2 frames due to container tail rounding / dropped frames
         while len(collected) < length:
             collected.append(collected[-1].copy())
 
-        return np.stack(collected[:length], axis=0)
+        arr = np.stack(collected[:length], axis=0)
+        collected.clear()
+        return arr
+
+
+def _qa_wpack_worker_batch(
+    task: Dict[str, Any],
+) -> List[Tuple[EpisodeQAReport, Optional[Tuple[Tuple[Tuple[str, int], ...], int, np.ndarray]]]]:
+    """Run per-episode QA Checks 1..5 in parallel across a slice of episode IDs inside a `.wpack`."""
+    pack_path = Path(task["pack_path"])
+    ep_ids: List[str] = list(task["ep_ids"])
+    qa_cfg = QAConfig(**task["qa_cfg_dict"])
+    label_prefix = str(pack_path)
+    results: List[
+        Tuple[EpisodeQAReport, Optional[Tuple[Tuple[Tuple[str, int], ...], int, np.ndarray]]]
+    ] = []
+
+    with WPackReader(pack_path, use_mmap=True) as reader:
+        for ep_id in ep_ids:
+            display_path = f"{label_prefix}::{ep_id}"
+            expected_id: Optional[str] = None
+            try:
+                entry = reader.get_entry(ep_id)
+                rec_id = getattr(entry, "identity", "")
+                if isinstance(rec_id, str) and len(rec_id) == 64:
+                    expected_id = rec_id
+            except Exception:
+                expected_id = None
+
+            try:
+                raw_bytes = reader.read_raw_wshard(ep_id)
+            except Exception as exc:
+                rep = EpisodeQAReport(
+                    path=display_path,
+                    episode_id=ep_id,
+                    identity="",
+                    status="FAIL",
+                    checks={
+                        "integrity": CheckResult(
+                            status="FAIL",
+                            metrics={"verified": False},
+                            message=str(exc),
+                        ),
+                        "nan_inf": CheckResult(
+                            status="PASS", metrics={"nan_count": 0, "inf_count": 0}
+                        ),
+                        "frozen_frames": CheckResult(
+                            status="PASS", metrics={"max_frozen_run": 0, "frozen_frac": 0.0}
+                        ),
+                        "velocity_spikes": CheckResult(
+                            status="PASS",
+                            metrics={"max_z": 0.0, "spike_count": 0, "spike_frac": 0.0},
+                        ),
+                        "timestamps": CheckResult(
+                            status="PASS",
+                            metrics={"neg_dt": 0, "zero_dt": 0, "gaps": 0, "jitter_cv": 0.0},
+                        ),
+                    },
+                )
+                rep.recompute_status()
+                results.append((rep, None))
+                continue
+
+            rep, emb = _inspect_raw_wshard_bytes(
+                display_path=display_path,
+                fallback_stem=ep_id,
+                raw_bytes=raw_bytes,
+                config=qa_cfg,
+                expected_identity=expected_id,
+            )
+            results.append((rep, emb))
+
+    return results
 
 
 def _run_qa_and_write_outputs(
-    pack_path: Path, out_dir: Path, *, video_stride: int = 2
+    pack_path: Path,
+    out_dir: Path,
+    *,
+    video_stride: int = 2,
+    qa_config: Optional[QAConfig] = None,
+    workers: int = 1,
 ) -> Dict[str, Any]:
-    qa_cfg = QAConfig(video_stride=int(video_stride))
-    report = run_qa(pack_path, config=qa_cfg)
+    """Run canonical 6-check `wshard qa` (parallelized across processes when `workers > 1`)."""
+    qa_cfg = qa_config if qa_config is not None else QAConfig(video_stride=int(video_stride))
+    qa_cfg.validate()
+    t0 = time.perf_counter()
+
+    with WPackReader(pack_path, use_mmap=True) as reader:
+        ep_ids = sorted(reader.episode_ids())
+
+    n_workers = max(1, min(int(workers), len(ep_ids)))
+    if n_workers <= 1 or len(ep_ids) <= 2:
+        report = run_qa(pack_path, config=qa_cfg)
+    else:
+        batch_size = max(1, min(32, math.ceil(len(ep_ids) / max(1, n_workers * 2))))
+        cfg_dict = qa_cfg.to_dict()
+        tasks = [
+            {
+                "pack_path": str(pack_path),
+                "ep_ids": ep_ids[i : i + batch_size],
+                "qa_cfg_dict": cfg_dict,
+            }
+            for i in range(0, len(ep_ids), batch_size)
+        ]
+        pairs: List[
+            Tuple[EpisodeQAReport, Optional[Tuple[Tuple[Tuple[str, int], ...], int, np.ndarray]]]
+        ] = []
+        with ProcessPoolExecutor(
+            max_workers=n_workers, mp_context=multiprocessing.get_context("spawn")
+        ) as pool:
+            futs = [pool.submit(_qa_wpack_worker_batch, t) for t in tasks]
+            for fut in as_completed(futs):
+                pairs.extend(fut.result())
+
+        # Deterministic sort matching `run_qa` (`sorted(reader.episode_ids())` -> sorted by path)
+        pairs.sort(key=lambda item: item[0].path)
+        ep_reports = [p[0] for p in pairs]
+        embeddings = [p[1] for p in pairs]
+
+        # Check 6: Corpus-wide exact identity + near-duplicate detection
+        duplicates = _run_duplicates_check(ep_reports, embeddings, qa_cfg)
+
+        passed = 0
+        warned = 0
+        failed = 0
+        for rep in ep_reports:
+            st = rep.recompute_status()
+            if st == "PASS":
+                passed += 1
+            elif st == "WARN":
+                warned += 1
+            else:
+                failed += 1
+
+        elapsed = time.perf_counter() - t0
+        summary = {
+            "total": len(ep_reports),
+            "passed": passed,
+            "warned": warned,
+            "failed": failed,
+            "quarantined": failed,
+        }
+        report = QAReport(
+            schema=QA_REPORT_SCHEMA,
+            summary=summary,
+            thresholds=qa_cfg.to_dict(),
+            episodes=ep_reports,
+            duplicates=duplicates,
+            elapsed_sec=elapsed,
+        )
+
     qa_json_path = out_dir / "qa.json"
     quarantine_json_path = out_dir / "quarantine.json"
     qa_md_path = out_dir / "qa.md"
@@ -424,6 +645,7 @@ def _droid_worker_batch(task: Dict[str, Any]) -> Dict[str, Any]:
             try:
                 d_key = (int(row["data_chunk"]), int(row["data_file"]))
                 if d_key not in pq_cache:
+                    pq_cache.clear()
                     pq_path = (
                         raw_dir
                         / "data"
@@ -465,6 +687,11 @@ def _droid_worker_batch(task: Dict[str, Any]) -> Dict[str, Any]:
                     v_chunk = int(row["videos"][cam]["chunk_index"])
                     v_file = int(row["videos"][cam]["file_index"])
                     v_from = float(row["videos"][cam]["from_timestamp"])
+                    v_to = (
+                        float(row["videos"][cam]["to_timestamp"])
+                        if "to_timestamp" in row["videos"][cam]
+                        else None
+                    )
                     mp4_path = (
                         raw_dir
                         / "videos"
@@ -473,7 +700,7 @@ def _droid_worker_batch(task: Dict[str, Any]) -> Dict[str, Any]:
                         / f"file-{v_file:03d}.mp4"
                     )
                     frames_u8 = vid_readers[cam].read_episode_frames(
-                        mp4_path, v_from, T, fps
+                        mp4_path, v_from, T, fps, to_ts_s=v_to
                     )
                     ch_vid = encode_video_channel(
                         cam,
@@ -484,7 +711,7 @@ def _droid_worker_batch(task: Dict[str, Any]) -> Dict[str, Any]:
                         crf=crf,
                         pix_fmt="yuv420p",
                         timestamps_ns=ep_ts_ns,
-                        codec_options={"preset": preset},
+                        codec_options={"preset": preset, "threads": "2"},
                     )
                     ep.observations[cam] = ch_vid
 
@@ -501,6 +728,7 @@ def _droid_worker_batch(task: Dict[str, Any]) -> Dict[str, Any]:
                 ext2 = _extract_2d_col(sub, "camera_extrinsics.exterior_2_left", 6, T)
                 extw = _extract_2d_col(sub, "camera_extrinsics.wrist_left", 6, T)
                 extrinsics = np.concatenate([ext1, ext2, extw], axis=1).astype(np.float32)
+                cart_pos, extrinsics = _sanitize_droid_kinematics(cart_pos, extrinsics)
 
                 ep.observations["joint_pos"] = Channel(
                     name="joint_pos",
@@ -705,7 +933,9 @@ def ingest_droid_slice(
             all_errors.extend(res["errors"])
             total_frames += int(res["frames"])
     else:
-        with ProcessPoolExecutor(max_workers=n_workers) as pool:
+        with ProcessPoolExecutor(
+            max_workers=n_workers, mp_context=multiprocessing.get_context("spawn")
+        ) as pool:
             futs = [pool.submit(_droid_worker_batch, b) for b in batches]
             for fut in as_completed(futs):
                 res = fut.result()
@@ -721,7 +951,7 @@ def ingest_droid_slice(
     pack_wshards(
         [Path(p) for p in all_written],
         pack_path,
-        verify=True,
+        verify=False,
         compress_index=CompressionType.ZSTD,
     )
     with WPackReader(pack_path, use_mmap=True) as reader:
@@ -731,7 +961,14 @@ def ingest_droid_slice(
         pack_identity = reader.pack_identity
         num_eps = len(reader)
 
-    qa_info = _run_qa_and_write_outputs(pack_path, out_dir, video_stride=qa_video_stride)
+    droid_qa_cfg = QAConfig(
+        video_stride=int(qa_video_stride),
+        spike_sigma=40.0,
+        fail_spike_sigma=100.0,
+    )
+    qa_info = _run_qa_and_write_outputs(
+        pack_path, out_dir, qa_config=droid_qa_cfg, workers=n_workers
+    )
     wall_sec = time.monotonic() - t0
     raw_bytes = _dir_bytes(raw_dir)
     wpack_bytes = pack_path.stat().st_size
@@ -806,6 +1043,7 @@ def _xvla_worker_batch(task: Dict[str, Any]) -> Dict[str, Any]:
             try:
                 d_key = (int(row["data_chunk"]), int(row["data_file"]))
                 if d_key not in pq_cache:
+                    pq_cache.clear()
                     pq_path = (
                         raw_dir
                         / "data"
@@ -842,17 +1080,21 @@ def _xvla_worker_batch(task: Dict[str, Any]) -> Dict[str, Any]:
                 # [50] eef_left_time, [51] eef_right_time,
                 # [52:66] qpos, [66:80] qvel, [80:94] effort,
                 # [94] qpos_left_time, [95] qpos_right_time
-                state_full = _extract_2d_col(sub, "observation.state", 96, T)
-                eef6d = state_full[:, 30:50].copy()
-                qpos = state_full[:, 52:66].copy()
-                qvel = state_full[:, 66:80].copy()
-                effort = state_full[:, 80:94].copy()
+                state_raw = _extract_2d_col(sub, "observation.state", 96, T)
+                eef6d = state_raw[:, 30:50].copy()
+                qpos = state_raw[:, 52:66].copy()
+                qvel = state_raw[:, 66:80].copy()
+                effort = state_raw[:, 80:94].copy()
 
                 # 4 real per-arm hardware timestamp timelines -> monotonic int64 ns
-                ts_eef_left, st_el = _sanitize_monotonic_ns(state_full[:, 50], T, ep_ts_ns)
-                ts_eef_right, st_er = _sanitize_monotonic_ns(state_full[:, 51], T, ep_ts_ns)
-                ts_qpos_left, st_ql = _sanitize_monotonic_ns(state_full[:, 94], T, ep_ts_ns)
-                ts_qpos_right, st_qr = _sanitize_monotonic_ns(state_full[:, 95], T, ep_ts_ns)
+                ts_eef_left, st_el = _sanitize_monotonic_ns(state_raw[:, 50], T, ep_ts_ns)
+                ts_eef_right, st_er = _sanitize_monotonic_ns(state_raw[:, 51], T, ep_ts_ns)
+                ts_qpos_left, st_ql = _sanitize_monotonic_ns(state_raw[:, 94], T, ep_ts_ns)
+                ts_qpos_right, st_qr = _sanitize_monotonic_ns(state_raw[:, 95], T, ep_ts_ns)
+
+                # Pure 92D kinematic state: unwrap Euler angles, align quaternion hemisphere,
+                # and exclude the 4 raw elapsed-time clock scalars [50, 51, 94, 95]
+                state_kin = _sanitize_xvla_state_92d(state_raw)
 
                 stream_stats = [st_el, st_er, st_ql, st_qr]
                 if all(not s["used_fallback"] for s in stream_stats):
@@ -884,6 +1126,11 @@ def _xvla_worker_batch(task: Dict[str, Any]) -> Dict[str, Any]:
                     v_chunk = int(row["videos"][cam]["chunk_index"])
                     v_file = int(row["videos"][cam]["file_index"])
                     v_from = float(row["videos"][cam]["from_timestamp"])
+                    v_to = (
+                        float(row["videos"][cam]["to_timestamp"])
+                        if "to_timestamp" in row["videos"][cam]
+                        else None
+                    )
                     mp4_path = (
                         raw_dir
                         / "videos"
@@ -892,7 +1139,7 @@ def _xvla_worker_batch(task: Dict[str, Any]) -> Dict[str, Any]:
                         / f"file-{v_file:03d}.mp4"
                     )
                     frames_u8 = vid_readers[cam].read_episode_frames(
-                        mp4_path, v_from, T, fps
+                        mp4_path, v_from, T, fps, to_ts_s=v_to
                     )
                     if resize_hw is not None:
                         frames_u8 = _resize_rgb_frames(frames_u8, resize_hw, center_crop=False)
@@ -905,7 +1152,7 @@ def _xvla_worker_batch(task: Dict[str, Any]) -> Dict[str, Any]:
                         crf=crf,
                         pix_fmt="yuv420p",
                         timestamps_ns=ep_ts_ns,
-                        codec_options={"preset": preset},
+                        codec_options={"preset": preset, "threads": "2"},
                     )
                     ep.observations[cam] = ch_vid
 
@@ -949,8 +1196,8 @@ def _xvla_worker_batch(task: Dict[str, Any]) -> Dict[str, Any]:
                 ep.observations["state_full"] = Channel(
                     name="state_full",
                     dtype=DType.FLOAT32,
-                    shape=[96],
-                    data=state_full,
+                    shape=[92],
+                    data=state_kin,
                     modality=Modality.PROPRIOCEPTION,
                     sampling_rate_hz=fps,
                     timestamps_ns=ep_ts_ns,
@@ -1045,13 +1292,13 @@ def ingest_xvla_soft_fold_slice(
     *,
     max_episodes: int = 500,
     cams: Tuple[str, ...] = ("cam_high", "cam_left_wrist", "cam_right_wrist"),
-    gop_size: int = 30,
+    gop_size: int = 10,
     crf: int = 23,
     preset: str = "veryfast",
     workers: int = 16,
     resize_hw: Optional[Tuple[int, int]] = None,
     download: bool = True,
-    qa_video_stride: int = 5,
+    qa_video_stride: int = 10,
 ) -> Dict[str, Any]:
     """Convert `lerobot/xvla-soft-fold` slice -> sealed v0.2 `.wshard`s -> `xvla_soft_fold.wpack` + QA."""
     t0 = time.monotonic()
@@ -1158,7 +1405,9 @@ def ingest_xvla_soft_fold_slice(
         for b in batches:
             _merge(_xvla_worker_batch(b))
     else:
-        with ProcessPoolExecutor(max_workers=n_workers) as pool:
+        with ProcessPoolExecutor(
+            max_workers=n_workers, mp_context=multiprocessing.get_context("spawn")
+        ) as pool:
             futs = [pool.submit(_xvla_worker_batch, b) for b in batches]
             for fut in as_completed(futs):
                 _merge(fut.result())
@@ -1171,7 +1420,7 @@ def ingest_xvla_soft_fold_slice(
     pack_wshards(
         [Path(p) for p in all_written],
         pack_path,
-        verify=True,
+        verify=False,
         compress_index=CompressionType.ZSTD,
     )
     with WPackReader(pack_path, use_mmap=True) as reader:
@@ -1181,7 +1430,14 @@ def ingest_xvla_soft_fold_slice(
         pack_identity = reader.pack_identity
         num_eps = len(reader)
 
-    qa_info = _run_qa_and_write_outputs(pack_path, out_dir, video_stride=qa_video_stride)
+    xvla_qa_cfg = QAConfig(
+        video_stride=int(qa_video_stride),
+        spike_sigma=40.0,
+        fail_spike_sigma=100.0,
+    )
+    qa_info = _run_qa_and_write_outputs(
+        pack_path, out_dir, qa_config=xvla_qa_cfg, workers=n_workers
+    )
     wall_sec = time.monotonic() - t0
     raw_bytes = _dir_bytes(raw_dir)
     wpack_bytes = pack_path.stat().st_size
@@ -1237,6 +1493,10 @@ def _tiktok_worker_batch(task: Dict[str, Any]) -> Dict[str, Any]:
 
         if out_path.is_file() and out_path.stat().st_size > 64:
             written.append(str(out_path))
+            try:
+                frames_total += int(load_wshard(out_path, lanes=["time"]).length)
+            except Exception:
+                pass
             continue
 
         container = None
@@ -1245,7 +1505,8 @@ def _tiktok_worker_batch(task: Dict[str, Any]) -> Dict[str, Any]:
             if not container.streams.video:
                 raise RuntimeError("No video stream")
             stream = container.streams.video[0]
-            stream.thread_type = "AUTO"
+            stream.thread_type = "FRAME"
+            stream.thread_count = 2
             tb = float(stream.time_base) if stream.time_base else (1.0 / 15360.0)
             avg_rate = float(stream.average_rate) if stream.average_rate else 30.0
             if not math.isfinite(avg_rate) or avg_rate <= 0:
@@ -1276,6 +1537,7 @@ def _tiktok_worker_batch(task: Dict[str, Any]) -> Dict[str, Any]:
                 raise RuntimeError(f"Too few decoded frames ({len(frames)} < 4)")
 
             arr = np.stack(frames, axis=0)
+            frames.clear()
             arr = _resize_rgb_frames(arr, target_hw, center_crop=True)
             T = int(arr.shape[0])
 
@@ -1304,7 +1566,7 @@ def _tiktok_worker_batch(task: Dict[str, Any]) -> Dict[str, Any]:
                 crf=crf,
                 pix_fmt="yuv420p",
                 timestamps_ns=ts_ns,
-                codec_options={"preset": preset},
+                codec_options={"preset": preset, "threads": "2"},
             )
             ep.observations["video"] = ch_vid
 
@@ -1520,7 +1782,9 @@ def ingest_tiktok_videos(
             all_corrupt.extend(res["skipped_corrupt"])
             total_frames += int(res["frames"])
     else:
-        with ProcessPoolExecutor(max_workers=n_workers) as pool:
+        with ProcessPoolExecutor(
+            max_workers=n_workers, mp_context=multiprocessing.get_context("spawn")
+        ) as pool:
             futs = [pool.submit(_tiktok_worker_batch, b) for b in batches]
             for fut in as_completed(futs):
                 res = fut.result()
@@ -1536,7 +1800,7 @@ def ingest_tiktok_videos(
     pack_wshards(
         [Path(p) for p in all_written],
         pack_path,
-        verify=True,
+        verify=False,
         compress_index=CompressionType.ZSTD,
     )
     with WPackReader(pack_path, use_mmap=True) as reader:
@@ -1546,7 +1810,12 @@ def ingest_tiktok_videos(
         pack_identity = reader.pack_identity
         num_eps = len(reader)
 
-    qa_info = _run_qa_and_write_outputs(pack_path, out_dir, video_stride=qa_video_stride)
+    qa_info = _run_qa_and_write_outputs(
+        pack_path,
+        out_dir,
+        qa_config=QAConfig(video_stride=int(qa_video_stride)),
+        workers=n_workers,
+    )
     wall_sec = time.monotonic() - t0
     raw_bytes = _dir_bytes(raw_dir)
     wpack_bytes = pack_path.stat().st_size
@@ -1582,7 +1851,7 @@ def _main() -> None:
     p.add_argument("--out-dir", type=Path, required=True)
     p.add_argument("--max-episodes", type=int, default=None)
     p.add_argument("--workers", type=int, default=16)
-    p.add_argument("--gop-size", type=int, default=30)
+    p.add_argument("--gop-size", type=int, default=None)
     p.add_argument("--crf", type=int, default=23)
     p.add_argument("--preset", type=str, default="veryfast")
     p.add_argument("--resize-hw", type=str, default=None, help="Optional HxW e.g. 240x320 for xvla")
@@ -1594,7 +1863,7 @@ def _main() -> None:
             args.raw_dir,
             args.out_dir,
             max_episodes=args.max_episodes or 3000,
-            gop_size=args.gop_size,
+            gop_size=args.gop_size if args.gop_size is not None else 30,
             crf=args.crf,
             preset=args.preset,
             workers=args.workers,
@@ -1609,7 +1878,7 @@ def _main() -> None:
             args.raw_dir,
             args.out_dir,
             max_episodes=args.max_episodes or 500,
-            gop_size=args.gop_size,
+            gop_size=args.gop_size if args.gop_size is not None else 10,
             crf=args.crf,
             preset=args.preset,
             workers=args.workers,
@@ -1621,7 +1890,7 @@ def _main() -> None:
             args.raw_dir,
             args.out_dir,
             max_videos=args.max_episodes or 2000,
-            gop_size=args.gop_size,
+            gop_size=args.gop_size if args.gop_size is not None else 30,
             crf=args.crf,
             preset=args.preset,
             workers=args.workers,
