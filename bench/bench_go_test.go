@@ -22,7 +22,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/phenomenon0/wshard/go/shard"
+	"github.com/OmenWorks/wshard/go/shard"
 )
 
 const (

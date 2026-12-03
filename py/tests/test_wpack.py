@@ -597,7 +597,7 @@ def test_wpack_passes_cli_verify_and_go_openshard(tmp_path):
                 "encoding/json"
                 "fmt"
                 "log"
-                shard "github.com/phenomenon0/wshard/go/shard"
+                shard "github.com/OmenWorks/wshard/go/shard"
             )
 
             func main() {{

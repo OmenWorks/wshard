@@ -10,7 +10,7 @@ readme = "README.md"
 license = {text = "Apache-2.0"}
 requires-python = ">=3.9"
 authors = [
-    {name = "Neumenon"}
+    {name = "OmenWorks"}
 ]
 keywords = ["robotics", "world-model", "episode", "wshard", "reinforcement-learning", "lerobot", "mcap"]
 classifiers = [
@@ -64,8 +64,8 @@ robotics = [
 wshard = "wshard.cli:main"
 
 [project.urls]
-Homepage = "https://github.com/phenomenon0/wshard"
-Documentation = "https://github.com/phenomenon0/wshard/tree/main/py"
+Homepage = "https://github.com/OmenWorks/wshard"
+Documentation = "https://github.com/OmenWorks/wshard/tree/main/py"
 
 [tool.setuptools.packages.find]
 where = ["."]

@@ -213,7 +213,7 @@ def test_go_and_python_writers_agree(tmp_path):
             "log"
             "math"
 
-            "github.com/phenomenon0/wshard/go/shard"
+            "github.com/OmenWorks/wshard/go/shard"
         )
 
         func f32Bytes(vals []float32) []byte {{
@@ -291,7 +291,7 @@ def test_python_written_episode_survives_a_go_resave(tmp_path):
             "fmt"
             "log"
 
-            "github.com/phenomenon0/wshard/go/shard"
+            "github.com/OmenWorks/wshard/go/shard"
         )
 
         func main() {{

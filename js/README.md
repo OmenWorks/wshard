@@ -16,7 +16,7 @@ Read-only TypeScript/JavaScript reader for the W-SHARD (World-Model Episode Shar
 `@wshard/core` is not on the npm registry yet. Clone and build:
 
 ```bash
-git clone https://github.com/phenomenon0/wshard.git
+git clone https://github.com/OmenWorks/wshard.git
 cd wshard/js && npm ci && npm run build
 ```
 

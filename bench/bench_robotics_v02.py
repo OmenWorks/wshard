@@ -551,7 +551,7 @@ def run_suite_b1(scratch: Path, shared: Dict[str, Any]) -> Dict[str, Any]:
             "encoding/json"
             "fmt"
             "log"
-            shard "github.com/phenomenon0/wshard/go/shard"
+            shard "github.com/OmenWorks/wshard/go/shard"
         )
         func main() {{
             p := {json.dumps(str(d3_h264_path))}
@@ -1081,7 +1081,7 @@ def run_suite_b2(scratch: Path) -> Dict[str, Any]:
             "encoding/json"
             "fmt"
             "log"
-            shard "github.com/phenomenon0/wshard/go/shard"
+            shard "github.com/OmenWorks/wshard/go/shard"
         )
         func main() {{
             p := {json.dumps(str(d5_path))}
@@ -1329,7 +1329,7 @@ def run_suite_b3(scratch: Path, shared: Dict[str, Any]) -> Dict[str, Any]:
                 "encoding/json"
                 "errors"
                 "fmt"
-                shard "github.com/phenomenon0/wshard/go/shard"
+                shard "github.com/OmenWorks/wshard/go/shard"
             )
             func main() {{
                 _, errTamper := shard.OpenWShardWithOptions({json.dumps(str(src_files[0]))}, shard.OpenWShardOptions{{

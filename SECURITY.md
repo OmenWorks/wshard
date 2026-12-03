@@ -134,7 +134,7 @@ Treat WShard files from untrusted sources as untrusted bytes:
 ## Reporting issues
 
 Please report security issues by opening a GitHub issue at
-https://github.com/phenomenon0/wshard/issues. For sensitive disclosures,
+https://github.com/OmenWorks/wshard/issues. For sensitive disclosures,
 contact the repository owner directly via the email on their GitHub profile.
 
 We do not currently operate a security bug bounty program.

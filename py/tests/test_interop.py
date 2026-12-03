@@ -749,7 +749,7 @@ def test_go_package_interop_roundtrip(tmp_path):
 
             import (
                 "log"
-                shard "github.com/phenomenon0/wshard/go/shard"
+                shard "github.com/OmenWorks/wshard/go/shard"
             )
 
             func main() {{
@@ -843,7 +843,7 @@ def test_go_package_interop_roundtrip(tmp_path):
                 "encoding/json"
                 "log"
                 "os"
-                shard "github.com/phenomenon0/wshard/go/shard"
+                shard "github.com/OmenWorks/wshard/go/shard"
             )
 
             func main() {{
@@ -949,7 +949,7 @@ def test_go_reads_python_streamed_file(tmp_path):
                 "math"
                 "os"
 
-                shard "github.com/phenomenon0/wshard/go/shard"
+                shard "github.com/OmenWorks/wshard/go/shard"
             )
 
             func floats(b []byte) []float64 {{
@@ -1100,7 +1100,7 @@ def test_go_and_python_agree_on_provenance_block(tmp_path):
 
             import (
                 "log"
-                shard "github.com/phenomenon0/wshard/go/shard"
+                shard "github.com/OmenWorks/wshard/go/shard"
             )
 
             func main() {{
@@ -1171,7 +1171,7 @@ def test_go_reads_python_provenance(tmp_path):
                 "encoding/json"
                 "fmt"
                 "log"
-                shard "github.com/phenomenon0/wshard/go/shard"
+                shard "github.com/OmenWorks/wshard/go/shard"
             )
 
             func main() {{
@@ -1320,7 +1320,7 @@ def test_provenance_max_safe_int_agrees_across_languages(tmp_path):
 
             import (
                 "log"
-                shard "github.com/phenomenon0/wshard/go/shard"
+                shard "github.com/OmenWorks/wshard/go/shard"
             )
 
             func main() {{
@@ -1388,7 +1388,7 @@ def test_go_stream_writer_seals_with_provenance(tmp_path):
                 "encoding/binary"
                 "log"
                 "math"
-                shard "github.com/phenomenon0/wshard/go/shard"
+                shard "github.com/OmenWorks/wshard/go/shard"
             )
 
             func main() {{
@@ -1478,7 +1478,7 @@ def test_python_stream_writer_seals_for_go(tmp_path):
             import (
                 "fmt"
                 "log"
-                shard "github.com/phenomenon0/wshard/go/shard"
+                shard "github.com/OmenWorks/wshard/go/shard"
             )
 
             func main() {{
@@ -1572,7 +1572,7 @@ def test_hostile_strings_canonicalize_the_same_in_both_languages(tmp_path):
             import (
                 "fmt"
                 "log"
-                shard "github.com/phenomenon0/wshard/go/shard"
+                shard "github.com/OmenWorks/wshard/go/shard"
             )
 
             func main() {{

@@ -116,15 +116,15 @@ W-SHARD is a **neutral runtime episode container**, not a database, pub/sub tran
 
 ```bash
 # Python (core — zero unpublished deps)
-pip install "git+https://github.com/phenomenon0/wshard.git#subdirectory=py"
+pip install "git+https://github.com/OmenWorks/wshard.git#subdirectory=py"
 
 # Local editable install with all robotics extras (PyAV video, HDF5, MCAP, bf16)
-git clone https://github.com/phenomenon0/wshard
+git clone https://github.com/OmenWorks/wshard
 cd wshard
 pip install -e "./py[dev,robotics]"
 
 # Go (zero-CGO)
-go get github.com/phenomenon0/wshard/go@latest
+go get github.com/OmenWorks/wshard/go@latest
 
 # TypeScript read-only reader (@wshard/core) & Browser Inspector (viewer/)
 cd js && npm ci && npm run build
@@ -355,7 +355,7 @@ save(ep, "episode.wshard")
 ### Go (Zero-CGO, `-race` Clean, Exact Identity Parity with Python)
 
 ```go
-import "github.com/phenomenon0/wshard/go/shard"
+import "github.com/OmenWorks/wshard/go/shard"
 
 // Write sealed episode (supports NONE, ZSTD, LZ4, WVID video, multi-rate, events, overlays)
 err := shard.CreateWShardWithOptions("episode.wshard", ep, shard.CreateWShardOptions{

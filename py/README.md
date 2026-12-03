@@ -28,13 +28,13 @@ save_wshard(ep, "episode.wshard")
 loaded = load_wshard("episode.wshard")
 ```
 
-See the [project README](https://github.com/phenomenon0/wshard) for the
+See the [project README](https://github.com/OmenWorks/wshard) for the
 format specification, the cross-language story, and benchmarks.
 
 ## Install
 
 ```bash
-pip install "git+https://github.com/phenomenon0/wshard.git#subdirectory=py"
+pip install "git+https://github.com/OmenWorks/wshard.git#subdirectory=py"
 ```
 
 ## Optional extras
@@ -42,7 +42,7 @@ pip install "git+https://github.com/phenomenon0/wshard.git#subdirectory=py"
 `wshard` is not on PyPI yet, so extras go on the git URL:
 
 ```bash
-GIT="git+https://github.com/phenomenon0/wshard.git#subdirectory=py"
+GIT="git+https://github.com/OmenWorks/wshard.git#subdirectory=py"
 
 pip install "wshard[robotics] @ $GIT" # video (av+pillow), hdf5, mcap, bf16
 pip install "wshard[video] @ $GIT"    # PyAV + Pillow for H.264/AV1/MJPEG blocks
@@ -56,7 +56,7 @@ pip install "wshard[dev] @ $GIT"      # pytest, build tools
 ## Status
 
 Beta. Looking for external users to test it against real robot/RL/world-model
-pipelines. Bug reports welcome at https://github.com/phenomenon0/wshard/issues.
+pipelines. Bug reports welcome at https://github.com/OmenWorks/wshard/issues.
 
 ## License
 

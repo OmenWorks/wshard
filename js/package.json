@@ -26,11 +26,11 @@
     "dreamer",
     "reinforcement-learning"
   ],
-  "author": "Neumenon",
+  "author": "OmenWorks",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
-    "url": "https://github.com/phenomenon0/wshard",
+    "url": "https://github.com/OmenWorks/wshard",
     "directory": "js"
   },
   "engines": {

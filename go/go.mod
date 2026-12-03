@@ -1,4 +1,4 @@
-module github.com/phenomenon0/wshard/go
+module github.com/OmenWorks/wshard/go
 
 go 1.23.0
 

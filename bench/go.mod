@@ -2,7 +2,7 @@ module bench
 
 go 1.23.0
 
-require github.com/phenomenon0/wshard/go v0.0.0
+require github.com/OmenWorks/wshard/go v0.0.0
 
 require (
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
@@ -12,4 +12,4 @@ require (
 	golang.org/x/sys v0.33.0 // indirect
 )
 
-replace github.com/phenomenon0/wshard/go => ../go
+replace github.com/OmenWorks/wshard/go => ../go
