@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "wshard"
-version = "0.2.0"
+version = "0.3.0"
 description = "W-SHARD: Cryptographically sealed, single-file trajectories for robotics, RL, and world models"
 readme = "README.md"
 license = {text = "Apache-2.0"}
