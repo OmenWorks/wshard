@@ -30,7 +30,7 @@
   <!-- Measured Readout Column -->
   <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12">
     <text x="676" y="58" fill="#a8421f" font-weight="600">0 leaks</text>
-    <text x="752" y="58" fill="#46453f">vs 54.7% Parquet future leak</text>
+    <text x="752" y="58" fill="#46453f">vs 54.7% Parquet leak</text>
 
     <text x="676" y="88" fill="#a8421f" font-weight="600">331–420×</text>
     <text x="752" y="88" fill="#46453f">smaller than HDF5 / NPZ</text>
