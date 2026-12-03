@@ -685,6 +685,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--epochs", type=int, default=15)
     p.add_argument("--batch-size", type=int, default=256)
     p.add_argument("--lr", type=float, default=3e-4)
+    p.add_argument("--vicreg-var-weight", type=float, default=0.0, help="VICReg variance term weight (0.0 for frozen target encoders)")
+    p.add_argument("--vicreg-cov-weight", type=float, default=0.0, help="VICReg off-diagonal covariance weight (0.0 avoids decorrelating frozen DINOv2 targets)")
     p.add_argument("--train-stride", type=int, default=2)
     p.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--bf16", action="store_true")
@@ -756,6 +758,8 @@ def main() -> None:
         "epochs": epochs,
         "batch_size": batch_size,
         "lr": args.lr,
+        "vicreg_var_weight": float(args.vicreg_var_weight),
+        "vicreg_cov_weight": float(args.vicreg_cov_weight),
         "train_stride": train_stride,
         "device": str(device),
         "bf16": use_bf16,
@@ -1157,7 +1161,15 @@ def main() -> None:
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.02)
     total_steps = max(1, epochs * len(train_loader))
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=total_steps, eta_min=args.lr * 0.05)
+    warmup_steps = max(1, int(0.05 * total_steps))
+
+    def _lr_lambda(step: int) -> float:
+        if step < warmup_steps:
+            return float(step + 1) / float(warmup_steps)
+        prog = float(step - warmup_steps) / float(max(1, total_steps - warmup_steps))
+        return 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, prog)))
+
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=_lr_lambda)
 
     amp_enabled = bool(use_bf16 and device.type == "cuda")
     epoch_history: List[Dict[str, Any]] = []
@@ -1189,8 +1201,14 @@ def main() -> None:
                 # Calibrated heteroscedastic NLL (detached z_hat prevents variance gaming)
                 sq_err = (z_hat.detach().float() - z_fut.float()).pow(2)
                 loss_nll = 0.5 * (torch.exp(-log_var.float()) * sq_err + log_var.float()).mean()
-                v_loss, c_loss = vicreg_loss(z_hat)
-                loss = loss_sl1 + 0.5 * loss_cos + 0.05 * loss_nll + 0.05 * v_loss + 0.005 * c_loss
+                v_loss, c_loss = vicreg_loss(z_hat) if (args.vicreg_var_weight > 0.0 or args.vicreg_cov_weight > 0.0) else (loss_sl1.new_tensor(0.0), loss_sl1.new_tensor(0.0))
+                loss = (
+                    loss_sl1
+                    + 0.5 * loss_cos
+                    + 0.05 * loss_nll
+                    + float(args.vicreg_var_weight) * v_loss
+                    + float(args.vicreg_cov_weight) * c_loss
+                )
 
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
