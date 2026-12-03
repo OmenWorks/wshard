@@ -60,4 +60,4 @@ pipelines. Bug reports welcome at https://github.com/phenomenon0/wshard/issues.
 
 ## License
 
-MIT.
+Apache-2.0.

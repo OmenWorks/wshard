@@ -509,4 +509,4 @@ cd golden && go run generate.go                         # Regenerate golden fixt
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+Apache-2.0 — see [LICENSE](LICENSE).
