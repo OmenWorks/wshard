@@ -65,12 +65,11 @@ from .residual import (
     quantize_delta,
     dequantize_delta,
     reconstruct_from_omen_and_delta,
-    # Gap 3: Cowrie BITMASK integration
+    # Length-prefixed packed bitmask helpers
     pack_residual_bitmask,
     unpack_residual_bitmask,
     pack_multidim_residual_bitmask,
     unpack_multidim_residual_bitmask,
-    HAS_COWRIE,
 )
 from .streaming import WShardStreamWriter, ChannelDef as StreamChannelDef
 from .chunked import (
@@ -83,6 +82,7 @@ from .video import (
     encode_video_channel,
     decode_video_frames,
     read_video_frames,
+    clear_video_decoder_pool,
 )
 from .align import (
     align_episode,
@@ -138,6 +138,7 @@ from .qa import (
     QA_REPORT_SCHEMA,
     QUARANTINE_SCHEMA,
     QA_CHECK_NAMES,
+    QA_PROFILES,
     QAConfig,
     CheckResult,
     EpisodeQAReport,
@@ -181,6 +182,7 @@ __all__ = [
     "encode_video_channel",
     "decode_video_frames",
     "read_video_frames",
+    "clear_video_decoder_pool",
     # Robotics v0.2 Pillar 2: Multi-Rate & Events
     "EventSegment",
     "EventTrack",
@@ -215,12 +217,11 @@ __all__ = [
     "quantize_delta",
     "dequantize_delta",
     "reconstruct_from_omen_and_delta",
-    # Cowrie BITMASK residuals
+    # Packed bitmask residual helpers
     "pack_residual_bitmask",
     "unpack_residual_bitmask",
     "pack_multidim_residual_bitmask",
     "unpack_multidim_residual_bitmask",
-    "HAS_COWRIE",
     # VLA Multi-Modal
     "add_multimodal_observation",
     "get_multimodal_observations",
@@ -269,6 +270,7 @@ __all__ = [
     "QA_REPORT_SCHEMA",
     "QUARANTINE_SCHEMA",
     "QA_CHECK_NAMES",
+    "QA_PROFILES",
     "QAConfig",
     "CheckResult",
     "EpisodeQAReport",

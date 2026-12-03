@@ -20,7 +20,7 @@ import json
 import math
 import os
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 
@@ -193,7 +193,7 @@ class LocalLeRobotMeta:
 
 def load_local_lerobot_meta(root: Union[str, Path]) -> LocalLeRobotMeta:
     """Load LeRobot v3 ``meta/`` from disk without requiring ``lerobot`` or ``pandas``."""
-    root_path = Path(root)
+    root_path = Path(root).expanduser()
     meta_dir = root_path / "meta"
     info = json.loads((meta_dir / "info.json").read_text(encoding="utf-8"))
     features: Dict[str, Dict[str, Any]] = dict(info["features"])
@@ -380,7 +380,7 @@ def convert_dataset(
             f"expected None or one of {sorted(VIDEO_CODEC_CONTENT_TYPE)}"
         )
 
-    out_root = Path(out_root)
+    out_root = Path(out_root).expanduser()
     out_dir = out_root / "wshard"
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -659,7 +659,7 @@ class WShardDatasetReader:
             _resolve_lerobot_helpers()
         )
 
-        self.root = Path(root)
+        self.root = Path(root).expanduser()
         if meta is None:
             meta = load_local_lerobot_meta(self.root)
         self._meta = meta

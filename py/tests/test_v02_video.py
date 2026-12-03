@@ -463,3 +463,138 @@ def test_unsupported_meta_wshard_version_rejected(tmp_path):
     bad_p.write_bytes(bytes(patched))
     with pytest.raises(ValueError, match="Unsupported meta/wshard version"):
         load_wshard(bad_p)
+
+
+def test_v03_decoder_pool_color_range_isolation_and_sps_tamper_fail_closed(tmp_path):
+    """v0.3 (Carbon P0-1): decoder pool must NOT bleed yuvj420p color range into yuv420p
+    and must NOT accept corrupt SPS-less H.264 IDR frames using stale pooled SPS/PPS."""
+    import av
+    from wshard.video import clear_video_decoder_pool, _decode_gop_run
+
+    clear_video_decoder_pool()
+    H, W = 64, 64
+    frames_full = np.full((6, H, W, 3), 180, dtype=np.uint8)
+    frames_lim = np.full((6, H, W, 3), 180, dtype=np.uint8)
+
+    ch_full = encode_video_channel(
+        "cam_full", frames_full, codec="h264", fps=10.0, gop_size=3, crf=20, pix_fmt="yuvj420p"
+    )
+    ch_lim = encode_video_channel(
+        "cam_lim", frames_lim, codec="h264", fps=10.0, gop_size=3, crf=20, pix_fmt="yuv420p"
+    )
+
+    ref_lim = decode_video_frames(ch_lim, [0, 2, 4], use_decoder_pool=False)
+    # Warm pool with yuvj420p FIRST, then decode yuv420p on pooled path
+    _ = decode_video_frames(ch_full, [0, 2, 4], use_decoder_pool=True)
+    got_lim = decode_video_frames(ch_lim, [0, 2, 4], use_decoder_pool=True)
+    np.testing.assert_array_equal(got_lim, ref_lim)
+
+    # Corrupt SPS-less H.264 IDR packet (no codec_config_b64, no inline SPS/PPS).
+    # Must fail closed even though pool has warm valid H.264 decoders!
+    bs = ch_lim.data.tobytes()
+    rec0 = ch_lim.video_index.entries[0]
+    pkt0 = bs[rec0.byte_offset : rec0.byte_offset + rec0.byte_len]
+    idr_pos = pkt0.find(b"\x00\x00\x00\x01\x65")
+    if idr_pos < 0:
+        idr_pos = pkt0.find(b"\x00\x00\x01\x65")
+    assert idr_pos >= 0
+    corrupt_idr = pkt0[idr_pos:]
+    bad_entry = VideoFrameEntry(
+        frame_idx=0, flags=VIDEO_FLAG_KEYFRAME, pts_ns=0, byte_offset=0, byte_len=len(corrupt_idr)
+    )
+    av_err = getattr(av, "FFmpegError", getattr(av, "AVError", Exception))
+    with pytest.raises((av_err, RuntimeError, ValueError)):
+        _decode_gop_run(
+            "h264",
+            W,
+            H,
+            [bad_entry],
+            corrupt_idr,
+            0,
+            0,
+            [0],
+            pix_fmt="yuv420p",
+            codec_config_b64=None,
+            use_decoder_pool=True,
+        )
+
+    clear_video_decoder_pool()
+
+
+def test_v03_standalone_read_video_frames_coalesced_3rtt(tmp_path):
+    """v0.3: standalone read_video_frames coalesces header+index+st and meta/channels+index
+    into <= 3 Range-GETs total on a single-GOP seek (down from 6)."""
+    T, H, W = 20, 64, 64
+    frames = np.zeros((T, H, W, 3), dtype=np.uint8)
+    for t in range(T):
+        frames[t, :, :, 0] = (t * 11) % 256
+    ep = Episode(id="standalone_3rtt", length=T)
+    ep.observations["cam"] = encode_video_channel(
+        "cam", frames, codec="h264", fps=20.0, gop_size=10, crf=22
+    )
+    p = tmp_path / "standalone.wshard"
+    save_wshard(ep, p)
+    raw = p.read_bytes()
+
+    class _CountingRR:
+        def __init__(self, buf: bytes):
+            self._buf = buf
+            self.calls = 0
+
+        def size(self) -> int:
+            return len(self._buf)
+
+        def read_range(self, offset: int, length: int) -> bytes:
+            self.calls += 1
+            return self._buf[offset : offset + length]
+
+    rr = _CountingRR(raw)
+    got = read_video_frames(rr, "cam", [15])
+    assert got.shape == (1, H, W, 3)
+    assert rr.calls <= 3
+    ref = decode_video_frames(ep.observations["cam"], [15], use_decoder_pool=False)
+    np.testing.assert_array_equal(got, ref)
+
+    # Also verify "signal/cam" prefix works identically to bare "cam"
+    got_prefixed = read_video_frames(p, "signal/cam", [15])
+    np.testing.assert_array_equal(got_prefixed, ref)
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="POSIX os.fork required")
+def test_v03_decoder_pool_real_posix_fork_no_deadlock_or_sigsegv(tmp_path):
+    """Carbon P0-1 regression: warming the PyAV decoder pool in the parent with
+    decoder_threads=4 (both H.264 and AV1) and then calling real os.fork() MUST
+    NOT deadlock or SIGSEGV in the child process."""
+    from wshard import clear_video_decoder_pool
+
+    T, H, W = 16, 64, 64
+    frames = np.zeros((T, H, W, 3), dtype=np.uint8)
+    for t in range(T):
+        frames[t, :, :, 0] = (t * 15) % 256
+        frames[t, :, :, 1] = ((t * 7) + 40) % 256
+
+    for codec in ("h264", "av1"):
+        ep = Episode(id=f"fork_{codec}", length=T)
+        ep.observations["cam"] = encode_video_channel(
+            "cam", frames, codec=codec, fps=20.0, gop_size=8, crf=23
+        )
+        p = tmp_path / f"fork_{codec}.wshard"
+        save_wshard(ep, p)
+        ref = decode_video_frames(ep.observations["cam"], [3], use_decoder_pool=False)
+
+        # Warm the parent thread's pool with multi-threaded FFmpeg/libdav1d context
+        _ = read_video_frames(p, "cam", [0, 2], decoder_threads=4)
+
+        pid = os.fork()
+        if pid == 0:
+            try:
+                child_got = read_video_frames(p, "cam", [3], decoder_threads=1)
+                ok = bool(np.array_equal(child_got, ref))
+                os._exit(0 if ok else 2)
+            except BaseException:
+                os._exit(3)
+        _, status = os.waitpid(pid, 0)
+        assert os.WIFEXITED(status), f"{codec} child crashed with signal {os.WTERMSIG(status)}"
+        assert os.WEXITSTATUS(status) == 0, f"{codec} child exited with {os.WEXITSTATUS(status)}"
+
+    clear_video_decoder_pool()

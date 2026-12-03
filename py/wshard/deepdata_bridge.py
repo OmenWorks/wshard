@@ -163,7 +163,7 @@ class TrajectoryIngestor:
             "env_id": ep.env_id,
             "length_T": ep.length,
             "total_reward": total_reward,
-            "file_path": os.path.abspath(path),
+            "file_path": os.path.abspath(os.path.expanduser(str(path))),
         }
         if ep.chunk_index is not None:
             metadata["chunk_index"] = ep.chunk_index

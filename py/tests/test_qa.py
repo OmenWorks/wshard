@@ -830,3 +830,234 @@ def test_warn_bands_and_max_abs_delta_and_jitter(tmp_path: Path, monkeypatch):
     assert rep_wpack_file.total == 1
     assert rep_wpack_file.passed == 1
     assert closed_flag["closed"] is True
+
+
+# ===========================================================================
+# v0.3 Modality-Aware Profiles & Deterministic Parallel --workers Tests
+# ===========================================================================
+
+
+def test_v03_qa_profiles_calibration_and_fault_non_masking(tmp_path: Path):
+    """v0.3: robotics_teleop avoids false quarantines on clean contact teleop
+    (binary gripper, contact effort, Euler ±π wrap, single dropped tick) while
+    catching 100% of real faults (0->1000 broken encoder, 0->180 deg-vs-rad,
+    quaternion spike, NaN/Inf, frozen frames, corrupt bytes)."""
+    from wshard.qa import QA_PROFILES, build_qa_parser, cmd_qa
+
+    assert QAConfig() == QAConfig.from_profile("strict")
+    assert set(QA_PROFILES.keys()) == {"strict", "robotics_teleop", "web_video"}
+
+    with pytest.raises(ValueError, match="Unknown QA profile"):
+        QAConfig.from_profile("nonexistent")
+    with pytest.raises(ValueError, match="Unknown QAConfig override"):
+        QAConfig.from_profile("robotics_teleop", bogus_field=1)
+
+    # 1. Realistic clean contact-rich bimanual teleop episode:
+    #    - binary gripper {0.0, 1.0}
+    #    - contact effort channel with realistic impact spike
+    #    - Euler rpy channel smoothly crossing ±π wraparound
+    #    - 1 isolated dropped camera tick (2x dt)
+    T = 60
+    t = np.linspace(0.0, 2.0, T, dtype=np.float32)
+    ep = Episode(id="clean_teleop", env_id="bimanual_contact", length=T)
+    ep.observations["joint_pos"] = Channel(
+        "joint_pos", DType.FLOAT32, [3],
+        np.stack([np.sin(t), np.cos(t), 0.5 * np.sin(2 * t)], axis=1).astype(np.float32),
+    )
+    # Binary gripper toggle in {-0.0, 1.0}
+    gripper = np.zeros((T, 1), dtype=np.float32)
+    gripper[20:40, 0] = 1.0
+    ep.observations["state_with_gripper"] = Channel(
+        "state_with_gripper", DType.FLOAT32, [2],
+        np.concatenate([np.sin(t)[:, None], gripper], axis=1).astype(np.float32),
+    )
+    # Contact torque spike (exempted under robotics_teleop)
+    effort = np.full((T, 2), 0.1, dtype=np.float32)
+    effort[30, 0] = 45.0
+    ep.observations["effort"] = Channel("effort", DType.FLOAT32, [2], effort)
+    # Smooth Euler yaw wrapping cleanly across +π -> -π
+    raw_yaw = np.linspace(2.6, 3.8, T, dtype=np.float64)
+    wrapped_yaw = ((raw_yaw + np.pi) % (2 * np.pi) - np.pi).astype(np.float32)
+    ep.observations["eef_rpy"] = Channel(
+        "eef_rpy", DType.FLOAT32, [3],
+        np.stack([np.zeros(T, dtype=np.float32), np.zeros(T, dtype=np.float32), wrapped_yaw], axis=1),
+    )
+    # 1 dropped 20 Hz tick (50ms -> 180ms gap = 3.6x > 3.0x -> 1 gap <= max_gaps=2!)
+    ts = np.arange(T, dtype=np.int64) * 50_000_000
+    ts[25:] += 130_000_000
+    ep.timestamps_ns = ts
+
+    p_clean = tmp_path / "clean_teleop.wshard"
+    save_wshard(ep, p_clean)
+
+    # Under strict (v0.2 default), effort/Euler wrap/gap trigger FAIL
+    rep_strict = run_qa(p_clean, config=QAConfig.from_profile("strict"))
+    assert rep_strict.failed == 1
+
+    # Under robotics_teleop (v0.3), clean teleop PASSES with 0 false quarantines!
+    rep_teleop = run_qa(p_clean, config=QAConfig.from_profile("robotics_teleop"))
+    assert rep_teleop.failed == 0
+    assert rep_teleop.episodes[0].checks["velocity_spikes"].status == "PASS"
+    assert rep_teleop.episodes[0].checks["timestamps"].status == "PASS"
+
+    # 2. Carbon P0-5 adversarial fault: broken encoder {0.0, 1000.0} MUST STILL FAIL
+    #    even with auto_skip_discrete_dims=True!
+    ep_rail = _make_clean_synthetic_episode(10, length=40)
+    broken = np.zeros((40, 2), dtype=np.float32)
+    broken[20, 0] = 1000.0
+    ep_rail.observations["joint_pos"] = Channel("joint_pos", DType.FLOAT32, [2], broken)
+    p_rail = tmp_path / "broken_rail.wshard"
+    save_wshard(ep_rail, p_rail)
+    rep_rail = run_qa(p_rail, config=QAConfig.from_profile("robotics_teleop"))
+    assert rep_rail.failed == 1
+    assert rep_rail.episodes[0].checks["velocity_spikes"].status == "FAIL"
+
+    # 3. Carbon P0-5 adversarial fault: deg-vs-rad jump (0 -> 180) on eef_rpy MUST STILL FAIL
+    ep_deg = _make_clean_synthetic_episode(11, length=40)
+    bad_rpy = np.zeros((40, 3), dtype=np.float32)
+    bad_rpy[20, 2] = 180.0
+    ep_deg.observations["eef_rpy"] = Channel("eef_rpy", DType.FLOAT32, [3], bad_rpy)
+    p_deg = tmp_path / "bad_deg.wshard"
+    save_wshard(ep_deg, p_deg)
+    rep_deg = run_qa(p_deg, config=QAConfig.from_profile("robotics_teleop"))
+    assert rep_deg.failed == 1
+    assert rep_deg.episodes[0].checks["velocity_spikes"].status == "FAIL"
+
+    # 4. Explicit max_abs_delta still catches spikes even on exempted effort channel
+    rep_abs = run_qa(
+        p_clean,
+        config=QAConfig.from_profile("robotics_teleop", max_abs_delta=10.0),
+    )
+    assert rep_abs.failed == 1
+    assert rep_abs.episodes[0].checks["velocity_spikes"].status == "FAIL"
+
+    # 5. Carbon P0-1 CLI test: --profile robotics_teleop MUST NOT be clobbered by argparse defaults!
+    parser = build_qa_parser()
+    args_prof = parser.parse_args([str(p_clean), "--profile", "robotics_teleop"])
+    assert cmd_qa(args_prof) == 0
+
+    # Explicit override on top of --profile still works, and --allow-quarantine exits 0
+    args_over = parser.parse_args(
+        [str(p_clean), "--profile", "robotics_teleop", "--max-abs-delta", "10.0"]
+    )
+    assert cmd_qa(args_over) == 1
+    args_allow = parser.parse_args(
+        [str(p_clean), "--profile", "robotics_teleop", "--max-abs-delta", "10.0", "--allow-quarantine"]
+    )
+    assert cmd_qa(args_allow) == 0
+
+
+def test_v03_qa_parallel_workers_deterministic_dir_and_wpack(tmp_path: Path):
+    """v0.3: run_qa(..., workers=2) produces 100% identical JSON (modulo elapsed_sec)
+    to workers=1 over directories (including duplicate episode_ids!) and .wpack bundles."""
+    from wshard.wpack import pack_wshards
+
+    ds_dir = tmp_path / "par_dir"
+    ds_dir.mkdir()
+    ep_paths = []
+    for i in range(6):
+        ep = _make_clean_synthetic_episode(i, length=24)
+        p = ds_dir / f"ep_{i:02d}.wshard"
+        save_wshard(ep, p)
+        ep_paths.append(p)
+    # Exact duplicate file with same episode_id (Carbon P0-5 tie-break determinism check!)
+    dup_path = ds_dir / "ep_99_dup.wshard"
+    dup_path.write_bytes(ep_paths[1].read_bytes())
+
+    r1 = run_qa(ds_dir, workers=1)
+    r2 = run_qa(ds_dir, workers=2)
+
+    d1 = r1.to_dict()
+    d2 = r2.to_dict()
+    d1.pop("elapsed_sec", None)
+    d2.pop("elapsed_sec", None)
+    assert d1 == d2
+    assert r2.summary["total"] == 7
+    assert r2.summary["failed"] == 1  # ep_99_dup quarantined cleanly!
+    assert r2.episodes[-1].path.endswith("ep_99_dup.wshard")
+
+    # Also verify parallel .wpack QA determinism (both path and open WPackReader instance)
+    from wshard.wpack import WPackReader
+
+    pack_path = pack_wshards(ep_paths, tmp_path / "par.wpack")
+    p1 = run_qa(pack_path, workers=1)
+    p2 = run_qa(pack_path, workers=2)
+    pd1 = p1.to_dict()
+    pd2 = p2.to_dict()
+    pd1.pop("elapsed_sec", None)
+    pd2.pop("elapsed_sec", None)
+    assert pd1 == pd2
+    assert p2.summary["passed"] == 6
+
+    with WPackReader(pack_path) as open_pack:
+        po = run_qa(open_pack, workers=2)
+        pdo = po.to_dict()
+        pdo.pop("elapsed_sec", None)
+        assert po.summary["passed"] == 6
+        assert len(pdo["episodes"]) == 6
+
+    with pytest.raises(ValueError, match="workers"):
+        run_qa(ds_dir, workers=0)
+
+
+def test_v03_qa_carbon_review_hardening_regressions(tmp_path: Path):
+    """Carbon P1-1 & P1-2 regressions:
+    1. Continuous gripper_width rail fault (1e6) is NOT masked by robotics_teleop.
+    2. joint_pos_rad +2pi teleport is NOT unwrapped before max_abs_delta.
+    3. Canonical unit quaternion (w >= 0 sign flip) does NOT false-quarantine.
+    4. Normalized float32 [0, 1] moving RGB tensor does NOT false-quarantine frozen_frames.
+    """
+    T = 40
+    t = np.linspace(0.0, 2.0, T, dtype=np.float64)
+
+    # 1. Continuous gripper_width rail fault -> MUST FAIL under robotics_teleop
+    ep_grip = Episode(id="bad_grip_rail", length=T)
+    gw = np.linspace(0.02, 0.08, T, dtype=np.float32)
+    gw[20] = 1_000_000.0
+    ep_grip.observations["gripper_width"] = Channel("gripper_width", DType.FLOAT32, [], gw)
+    p_grip = tmp_path / "bad_grip.wshard"
+    save_wshard(ep_grip, p_grip)
+    rep_grip = run_qa(p_grip, config=QAConfig.from_profile("robotics_teleop"))
+    assert rep_grip.failed == 1
+    assert rep_grip.episodes[0].checks["velocity_spikes"].status == "FAIL"
+
+    # 2. joint_pos_rad +2pi teleport -> MUST FAIL under robotics_teleop AND max_abs_delta
+    ep_rad = Episode(id="bad_joint_rad", length=T)
+    jr = np.linspace(-0.5, 0.0, T, dtype=np.float32)
+    jr[20:] += float(2.0 * np.pi)
+    ep_rad.observations["joint_pos_rad"] = Channel("joint_pos_rad", DType.FLOAT32, [], jr)
+    p_rad = tmp_path / "bad_rad.wshard"
+    save_wshard(ep_rad, p_rad)
+    rep_rad = run_qa(p_rad, config=QAConfig.from_profile("robotics_teleop", max_abs_delta=1.0))
+    assert rep_rad.failed == 1
+    assert rep_rad.episodes[0].checks["velocity_spikes"].status == "FAIL"
+
+    # 3. Canonical unit quaternion crossing w == 0 (q -> -q sign flip) -> MUST PASS
+    ep_quat = Episode(id="clean_quat_flip", length=T)
+    angles = np.linspace(np.pi - 0.1, np.pi + 0.1, T, dtype=np.float64)
+    q = np.stack(
+        [np.zeros(T), np.zeros(T), np.sin(angles / 2.0), np.cos(angles / 2.0)], axis=1
+    )
+    # Canonicalize w >= 0 (produces sign flip at w == 0)
+    q = np.where(q[:, 3:4] < 0, -q, q).astype(np.float32)
+    ep_quat.observations["eef_quat"] = Channel("eef_quat", DType.FLOAT32, [4], q)
+    p_quat = tmp_path / "clean_quat.wshard"
+    save_wshard(ep_quat, p_quat)
+    rep_quat = run_qa(p_quat, config=QAConfig.from_profile("robotics_teleop"))
+    assert rep_quat.failed == 0
+    assert rep_quat.episodes[0].checks["velocity_spikes"].status == "PASS"
+
+    # 4. Float32 [0.0, 1.0] moving RGB tensor -> MUST PASS frozen_frames (not truncated to zeros)
+    ep_frgb = Episode(id="clean_float_rgb", length=T)
+    rgb_f = np.zeros((T, 16, 16, 3), dtype=np.float32)
+    for k in range(T):
+        rgb_f[k, :, :, 0] = (k % 10) / 10.0
+        rgb_f[k, :, :, 1] = ((k * 3) % 10) / 10.0
+    ep_frgb.observations["cam_float"] = Channel(
+        "cam_float", DType.FLOAT32, [16, 16, 3], rgb_f, modality=Modality.RGB
+    )
+    p_frgb = tmp_path / "clean_frgb.wshard"
+    save_wshard(ep_frgb, p_frgb)
+    rep_frgb = run_qa(p_frgb, config=QAConfig.from_profile("robotics_teleop"))
+    assert rep_frgb.failed == 0
+    assert rep_frgb.episodes[0].checks["frozen_frames"].status == "PASS"

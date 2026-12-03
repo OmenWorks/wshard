@@ -9,8 +9,11 @@ from enum import Enum
 import math
 import re
 import struct
+import sys
 from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple, Union
 import numpy as np
+
+_DC_SLOTS: Dict[str, Any] = {"slots": True} if sys.version_info >= (3, 10) else {}
 
 
 # ============================================================
@@ -257,7 +260,7 @@ class VideoMeta:
             raise ValueError("VideoMeta.codec_config_b64 must be a string or None")
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, **_DC_SLOTS)
 class VideoFrameEntry:
     """Single 32-byte record in a WVID v1 video index."""
 
@@ -279,6 +282,10 @@ class VideoIndex:
     entries: List[VideoFrameEntry]
     version: int = VIDEO_INDEX_VERSION
     flags: int = 0
+    _cached_kfs: Optional[Tuple[int, ...]] = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _cached_kfs_len: int = field(default=-1, init=False, repr=False, compare=False)
 
     def validate(self, bitstream_len: Optional[int] = None) -> None:
         """Validate all WVID v1 security and monotonicity invariants (fail-closed)."""
@@ -442,15 +449,85 @@ class VideoIndex:
             )
 
         entries: List[VideoFrameEntry] = []
+        kfs: List[int] = []
         off = VIDEO_INDEX_HEADER_SIZE
+        current_kf_offset = 0
+        prev_end = 0
+        prev_pts = 0
+        unpack_rec = _VIDEO_RECORD_STRUCT.unpack_from
+
         for i in range(frame_count):
-            frame_idx, flags, pts_ns, byte_offset, byte_len, reserved = (
-                _VIDEO_RECORD_STRUCT.unpack_from(data, off)
+            frame_idx, flags, pts_ns, byte_offset, byte_len, reserved = unpack_rec(
+                data, off
             )
             if reserved != 0:
                 raise ValueError(
                     f"WVID entry {i} has non-zero reserved field: 0x{reserved:08x}"
                 )
+            if frame_idx != i:
+                raise ValueError(
+                    f"WVID entry {i} has frame_idx={frame_idx} (expected {i})"
+                )
+            if (flags & ~VIDEO_FLAG_KEYFRAME) != 0:
+                raise ValueError(
+                    f"WVID entry {i} has reserved flag bits set: 0x{flags:08x}"
+                )
+            if byte_len > MAX_VIDEO_PACKET_BYTES:
+                raise ValueError(
+                    f"WVID entry {i} byte_len {byte_len} exceeds "
+                    f"MAX_VIDEO_PACKET_BYTES ({MAX_VIDEO_PACKET_BYTES})"
+                )
+            if byte_offset + byte_len >= (1 << 64):
+                raise ValueError(f"WVID entry {i} byte span overflows uint64")
+
+            if i == 0:
+                if (flags & VIDEO_FLAG_KEYFRAME) == 0:
+                    raise ValueError(
+                        "WVID entry 0 must have VIDEO_FLAG_KEYFRAME set (stream must start with keyframe)"
+                    )
+                if byte_offset > MAX_VIDEO_PACKET_GAP_BYTES:
+                    raise ValueError(
+                        f"WVID initial byte_offset {byte_offset} at frame 0 exceeds "
+                        f"MAX_VIDEO_PACKET_GAP_BYTES ({MAX_VIDEO_PACKET_GAP_BYTES})"
+                    )
+                current_kf_offset = byte_offset
+            else:
+                if pts_ns < prev_pts:
+                    raise ValueError(
+                        f"WVID non-monotonic pts_ns at frame {i}: "
+                        f"{pts_ns} < {prev_pts}"
+                    )
+                if byte_offset < prev_end:
+                    raise ValueError(
+                        f"WVID overlapping or non-monotonic byte_offset at frame {i}: "
+                        f"{byte_offset} < prev_end {prev_end}"
+                    )
+                gap = byte_offset - prev_end
+                if gap > MAX_VIDEO_PACKET_GAP_BYTES:
+                    raise ValueError(
+                        f"WVID inter-packet gap {gap} bytes at frame {i} exceeds "
+                        f"MAX_VIDEO_PACKET_GAP_BYTES ({MAX_VIDEO_PACKET_GAP_BYTES})"
+                    )
+
+            if flags & VIDEO_FLAG_KEYFRAME:
+                current_kf_offset = byte_offset
+                kfs.append(i)
+
+            end_off = byte_offset + byte_len
+            gop_span = end_off - current_kf_offset
+            if gop_span > MAX_VIDEO_GOP_BYTES:
+                raise ValueError(
+                    f"WVID GOP byte span {gop_span} at frame {i} exceeds "
+                    f"MAX_VIDEO_GOP_BYTES ({MAX_VIDEO_GOP_BYTES})"
+                )
+
+            if bitstream_len is not None:
+                if byte_offset > bitstream_len or byte_len > bitstream_len - byte_offset:
+                    raise ValueError(
+                        f"WVID entry {i} span [{byte_offset}, "
+                        f"{end_off}) exceeds bitstream_len ({bitstream_len})"
+                    )
+
             entries.append(
                 VideoFrameEntry(
                     frame_idx=frame_idx,
@@ -460,16 +537,25 @@ class VideoIndex:
                     byte_len=byte_len,
                 )
             )
+            prev_end = end_off
+            prev_pts = pts_ns
             off += VIDEO_INDEX_RECORD_SIZE
 
         idx = cls(entries=entries, version=version, flags=hdr_flags)
-        idx.validate(bitstream_len=bitstream_len)
+        idx._cached_kfs = tuple(kfs)
+        idx._cached_kfs_len = frame_count
         return idx
 
-    def _keyframe_indices(self) -> List[int]:
-        return [
+    def _keyframe_indices(self) -> Tuple[int, ...]:
+        n = len(self.entries)
+        if self._cached_kfs is not None and self._cached_kfs_len == n:
+            return self._cached_kfs
+        kfs = tuple(
             i for i, rec in enumerate(self.entries) if (rec.flags & VIDEO_FLAG_KEYFRAME)
-        ]
+        )
+        self._cached_kfs = kfs
+        self._cached_kfs_len = n
+        return kfs
 
     def enclosing_gop(self, frame_idx: int) -> Tuple[int, int, int]:
         """Return ``(keyframe_idx, byte_offset, byte_len_up_to_frame)``."""
@@ -478,11 +564,11 @@ class VideoIndex:
         n = len(self.entries)
         if frame_idx < 0 or frame_idx >= n:
             raise IndexError(f"frame_idx {frame_idx} out of range [0, {n})")
-        kf = frame_idx
-        while kf >= 0 and (self.entries[kf].flags & VIDEO_FLAG_KEYFRAME) == 0:
-            kf -= 1
-        if kf < 0:
+        kfs = self._keyframe_indices()
+        pos = bisect_right(kfs, frame_idx) - 1
+        if pos < 0:
             raise ValueError(f"No preceding keyframe found for frame {frame_idx}")
+        kf = kfs[pos]
         start_byte = self.entries[kf].byte_offset
         end_byte = self.entries[frame_idx].byte_offset + self.entries[frame_idx].byte_len
         span_len = end_byte - start_byte

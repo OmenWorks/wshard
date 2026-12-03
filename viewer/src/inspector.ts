@@ -33,6 +33,7 @@ import {
   resolveEntryCompression,
   isCompressed,
   dtypeSize,
+  actionBlock,
   signalBlock,
   indexBlock,
   decodeInt64,
@@ -87,7 +88,7 @@ export interface ParsedBlockPath {
   timeLane?: string;
 }
 
-export type IdentityStatusKind = 'VERIFIED' | 'TAMPERED' | 'UNSEALED';
+export type IdentityStatusKind = 'VERIFIED' | 'TAMPERED' | 'UNSEALED' | 'UNVERIFIED';
 
 export interface IdentityVerificationResult {
   status: IdentityStatusKind;
@@ -96,6 +97,33 @@ export interface IdentityVerificationResult {
   leafCount: number;
   detail: string;
   error?: string;
+}
+
+export type OverlayLinkStatus =
+  | 'LINK_VERIFIED'
+  | 'PARENT_MISMATCH'
+  | 'BASE_UNSEALED'
+  | 'BASE_TAMPERED'
+  | 'OVERLAY_TAMPERED'
+  | 'MISSING_OVERLAY_META'
+  | 'LENGTH_MISMATCH'
+  | 'CONFLICT';
+
+export interface AttachedOverlayReport {
+  fileName: string;
+  overlayKind: string;
+  parentEpisodeId: string;
+  claimedParentIdentity: string;
+  linkStatus: OverlayLinkStatus;
+  overlayIdentity: IdentityVerificationResult;
+  addedBlocks: string[];
+  overriddenBlocks: string[];
+  detail: string;
+}
+
+export interface OverlayBufferInput {
+  name: string;
+  data: ArrayBuffer | Uint8Array;
 }
 
 export interface TimebaseSummary {
@@ -136,6 +164,7 @@ export interface EpisodeSummary {
   provenance: ProvenanceMeta | null;
   overlay: OverlayMeta | null;
   models: ModelDef[];
+  attachedOverlays?: AttachedOverlayReport[];
 }
 
 export type BlockSortKey =
@@ -170,6 +199,7 @@ export interface BlockInventoryRow {
   compressionRatio: number;
   vsRawVideoRatio?: number;
   checksumHex: string;
+  sourceFile?: string;
 }
 
 export interface TimelineModel {
@@ -217,6 +247,8 @@ export interface InspectedCameraChannel {
   videoSummary?: VideoChannelSummary;
   /** Internal lazy cache for decoded tensor camera block */
   _cachedRawBytes?: Uint8Array;
+  /** Internal owning reader (base or attached overlay) for multi-file camera reads */
+  _ownerReader?: WShardReader;
 }
 
 export interface WebCodecsConfigCandidate {
@@ -503,9 +535,9 @@ export function formatBytes(bytes: number | bigint): string {
   const v = Number(bytes);
   if (!Number.isFinite(v) || v < 0) return '0 B';
   if (v < 1024) return `${v} B`;
-  if (v < 1024 * 1024) return `${(v / 1024).toFixed(1)} KB`;
-  if (v < 1024 * 1024 * 1024) return `${(v / (1024 * 1024)).toFixed(2)} MB`;
-  return `${(v / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  if (v < 1024 * 1024) return `${(v / 1024).toFixed(1)} KiB`;
+  if (v < 1024 * 1024 * 1024) return `${(v / (1024 * 1024)).toFixed(2)} MiB`;
+  return `${(v / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
 }
 
 export function formatDurationNs(ns: number): string {
@@ -898,11 +930,13 @@ function resolveChannelMaps(reader: WShardReader): {
   videoByIndexBlock: Map<string, ChannelDef>;
   byTimeBlock: Map<string, ChannelDef>;
   signalChannelById: Map<string, ChannelDef>;
+  actionChannelById: Map<string, ChannelDef>;
 } {
   const byPrimaryBlock = new Map<string, ChannelDef>();
   const videoByIndexBlock = new Map<string, ChannelDef>();
   const byTimeBlock = new Map<string, ChannelDef>();
   const signalChannelById = new Map<string, ChannelDef>();
+  const actionChannelById = new Map<string, ChannelDef>();
 
   const channels = reader.channelsMeta?.channels ?? [];
   for (const ch of channels) {
@@ -920,6 +954,8 @@ function resolveChannelMaps(reader: WShardReader): {
     byPrimaryBlock.set(primary, ch);
     if (primary.startsWith('signal/')) {
       signalChannelById.set(ch.id, ch);
+    } else if (primary.startsWith('action/')) {
+      actionChannelById.set(ch.id, ch);
     }
 
     const sigEntry = reader.getEntry(primary);
@@ -966,7 +1002,13 @@ function resolveChannelMaps(reader: WShardReader): {
     }
   }
 
-  return { byPrimaryBlock, videoByIndexBlock, byTimeBlock, signalChannelById };
+  return {
+    byPrimaryBlock,
+    videoByIndexBlock,
+    byTimeBlock,
+    signalChannelById,
+    actionChannelById,
+  };
 }
 
 function classifyVisualChannel(
@@ -1086,189 +1128,161 @@ export function sortBlockInventory(
 // Main Episode Inspection Pipeline
 // ============================================================
 
-export async function inspectEpisodeBuffer(
-  data: ArrayBuffer | Uint8Array,
-  options: { verifyIdentity?: boolean } = {}
-): Promise<InspectedEpisode> {
+const MAX_INFERRED_RESIDUAL_DIMS = 4096;
+
+/**
+ * Lightweight probe to check whether a `.wshard` buffer carries a `meta/overlay` block.
+ * Used by the browser UI to partition multi-file drops into (1 base + N overlays).
+ */
+export async function peekIsOverlayShard(data: ArrayBuffer | Uint8Array): Promise<boolean> {
   const u8 = data instanceof Uint8Array ? data : new Uint8Array(data);
   const reader = await WShardReader.openBuffer(u8);
+  try {
+    return reader.overlayMeta !== null || reader.hasBlock('meta/overlay');
+  } finally {
+    await reader.close();
+  }
+}
 
-  const hdr = reader.shardHeader!;
-  const wshardMeta = reader.wshardMeta!;
-  const epMeta = reader.episodeMeta!;
+function isOverlayMergeableBlock(name: string): boolean {
+  const parsed = parseBlockRole(name);
+  switch (parsed.role) {
+    case 'signal':
+    case 'action':
+    case 'video_index':
+    case 'omen':
+    case 'uncert':
+    case 'residual':
+    case 'event':
+    case 'channel_time':
+    case 'reward':
+    case 'done':
+    case 'truncation':
+      return true;
+    default:
+      return false;
+  }
+}
+
+interface ActiveBlockRecord {
+  entry: IndexEntry;
+  ownerReader: WShardReader;
+  ownerCompDefault: CompressionType;
+  ownerResidualEncoding: string;
+  sourceFile?: string;
+}
+
+async function buildInspectedEpisode(
+  baseReader: WShardReader,
+  baseByteLength: number,
+  baseIdentity: IdentityVerificationResult,
+  acceptedOverlays: Array<{
+    fileName: string;
+    reader: WShardReader;
+    byteLength: number;
+    allowOverride: boolean;
+  }>,
+  attachedOverlayReports?: AttachedOverlayReport[]
+): Promise<InspectedEpisode> {
+  const hdr = baseReader.shardHeader!;
+  const wshardMeta = baseReader.wshardMeta!;
+  const epMeta = baseReader.episodeMeta!;
   const compDefault = compressionFromByte(hdr.compressionDefault);
+  const baseResidualEncoding = wshardMeta.residual_encoding ?? 'raw';
 
-  const { byPrimaryBlock, videoByIndexBlock, byTimeBlock, signalChannelById } =
-    resolveChannelMaps(reader);
+  // Merge channel maps (base first, then accepted overlays in order)
+  const baseMaps = resolveChannelMaps(baseReader);
+  const byPrimaryBlock = new Map<string, ChannelDef>(baseMaps.byPrimaryBlock);
+  const videoByIndexBlock = new Map<string, ChannelDef>(baseMaps.videoByIndexBlock);
+  const byTimeBlock = new Map<string, ChannelDef>(baseMaps.byTimeBlock);
+  const signalChannelById = new Map<string, ChannelDef>(baseMaps.signalChannelById);
+  const actionChannelById = new Map<string, ChannelDef>(baseMaps.actionChannelById);
 
-  // Verify cryptographic identity (live SHA-256 leaf re-hash unless explicitly skipped)
-  const identity: IdentityVerificationResult =
-    options.verifyIdentity === false
-      ? reader.hasBlock(BLOCK_META_IDENTITY)
-        ? {
-            status: 'VERIFIED',
-            hex: reader.episodeIdentity,
-            claimedHex: reader.episodeIdentity,
-            leafCount: Object.keys(reader.identityMeta?.entries ?? {}).length,
-            detail: 'Sealed episode identity loaded',
-          }
-        : {
-            status: 'UNSEALED',
-            hex: null,
-            claimedHex: null,
-            leafCount: 0,
-            detail: 'No meta/identity seal present in episode',
-          }
-      : await verifyReaderIdentity(reader);
+  // Merge active blocks (base blocks + accepted overlay mergeable data/event blocks)
+  const activeBlockMap = new Map<string, ActiveBlockRecord>();
+  const activeBlockOrder: string[] = [];
+  for (const entry of baseReader.indexEntries()) {
+    activeBlockMap.set(entry.name, {
+      entry,
+      ownerReader: baseReader,
+      ownerCompDefault: compDefault,
+      ownerResidualEncoding: baseResidualEncoding,
+    });
+    activeBlockOrder.push(entry.name);
+  }
 
-  // Preload WVID video indices so block inventory & camera inspector know frame/keyframe counts
-  const parsedVideoIndices = new Map<string, VideoIndex>();
-  for (const ch of reader.channelsMeta?.channels ?? []) {
-    const primary = ch.signal_block ?? signalBlock(ch.id);
-    const entry = reader.getEntry(primary);
-    if (!entry) continue;
-    if (classifyVisualChannel(ch, entry) === 'video') {
-      const idxBlk = ch.index_block ?? indexBlock(ch.id);
-      if (reader.hasBlock(idxBlk)) {
-        const vIdx = await reader.getVideoIndex(ch.id);
-        parsedVideoIndices.set(primary, vIdx);
+  for (const ov of acceptedOverlays) {
+    const ovHdr = ov.reader.shardHeader!;
+    const ovComp = compressionFromByte(ovHdr.compressionDefault);
+    const ovResEnc = ov.reader.wshardMeta?.residual_encoding ?? baseResidualEncoding;
+    const ovMaps = resolveChannelMaps(ov.reader);
+
+    const ovAcceptedBlocks = new Set<string>();
+    for (const entry of ov.reader.indexEntries()) {
+      if (!isOverlayMergeableBlock(entry.name)) continue;
+      ovAcceptedBlocks.add(entry.name);
+      if (!activeBlockMap.has(entry.name)) {
+        activeBlockOrder.push(entry.name);
+      }
+      activeBlockMap.set(entry.name, {
+        entry,
+        ownerReader: ov.reader,
+        ownerCompDefault: ovComp,
+        ownerResidualEncoding: ovResEnc,
+        sourceFile: ov.fileName,
+      });
+    }
+
+    for (const [k, v] of ovMaps.byPrimaryBlock.entries()) {
+      if (!ovAcceptedBlocks.has(k)) continue;
+      if (ov.allowOverride || !byPrimaryBlock.has(k)) byPrimaryBlock.set(k, v);
+    }
+    for (const [k, v] of ovMaps.videoByIndexBlock.entries()) {
+      if (!ovAcceptedBlocks.has(k)) continue;
+      if (ov.allowOverride || !videoByIndexBlock.has(k)) videoByIndexBlock.set(k, v);
+    }
+    for (const [k, v] of ovMaps.byTimeBlock.entries()) {
+      if (!ovAcceptedBlocks.has(k)) continue;
+      if (ov.allowOverride || !byTimeBlock.has(k)) byTimeBlock.set(k, v);
+    }
+    for (const [k, v] of ovMaps.signalChannelById.entries()) {
+      const primary = v.signal_block ?? signalBlock(v.id);
+      if (!ovAcceptedBlocks.has(primary)) continue;
+      if (ov.allowOverride || (!signalChannelById.has(k) && !actionChannelById.has(k))) {
+        signalChannelById.set(k, v);
+      }
+    }
+    for (const [k, v] of ovMaps.actionChannelById.entries()) {
+      const primary = actionBlock(v.id);
+      if (!ovAcceptedBlocks.has(primary)) continue;
+      if (ov.allowOverride || (!actionChannelById.has(k) && !signalChannelById.has(k))) {
+        actionChannelById.set(k, v);
       }
     }
   }
 
-  // Build full Block Inventory rows
-  const entries = reader.indexEntries();
-  let totalDiskBytes = 0;
-  let totalOrigBytes = 0;
-  let compressedBlocks = 0;
+  const activeRecords: ActiveBlockRecord[] = activeBlockOrder
+    .map((n) => activeBlockMap.get(n)!)
+    .filter(Boolean);
 
-  const blocks: BlockInventoryRow[] = entries.map((entry, idx) => {
-    const parsed = parseBlockRole(entry.name);
-    const codec = resolveEntryCompression(entry, compDefault);
-    const compressed = isCompressed(entry);
-    if (compressed) compressedBlocks++;
-
-    const diskSize = Number(entry.diskSize);
-    const origSize = Number(entry.origSize);
-    totalDiskBytes += diskSize;
-    totalOrigBytes += origSize;
-
-    const ch =
-      byPrimaryBlock.get(entry.name) ??
-      videoByIndexBlock.get(entry.name) ??
-      byTimeBlock.get(entry.name);
-
-    const shardCt = contentTypeName(entry.contentType);
-    let ctLabel = shardCt;
-    if (entry.contentType === CONTENT_TYPE_VIDEO) {
-      ctLabel = ch?.content_type ? `video (${ch.content_type})` : 'video';
-    } else if (entry.contentType === CONTENT_TYPE_BLOB && parsed.role === 'video_index') {
-      ctLabel = 'blob (WVID)';
-    } else if (entry.contentType === CONTENT_TYPE_UNKNOWN) {
-      if (parsed.role === 'meta' || parsed.role === 'event') ctLabel = 'json';
-      else if (parsed.role === 'video_index') ctLabel = 'blob (WVID)';
-      else if (ch?.content_type) ctLabel = ch.content_type;
-      else ctLabel = 'tensor';
-    } else if (entry.contentType === CONTENT_TYPE_TENSOR && ch?.content_type) {
-      ctLabel = `tensor (${ch.content_type})`;
-    }
-
-    let dtype = '—';
-    let shape = '—';
-    let vsRawVideoRatio: number | undefined;
-
-    if (parsed.role === 'meta' || parsed.role === 'event') {
-      dtype = 'json';
-      shape = `${origSize} B`;
-    } else if (parsed.role === 'video_index') {
-      dtype = 'wvid.v1';
-      const sigName = ch?.signal_block ?? (parsed.channelId ? `signal/${parsed.channelId}` : '');
-      const vIdx = parsedVideoIndices.get(sigName);
-      shape = vIdx ? `${vIdx.frameCount} frames (${vIdx.keyframeCount} KF)` : 'WVID';
-    } else if (parsed.role === 'reward') {
-      dtype = 'f32';
-      shape = `[${Math.floor(origSize / 4)}]`;
-    } else if (parsed.role === 'done' || parsed.role === 'truncation') {
-      dtype = 'bool';
-      shape = `[${origSize}]`;
-    } else if (parsed.role === 'time_ticks') {
-      dtype = 'i32';
-      shape = `[${Math.floor(origSize / 4)}]`;
-    } else if (parsed.role === 'time_timestamps_ns' || parsed.role === 'channel_time') {
-      dtype = 'i64';
-      shape = `[${Math.floor(origSize / 8)}]`;
-    } else if (parsed.role === 'residual') {
-      dtype = 'bitmask';
-      const targetCh = parsed.channelId ? signalChannelById.get(parsed.channelId) : undefined;
-      const d = targetCh ? shapeStepElements(targetCh.shape) : 1;
-      const t = epMeta.length_T;
-      const bytesPerDim = Math.ceil(Math.max(1, t) / 8);
-      const isMulti =
-        d > 1 && (origSize === d * bytesPerDim || origSize === d * (4 + bytesPerDim));
-      shape = isMulti ? `[${t}, ${d}]` : `[${t}]`;
-    } else if (ch) {
-      dtype = ch.dtype;
-      if (
-        ch.modality === 'video' ||
-        ch.video !== undefined ||
-        entry.contentType === CONTENT_TYPE_VIDEO
-      ) {
-        const vm = ch.video;
-        const vIdx = parsedVideoIndices.get(entry.name);
-        const fCount = vIdx?.frameCount ?? ch.length ?? epMeta.length_T;
-        const w = safePositiveInt(vm?.width) ?? ch.shape[1] ?? 0;
-        const h = safePositiveInt(vm?.height) ?? ch.shape[0] ?? 0;
-        const vmCodec = safeCodecString(vm?.codec, 'video');
-        const vmFps = safeFinitePositiveNumber(vm?.fps) ?? 30;
-        const vmGop = safePositiveInt(vm?.gop_size) ?? 1;
-        shape = vm
-          ? `${w}×${h} · ${vmCodec.toUpperCase()} @ ${vmFps}fps (GOP ${vmGop}, ${fCount}f)`
-          : `[${fCount}, ${ch.shape.join(', ')}]`;
-        const rawBytes = fCount * w * h * 3;
-        if (origSize > 0 && rawBytes > 0) {
-          vsRawVideoRatio = rawBytes / origSize;
-        }
-      } else {
-        const elemSz = dtypeSize(ch.dtype);
-        const stepElems = shapeStepElements(ch.shape);
-        const steps = stepElems * elemSz > 0 ? Math.floor(origSize / (stepElems * elemSz)) : 0;
-        shape =
-          ch.shape.length > 0 ? `[${steps}, ${ch.shape.join(', ')}]` : `[${steps}]`;
+  // Preload WVID video indices from owning readers
+  const parsedVideoIndices = new Map<string, VideoIndex>();
+  const visualChannelDefs: Array<{ ch: ChannelDef; rec: ActiveBlockRecord }> = [];
+  for (const [primary, ch] of byPrimaryBlock.entries()) {
+    const rec = activeBlockMap.get(primary);
+    if (!rec) continue;
+    const kind = classifyVisualChannel(ch, rec.entry);
+    if (!kind) continue;
+    visualChannelDefs.push({ ch, rec });
+    if (kind === 'video') {
+      const idxBlk = ch.index_block ?? indexBlock(ch.id);
+      const idxRec = activeBlockMap.get(idxBlk);
+      if (idxRec) {
+        const vIdx = await idxRec.ownerReader.getVideoIndex(ch.id);
+        parsedVideoIndices.set(primary, vIdx);
       }
-    } else if (parsed.role === 'omen' || parsed.role === 'uncert') {
-      // Infer from target signal channel if omitted from meta/channels
-      const targetCh = parsed.channelId ? signalChannelById.get(parsed.channelId) : undefined;
-      dtype = targetCh?.dtype ?? 'f32';
-      const elemSz = dtypeSize(dtype as DType);
-      const t = epMeta.length_T > 0 ? epMeta.length_T : 1;
-      const stepElems = t * elemSz > 0 ? Math.max(1, Math.floor(origSize / (t * elemSz))) : 1;
-      shape = stepElems > 1 ? `[${t}, ${stepElems}]` : `[${t}]`;
     }
-
-    const compressionRatio = diskSize > 0 && origSize > 0 ? origSize / diskSize : 1.0;
-
-    return {
-      index: idx,
-      name: entry.name,
-      namespace: parsed.namespace,
-      role: parsed.role,
-      channelId: parsed.channelId,
-      codec,
-      compressed,
-      contentTypeCode: entry.contentType,
-      shardContentType: shardCt,
-      contentTypeLabel: ctLabel,
-      dtype,
-      shape,
-      diskSize,
-      diskSizeBigInt: entry.diskSize,
-      origSize,
-      origSizeBigInt: entry.origSize,
-      compressionRatio,
-      vsRawVideoRatio,
-      checksumHex: `0x${entry.checksum.toString(16).padStart(8, '0')}`,
-    };
-  });
+  }
 
   // Load master timebase & per-channel timelines
   const tb = epMeta.timebase ?? { type: 'ticks' as const };
@@ -1285,12 +1299,12 @@ export async function inspectEpisodeBuffer(
     typeof tb.epoch_ns_str === 'string' && tb.epoch_ns_str.length > 0 ? tb.epoch_ns_str : null;
   const originEpochNs = parseEpochOriginNs(epochNsStr ?? undefined);
 
-  const ticks = reader.hasBlock(BLOCK_TIME_TICKS) ? await reader.getTimeTicks() : null;
-  const rawTimestampsNs = reader.hasBlock(BLOCK_TIME_TIMESTAMPS_NS)
-    ? await reader.getTimeTimestampsNs()
+  const ticks = baseReader.hasBlock(BLOCK_TIME_TICKS) ? await baseReader.getTimeTicks() : null;
+  const rawTimestampsNs = baseReader.hasBlock(BLOCK_TIME_TIMESTAMPS_NS)
+    ? await baseReader.getTimeTimestampsNs()
     : null;
 
-  // Helper to load per-channel relative timestamps if present
+  // Helper to load per-channel relative timestamps from active merged blocks
   const channelRelNsCache = new Map<string, Float64Array | null>();
   let anyPerChannelTime = false;
   let maxObservedRelNs = 0;
@@ -1303,12 +1317,13 @@ export async function inspectEpisodeBuffer(
     const key = timeBlockName ?? fallbackBlockName ?? '';
     if (!key) return null;
     if (channelRelNsCache.has(key)) return channelRelNsCache.get(key)!;
-    if (!reader.hasBlock(key)) {
+    const rec = activeBlockMap.get(key);
+    if (!rec) {
       channelRelNsCache.set(key, null);
       return null;
     }
     anyPerChannelTime = true;
-    const raw = await reader.readBlock(key);
+    const raw = await rec.ownerReader.readBlock(key);
     const i64 = decodeInt64(raw);
     const rel = timestampsToRelativeNs(i64, originEpochNs);
     if (rel.length > 0 && rel[rel.length - 1] > maxObservedRelNs) {
@@ -1325,12 +1340,9 @@ export async function inspectEpisodeBuffer(
   const cameras: InspectedCameraChannel[] = [];
   const cameraBlockNames = new Set<string>();
 
-  for (const ch of reader.channelsMeta?.channels ?? []) {
-    const sigBlk = ch.signal_block ?? signalBlock(ch.id);
-    const sigEntry = reader.getEntry(sigBlk);
-    if (!sigEntry) continue;
-
-    const camKind = classifyVisualChannel(ch, sigEntry);
+  for (const { ch, rec } of visualChannelDefs) {
+    const sigBlk = rec.entry.name;
+    const camKind = classifyVisualChannel(ch, rec.entry);
     if (!camKind) continue;
 
     cameraBlockNames.add(sigBlk);
@@ -1338,7 +1350,8 @@ export async function inspectEpisodeBuffer(
 
     if (camKind === 'video') {
       const idxBlk = ch.index_block ?? indexBlock(ch.id);
-      const vIdx = parsedVideoIndices.get(sigBlk) ?? (await reader.getVideoIndex(ch.id));
+      const vIdx =
+        parsedVideoIndices.get(sigBlk) ?? (await rec.ownerReader.getVideoIndex(ch.id));
       const ptsRelNs =
         perChanRelNs ??
         timestampsToRelativeNs(
@@ -1351,7 +1364,7 @@ export async function inspectEpisodeBuffer(
       if (vIdx.frameCount > maxChannelSamples) {
         maxChannelSamples = vIdx.frameCount;
       }
-      if (vIdx.frameCount !== epMeta.length_T) {
+      if (epMeta.length_T > 0 && vIdx.frameCount !== epMeta.length_T) {
         anyPerChannelTime = true;
       }
 
@@ -1376,7 +1389,7 @@ export async function inspectEpisodeBuffer(
         typeof ch.video?.codec_config_b64 === 'string' && ch.video.codec_config_b64.length > 0
           ? ch.video.codec_config_b64
           : undefined;
-      const bitstreamBytes = Number(sigEntry.origSize);
+      const bitstreamBytes = Number(rec.entry.origSize);
       const rawRgbEquivalentBytes = vIdx.frameCount * w * h * 3;
       const vsRgbCompressionRatio =
         bitstreamBytes > 0 && rawRgbEquivalentBytes > 0
@@ -1421,13 +1434,14 @@ export async function inspectEpisodeBuffer(
           rawRgbEquivalentBytes,
           vsRgbCompressionRatio,
         },
+        _ownerReader: rec.ownerReader,
       });
     } else if (camKind === 'raw_rgb') {
       const h = ch.shape[0];
       const w = ch.shape[1];
       const c = ch.shape[2];
       const stepBytes = h * w * c;
-      const frameCount = stepBytes > 0 ? Math.floor(Number(sigEntry.origSize) / stepBytes) : 0;
+      const frameCount = stepBytes > 0 ? Math.floor(Number(rec.entry.origSize) / stepBytes) : 0;
       if (frameCount > maxChannelSamples) maxChannelSamples = frameCount;
 
       cameras.push({
@@ -1442,12 +1456,13 @@ export async function inspectEpisodeBuffer(
         frameCount,
         samplingRateHz: safeFinitePositiveNumber(ch.sampling_rate_hz),
         sampleRelNs: perChanRelNs,
+        _ownerReader: rec.ownerReader,
       });
     } else {
       const h = ch.shape[0];
       const w = ch.shape[1];
       const stepBytes = h * w * dtypeSize(ch.dtype);
-      const frameCount = stepBytes > 0 ? Math.floor(Number(sigEntry.origSize) / stepBytes) : 0;
+      const frameCount = stepBytes > 0 ? Math.floor(Number(rec.entry.origSize) / stepBytes) : 0;
       if (frameCount > maxChannelSamples) maxChannelSamples = frameCount;
 
       cameras.push({
@@ -1462,32 +1477,106 @@ export async function inspectEpisodeBuffer(
         frameCount,
         samplingRateHz: safeFinitePositiveNumber(ch.sampling_rate_hz),
         sampleRelNs: perChanRelNs,
+        _ownerReader: rec.ownerReader,
       });
     }
   }
 
-  // Decode Omen, Uncert, and Residual blocks grouped by target channelId
+  // Pass 1: Decode plottable signal/* & action/* tracks FIRST so step counts and
+  // target channel definitions (including action/*) are known before decoding residuals.
+  const basePlotTracks: InspectedPlotTrack[] = [];
+  const signalPlotIds = new Set<string>();
+  const actionPlotTracks: InspectedPlotTrack[] = [];
+
+  for (const rec of activeRecords) {
+    const entry = rec.entry;
+    if (cameraBlockNames.has(entry.name)) continue;
+    const parsed = parseBlockRole(entry.name);
+
+    if ((parsed.role === 'signal' || parsed.role === 'action') && parsed.channelId) {
+      const chDef = byPrimaryBlock.get(entry.name);
+      if (!chDef) continue;
+
+      const dims = shapeStepElements(chDef.shape);
+      if (dims > 128) continue;
+
+      const raw = await rec.ownerReader.readBlock(entry.name);
+      const decoded = decodeNumericTensor(raw, chDef.dtype, dims);
+      const lanePrefix = parsed.role === 'signal' ? 'signal' : 'action';
+      const relNs = await loadChannelRelNs(
+        chDef.time_block,
+        `time/${lanePrefix}/${parsed.channelId}`
+      );
+      if (decoded.steps > maxChannelSamples) maxChannelSamples = decoded.steps;
+      if (epMeta.length_T > 0 && decoded.steps !== epMeta.length_T) {
+        anyPerChannelTime = true;
+      }
+
+      const track: InspectedPlotTrack = {
+        id: entry.name,
+        blockName: entry.name,
+        lane: parsed.role,
+        channelId: parsed.channelId,
+        dtype: chDef.dtype,
+        steps: decoded.steps,
+        dims: decoded.dims,
+        shape: [...chDef.shape],
+        unit: chDef.unit,
+        samplingRateHz: safeFinitePositiveNumber(chDef.sampling_rate_hz),
+        values: decoded.values,
+        min: decoded.min,
+        max: decoded.max,
+        sampleRelNs: relNs,
+        omenOverlays: [],
+        uncertOverlays: [],
+        residualOverlay: null,
+      };
+      basePlotTracks.push(track);
+      if (parsed.role === 'signal') {
+        signalPlotIds.add(parsed.channelId);
+      } else {
+        actionPlotTracks.push(track);
+      }
+    }
+  }
+
+  const soleActionDef: ChannelDef | undefined =
+    actionChannelById.size === 1 ? Array.from(actionChannelById.values())[0] : undefined;
+
+  const lookupTargetChannelDef = (channelId: string): ChannelDef | undefined => {
+    return (
+      signalChannelById.get(channelId) ??
+      actionChannelById.get(channelId) ??
+      (channelId === 'action' ? soleActionDef : undefined)
+    );
+  };
+
+  // Pass 2: Decode Omen & Uncert blocks (resolving target across signal/* AND action/*)
   const omensByChannel = new Map<string, OmenOverlaySeries[]>();
   const uncertsByChannel = new Map<string, UncertOverlaySeries[]>();
   const residualsByChannel = new Map<string, ResidualOverlaySeries>();
 
-  for (const entry of entries) {
+  for (const rec of activeRecords) {
+    const entry = rec.entry;
     const parsed = parseBlockRole(entry.name);
     if (parsed.role === 'omen' && parsed.channelId && parsed.modelId) {
       const chDef = byPrimaryBlock.get(entry.name);
-      const targetSig = signalChannelById.get(parsed.channelId);
-      const dt: DType = chDef?.dtype ?? targetSig?.dtype ?? 'f32';
+      const targetDef = lookupTargetChannelDef(parsed.channelId);
+      const dt: DType = chDef?.dtype ?? targetDef?.dtype ?? 'f32';
       const elemSz = dtypeSize(dt);
+      const raw = await rec.ownerReader.readBlock(entry.name);
+      const refSteps = epMeta.length_T > 0 ? epMeta.length_T : maxChannelSamples;
       let dims = chDef
         ? shapeStepElements(chDef.shape)
-        : targetSig
-          ? shapeStepElements(targetSig.shape)
-          : 1;
-      const raw = await reader.readBlock(entry.name);
+        : targetDef
+          ? shapeStepElements(targetDef.shape)
+          : refSteps > 0 && raw.byteLength % (refSteps * elemSz) === 0
+            ? Math.max(1, raw.byteLength / (refSteps * elemSz))
+            : 1;
       if (raw.byteLength % (dims * elemSz) !== 0) {
         dims =
-          epMeta.length_T > 0 && raw.byteLength % (epMeta.length_T * elemSz) === 0
-            ? Math.max(1, raw.byteLength / (epMeta.length_T * elemSz))
+          refSteps > 0 && raw.byteLength % (refSteps * elemSz) === 0
+            ? Math.max(1, raw.byteLength / (refSteps * elemSz))
             : 1;
       }
       const decoded = decodeNumericTensor(raw, dt, dims);
@@ -1518,15 +1607,18 @@ export async function inspectEpisodeBuffer(
       parsed.uncertType
     ) {
       const chDef = byPrimaryBlock.get(entry.name);
-      const targetSig = signalChannelById.get(parsed.channelId);
-      const dt: DType = chDef?.dtype ?? targetSig?.dtype ?? 'f32';
+      const targetDef = lookupTargetChannelDef(parsed.channelId);
+      const dt: DType = chDef?.dtype ?? targetDef?.dtype ?? 'f32';
       const elemSz = dtypeSize(dt);
-      const raw = await reader.readBlock(entry.name);
+      const raw = await rec.ownerReader.readBlock(entry.name);
+      const refSteps = epMeta.length_T > 0 ? epMeta.length_T : maxChannelSamples;
       let dims = chDef
         ? shapeStepElements(chDef.shape)
-        : epMeta.length_T > 0 && raw.byteLength % (epMeta.length_T * elemSz) === 0
-          ? Math.max(1, raw.byteLength / (epMeta.length_T * elemSz))
-          : 1;
+        : refSteps > 0 && raw.byteLength % (refSteps * elemSz) === 0
+          ? Math.max(1, raw.byteLength / (refSteps * elemSz))
+          : targetDef
+            ? shapeStepElements(targetDef.shape)
+            : 1;
       if (raw.byteLength % (dims * elemSz) !== 0) {
         dims = 1;
       }
@@ -1535,6 +1627,7 @@ export async function inspectEpisodeBuffer(
         chDef?.time_block,
         `time/uncert/${parsed.channelId}/${parsed.modelId}/${parsed.uncertType}`
       );
+      if (decoded.steps > maxChannelSamples) maxChannelSamples = decoded.steps;
 
       const list = uncertsByChannel.get(parsed.channelId) ?? [];
       list.push({
@@ -1549,133 +1642,165 @@ export async function inspectEpisodeBuffer(
         sampleRelNs: relNs,
       });
       uncertsByChannel.set(parsed.channelId, list);
-    } else if (parsed.role === 'residual' && parsed.channelId) {
-      const packed = await reader.readBlock(entry.name);
-      const targetSig = signalChannelById.get(parsed.channelId);
-      const candidateD = targetSig ? shapeStepElements(targetSig.shape) : 1;
-      const steps = epMeta.length_T > 0 ? epMeta.length_T : Math.max(1, maxChannelSamples);
-      const bytesPerDim = Math.ceil(steps / 8);
-
-      const isMultiDim =
-        candidateD > 1 &&
-        (packed.byteLength === candidateD * bytesPerDim ||
-          packed.byteLength === candidateD * (4 + bytesPerDim));
-
-      if (isMultiDim) {
-        const rows = unpackMultiDimResidualBits(
-          packed,
-          steps,
-          candidateD,
-          wshardMeta.residual_encoding
-        );
-        const flat = new Int8Array(steps * candidateD);
-        for (let t = 0; t < steps; t++) {
-          flat.set(rows[t], t * candidateD);
-        }
-        residualsByChannel.set(parsed.channelId, {
-          blockName: entry.name,
-          channelId: parsed.channelId,
-          residualKind: parsed.residualKind ?? 'sign2nddiff',
-          steps,
-          dims: candidateD,
-          signs: flat,
-        });
-      } else if (packed.byteLength >= bytesPerDim) {
-        const signs1D = unpackResidualBits(packed, steps);
-        residualsByChannel.set(parsed.channelId, {
-          blockName: entry.name,
-          channelId: parsed.channelId,
-          residualKind: parsed.residualKind ?? 'sign2nddiff',
-          steps,
-          dims: 1,
-          signs: signs1D,
-        });
-      }
     }
   }
 
-  // Decode plottable Signal, Action, Standalone Omen, and Control tracks
-  const plots: InspectedPlotTrack[] = [];
-  const consumedOmenChannels = new Set<string>();
-
-  for (const entry of entries) {
-    if (cameraBlockNames.has(entry.name)) continue;
+  // Pass 3: Decode Residual blocks AFTER signal/*, action/*, and omen/* are resolved
+  const resolvedResidualDims = new Map<string, { steps: number; dims: number }>();
+  for (const rec of activeRecords) {
+    const entry = rec.entry;
     const parsed = parseBlockRole(entry.name);
+    if (parsed.role !== 'residual' || !parsed.channelId) continue;
 
-    if ((parsed.role === 'signal' || parsed.role === 'action') && parsed.channelId) {
-      const chDef = byPrimaryBlock.get(entry.name);
-      if (!chDef) continue;
+    const packed = await rec.ownerReader.readBlock(entry.name);
+    const targetDef = lookupTargetChannelDef(parsed.channelId);
+    const omenDims = omensByChannel.get(parsed.channelId)?.[0]?.dims;
+    const omenSteps = omensByChannel.get(parsed.channelId)?.[0]?.steps;
+    const steps =
+      epMeta.length_T > 0
+        ? epMeta.length_T
+        : omenSteps && omenSteps > 0
+          ? omenSteps
+          : Math.max(1, maxChannelSamples);
+    const bytesPerDim = Math.ceil(steps / 8);
 
-      const dims = shapeStepElements(chDef.shape);
-      // Skip giant spatial tensors (> 64 dims per step) from curve plots unless 1-D vector
-      if (dims > 128) continue;
+    let candidateD = targetDef
+      ? shapeStepElements(targetDef.shape)
+      : omenDims && omenDims > 0
+        ? omenDims
+        : 1;
 
-      const raw = await reader.readBlock(entry.name);
-      const decoded = decodeNumericTensor(raw, chDef.dtype, dims);
-      const lanePrefix = parsed.role === 'signal' ? 'signal' : 'action';
-      const relNs = await loadChannelRelNs(
-        chDef.time_block,
-        `time/${lanePrefix}/${parsed.channelId}`
-      );
-      if (decoded.steps > maxChannelSamples) maxChannelSamples = decoded.steps;
-      if (epMeta.length_T > 0 && decoded.steps !== epMeta.length_T) {
-        anyPerChannelTime = true;
-      }
+    // Fallback: exact byte-length divisor inference (strictly capped to prevent V8 heap OOM)
+    const matchesSize = (d: number): boolean =>
+      d > 1 &&
+      d <= MAX_INFERRED_RESIDUAL_DIMS &&
+      (packed.byteLength === d * bytesPerDim ||
+        packed.byteLength === d * (4 + bytesPerDim));
 
-      const omenOverlays =
-        parsed.role === 'signal' ? (omensByChannel.get(parsed.channelId) ?? []) : [];
-      const uncertOverlays =
-        parsed.role === 'signal' ? (uncertsByChannel.get(parsed.channelId) ?? []) : [];
-      const residualOverlay =
-        parsed.role === 'signal' ? (residualsByChannel.get(parsed.channelId) ?? null) : null;
-
-      if (parsed.role === 'signal') {
-        consumedOmenChannels.add(parsed.channelId);
-      }
-
-      // Expand plot min/max range to cover omen ± std overlays
-      let min = decoded.min;
-      let max = decoded.max;
-      for (const om of omenOverlays) {
-        if (om.min < min) min = om.min;
-        if (om.max > max) max = om.max;
-      }
-      for (const un of uncertOverlays) {
-        let maxBand = 0;
-        for (let i = 0; i < un.values.length; i++) {
-          const v = un.values[i];
-          if (Number.isFinite(v) && v > 0) {
-            const b = un.uncertType === 'variance' ? Math.sqrt(v) : v;
-            if (b > maxBand) maxBand = b;
-          }
+    if (!matchesSize(candidateD) && bytesPerDim > 0) {
+      if (
+        rec.ownerResidualEncoding === 'cowrie_bitmask' &&
+        packed.byteLength % (4 + bytesPerDim) === 0
+      ) {
+        const inferred = packed.byteLength / (4 + bytesPerDim);
+        if (inferred > 1 && inferred <= MAX_INFERRED_RESIDUAL_DIMS) {
+          candidateD = inferred;
         }
-        min -= maxBand;
-        max += maxBand;
+      } else if (packed.byteLength % bytesPerDim === 0) {
+        const inferred = packed.byteLength / bytesPerDim;
+        if (inferred > 1 && inferred <= MAX_INFERRED_RESIDUAL_DIMS) {
+          candidateD = inferred;
+        }
       }
+    }
 
-      plots.push({
-        id: entry.name,
+    if (matchesSize(candidateD)) {
+      const rows = unpackMultiDimResidualBits(
+        packed,
+        steps,
+        candidateD,
+        rec.ownerResidualEncoding
+      );
+      const flat = new Int8Array(steps * candidateD);
+      for (let t = 0; t < steps; t++) {
+        flat.set(rows[t], t * candidateD);
+      }
+      residualsByChannel.set(parsed.channelId, {
         blockName: entry.name,
-        lane: parsed.role,
         channelId: parsed.channelId,
-        dtype: chDef.dtype,
-        steps: decoded.steps,
-        dims: decoded.dims,
-        shape: [...chDef.shape],
-        unit: chDef.unit,
-        samplingRateHz: safeFinitePositiveNumber(chDef.sampling_rate_hz),
-        values: decoded.values,
-        min,
-        max,
-        sampleRelNs: relNs,
-        omenOverlays,
-        uncertOverlays,
-        residualOverlay,
+        residualKind: parsed.residualKind ?? 'sign2nddiff',
+        steps,
+        dims: candidateD,
+        signs: flat,
       });
+      resolvedResidualDims.set(entry.name, { steps, dims: candidateD });
+    } else if (packed.byteLength >= bytesPerDim) {
+      const signs1D = unpackResidualBits(packed, steps);
+      residualsByChannel.set(parsed.channelId, {
+        blockName: entry.name,
+        channelId: parsed.channelId,
+        residualKind: parsed.residualKind ?? 'sign2nddiff',
+        steps,
+        dims: 1,
+        signs: signs1D,
+      });
+      resolvedResidualDims.set(entry.name, { steps, dims: 1 });
     }
   }
 
-  // Standalone omen/* tracks (e.g. latent_action/genie3 or derived overlay shards without signal/*)
+  // Two-pass overlay binding: signal/* claims exact IDs first (avoiding alphabetical
+  // action/joint < signal/joint collisions), then action/* claims unconsumed exact IDs
+  // OR unconsumed 'action' overlays when there is a sole action/* track of matching dims.
+  const consumedOmenChannels = new Set<string>();
+  const attachOverlaysToTrack = (track: InspectedPlotTrack, key: string): void => {
+    const omenOverlays = omensByChannel.get(key) ?? [];
+    const uncertOverlays = uncertsByChannel.get(key) ?? [];
+    const residualOverlay = residualsByChannel.get(key) ?? null;
+    if (omenOverlays.length === 0 && uncertOverlays.length === 0 && !residualOverlay) {
+      return;
+    }
+    track.omenOverlays = omenOverlays;
+    track.uncertOverlays = uncertOverlays;
+    track.residualOverlay = residualOverlay;
+    consumedOmenChannels.add(key);
+
+    for (const om of omenOverlays) {
+      if (om.min < track.min) track.min = om.min;
+      if (om.max > track.max) track.max = om.max;
+    }
+    for (const un of uncertOverlays) {
+      let maxBand = 0;
+      for (let i = 0; i < un.values.length; i++) {
+        const v = un.values[i];
+        if (Number.isFinite(v) && v > 0) {
+          const b = un.uncertType === 'variance' ? Math.sqrt(v) : v;
+          if (b > maxBand) maxBand = b;
+        }
+      }
+      track.min -= maxBand;
+      track.max += maxBand;
+    }
+  };
+
+  // Pass A: signal/* tracks
+  for (const track of basePlotTracks) {
+    if (track.lane === 'signal') {
+      attachOverlaysToTrack(track, track.channelId);
+    }
+  }
+  // Pass B: action/* tracks
+  for (const track of basePlotTracks) {
+    if (track.lane !== 'action') continue;
+    if (!signalPlotIds.has(track.channelId) && !consumedOmenChannels.has(track.channelId)) {
+      if (
+        omensByChannel.has(track.channelId) ||
+        uncertsByChannel.has(track.channelId) ||
+        residualsByChannel.has(track.channelId)
+      ) {
+        attachOverlaysToTrack(track, track.channelId);
+        continue;
+      }
+    }
+    // Sole action/* track (e.g. action/ctrl [14D]) claims unconsumed 'action' overlays if dims match
+    if (
+      actionPlotTracks.length === 1 &&
+      !signalPlotIds.has('action') &&
+      !consumedOmenChannels.has('action')
+    ) {
+      const actionOmens = omensByChannel.get('action') ?? [];
+      const actionRes = residualsByChannel.get('action') ?? null;
+      const dimsCompatible =
+        (actionOmens.length > 0 && actionOmens.every((o) => o.dims === track.dims)) ||
+        (actionOmens.length === 0 && actionRes !== null && actionRes.dims === track.dims);
+      if (dimsCompatible) {
+        attachOverlaysToTrack(track, 'action');
+      }
+    }
+  }
+
+  const plots: InspectedPlotTrack[] = [...basePlotTracks];
+
+  // Standalone omen/* tracks (e.g. latent_action/genie3 or derived overlay shards without matching base track)
   for (const [channelId, omenList] of omensByChannel.entries()) {
     if (consumedOmenChannels.has(channelId) || omenList.length === 0) continue;
     const primaryOmen = omenList[0];
@@ -1720,10 +1845,13 @@ export async function inspectEpisodeBuffer(
     });
   }
 
-  // Control track: reward + done + truncation markers
-  const rewards = await reader.getRewardOrNull();
-  const doneFlags = await reader.getDoneOrNull();
-  const truncationFlags = await reader.getTruncationOrNull();
+  // Control track: reward + done + truncation markers (honoring accepted overlay additions/overrides)
+  const rewardRec = activeBlockMap.get(BLOCK_REWARD);
+  const doneRec = activeBlockMap.get(BLOCK_DONE);
+  const truncRec = activeBlockMap.get(BLOCK_TRUNCATION);
+  const rewards = rewardRec ? await rewardRec.ownerReader.getRewardOrNull() : null;
+  const doneFlags = doneRec ? await doneRec.ownerReader.getDoneOrNull() : null;
+  const truncationFlags = truncRec ? await truncRec.ownerReader.getTruncationOrNull() : null;
 
   if (rewards !== null || doneFlags !== null || truncationFlags !== null) {
     const controlSteps =
@@ -1790,15 +1918,156 @@ export async function inspectEpisodeBuffer(
     });
   }
 
-  // Event tracks (`event/*`, wshard.event.v1)
-  const rawEvents = reader.events;
-  for (const track of Object.values(rawEvents)) {
+  // Event tracks (`event/*`, wshard.event.v1) merged across base + accepted overlays
+  const mergedEvents: Record<string, EventTrack> = { ...baseReader.events };
+  for (const ov of acceptedOverlays) {
+    for (const [trackName, track] of Object.entries(ov.reader.events)) {
+      if (ov.allowOverride || !(trackName in mergedEvents)) {
+        mergedEvents[trackName] = track;
+      }
+    }
+  }
+  for (const track of Object.values(mergedEvents)) {
     for (const seg of track.segments) {
       if (seg.end_ns > maxObservedRelNs) {
         maxObservedRelNs = seg.end_ns;
       }
     }
   }
+
+  // Build full Block Inventory rows AFTER residual/omen dims are resolved
+  let totalDiskBytes = 0;
+  let totalOrigBytes = 0;
+  let compressedBlocks = 0;
+
+  const blocks: BlockInventoryRow[] = activeRecords.map((rec, idx) => {
+    const entry = rec.entry;
+    const parsed = parseBlockRole(entry.name);
+    const codec = resolveEntryCompression(entry, rec.ownerCompDefault);
+    const compressed = isCompressed(entry);
+    if (compressed) compressedBlocks++;
+
+    const diskSize = Number(entry.diskSize);
+    const origSize = Number(entry.origSize);
+    totalDiskBytes += diskSize;
+    totalOrigBytes += origSize;
+
+    const ch =
+      byPrimaryBlock.get(entry.name) ??
+      videoByIndexBlock.get(entry.name) ??
+      byTimeBlock.get(entry.name);
+
+    const shardCt = contentTypeName(entry.contentType);
+    let ctLabel = shardCt;
+    if (entry.contentType === CONTENT_TYPE_VIDEO) {
+      ctLabel = ch?.content_type ? `video (${ch.content_type})` : 'video';
+    } else if (entry.contentType === CONTENT_TYPE_BLOB && parsed.role === 'video_index') {
+      ctLabel = 'blob (WVID)';
+    } else if (entry.contentType === CONTENT_TYPE_UNKNOWN) {
+      if (parsed.role === 'meta' || parsed.role === 'event') ctLabel = 'json';
+      else if (parsed.role === 'video_index') ctLabel = 'blob (WVID)';
+      else if (ch?.content_type) ctLabel = ch.content_type;
+      else ctLabel = 'tensor';
+    } else if (entry.contentType === CONTENT_TYPE_TENSOR && ch?.content_type) {
+      ctLabel = `tensor (${ch.content_type})`;
+    }
+
+    let dtype = '—';
+    let shape = '—';
+    let vsRawVideoRatio: number | undefined;
+
+    if (parsed.role === 'meta' || parsed.role === 'event') {
+      dtype = 'json';
+      shape = `${origSize} B`;
+    } else if (parsed.role === 'video_index') {
+      dtype = 'wvid.v1';
+      const sigName = ch?.signal_block ?? (parsed.channelId ? `signal/${parsed.channelId}` : '');
+      const vIdx = parsedVideoIndices.get(sigName);
+      shape = vIdx ? `${vIdx.frameCount} frames (${vIdx.keyframeCount} KF)` : 'WVID';
+    } else if (parsed.role === 'reward') {
+      dtype = 'f32';
+      shape = `[${Math.floor(origSize / 4)}]`;
+    } else if (parsed.role === 'done' || parsed.role === 'truncation') {
+      dtype = 'bool';
+      shape = `[${origSize}]`;
+    } else if (parsed.role === 'time_ticks') {
+      dtype = 'i32';
+      shape = `[${Math.floor(origSize / 4)}]`;
+    } else if (parsed.role === 'time_timestamps_ns' || parsed.role === 'channel_time') {
+      dtype = 'i64';
+      shape = `[${Math.floor(origSize / 8)}]`;
+    } else if (parsed.role === 'residual') {
+      dtype = 'bitmask';
+      const resInfo = resolvedResidualDims.get(entry.name);
+      if (resInfo) {
+        shape = resInfo.dims > 1 ? `[${resInfo.steps}, ${resInfo.dims}]` : `[${resInfo.steps}]`;
+      } else {
+        const t = epMeta.length_T > 0 ? epMeta.length_T : maxChannelSamples;
+        shape = `[${t}]`;
+      }
+    } else if (ch) {
+      dtype = ch.dtype;
+      if (
+        ch.modality === 'video' ||
+        ch.video !== undefined ||
+        entry.contentType === CONTENT_TYPE_VIDEO
+      ) {
+        const vm = ch.video;
+        const vIdx = parsedVideoIndices.get(entry.name);
+        const fCount = vIdx?.frameCount ?? ch.length ?? epMeta.length_T;
+        const w = safePositiveInt(vm?.width) ?? ch.shape[1] ?? 0;
+        const h = safePositiveInt(vm?.height) ?? ch.shape[0] ?? 0;
+        const vmCodec = safeCodecString(vm?.codec, 'video');
+        const vmFps = safeFinitePositiveNumber(vm?.fps) ?? 30;
+        const vmGop = safePositiveInt(vm?.gop_size) ?? 1;
+        shape = vm
+          ? `${w}×${h} · ${vmCodec.toUpperCase()} @ ${vmFps}fps (GOP ${vmGop}, ${fCount}f)`
+          : `[${fCount}, ${ch.shape.join(', ')}]`;
+        const rawBytes = fCount * w * h * 3;
+        if (origSize > 0 && rawBytes > 0) {
+          vsRawVideoRatio = rawBytes / origSize;
+        }
+      } else {
+        const elemSz = dtypeSize(ch.dtype);
+        const stepElems = shapeStepElements(ch.shape);
+        const steps = stepElems * elemSz > 0 ? Math.floor(origSize / (stepElems * elemSz)) : 0;
+        shape =
+          ch.shape.length > 0 ? `[${steps}, ${ch.shape.join(', ')}]` : `[${steps}]`;
+      }
+    } else if (parsed.role === 'omen' || parsed.role === 'uncert') {
+      const targetDef = parsed.channelId ? lookupTargetChannelDef(parsed.channelId) : undefined;
+      dtype = targetDef?.dtype ?? 'f32';
+      const elemSz = dtypeSize(dtype as DType);
+      const t = epMeta.length_T > 0 ? epMeta.length_T : Math.max(1, maxChannelSamples);
+      const stepElems = t * elemSz > 0 ? Math.max(1, Math.floor(origSize / (t * elemSz))) : 1;
+      shape = stepElems > 1 ? `[${t}, ${stepElems}]` : `[${t}]`;
+    }
+
+    const compressionRatio = diskSize > 0 && origSize > 0 ? origSize / diskSize : 1.0;
+
+    return {
+      index: idx,
+      name: entry.name,
+      namespace: parsed.namespace,
+      role: parsed.role,
+      channelId: parsed.channelId,
+      codec,
+      compressed,
+      contentTypeCode: entry.contentType,
+      shardContentType: shardCt,
+      contentTypeLabel: ctLabel,
+      dtype,
+      shape,
+      diskSize,
+      diskSizeBigInt: entry.diskSize,
+      origSize,
+      origSizeBigInt: entry.origSize,
+      compressionRatio,
+      vsRawVideoRatio,
+      checksumHex: `0x${entry.checksum.toString(16).padStart(8, '0')}`,
+      ...(rec.sourceFile ? { sourceFile: rec.sourceFile } : {}),
+    };
+  });
 
   // Construct unified TimelineModel
   const totalSteps =
@@ -1840,10 +2109,10 @@ export async function inspectEpisodeBuffer(
   };
 
   // Finalize EventTracks with normalized [0..1] span fractions
-  const eventTracks: InspectedEventTrack[] = Object.keys(rawEvents)
+  const eventTracks: InspectedEventTrack[] = Object.keys(mergedEvents)
     .sort()
     .map((trackName) => {
-      const tr: EventTrack = rawEvents[trackName];
+      const tr: EventTrack = mergedEvents[trackName];
       const denom = durationNs > 0 ? durationNs : 1;
       const spans: InspectedEventSpan[] = tr.segments.map((seg: EventSegment, idx: number) => ({
         index: idx,
@@ -1863,6 +2132,10 @@ export async function inspectEpisodeBuffer(
       };
     });
 
+  const extraReaders = acceptedOverlays.map((o) => o.reader);
+  const totalFileSize =
+    baseByteLength + acceptedOverlays.reduce((acc, o) => acc + o.byteLength, 0);
+
   const wshardVersion = wshardMeta.version ?? wshardMeta.wshard_version ?? '0.1';
   const summary: EpisodeSummary = {
     episodeId: epMeta.episode_id,
@@ -1870,11 +2143,11 @@ export async function inspectEpisodeBuffer(
     wshardVersion,
     endianness: wshardMeta.endianness ?? 'little',
     residualEdges: wshardMeta.residual_edges ?? 'pad',
-    residualEncoding: wshardMeta.residual_encoding ?? 'raw',
+    residualEncoding: baseResidualEncoding,
     lengthT: epMeta.length_T,
     actionSpace: epMeta.action_space ?? null,
-    fileSize: u8.byteLength,
-    totalBlocks: entries.length,
+    fileSize: totalFileSize,
+    totalBlocks: activeRecords.length,
     compressedBlocks,
     totalDiskBytes,
     totalOrigBytes,
@@ -1896,14 +2169,17 @@ export async function inspectEpisodeBuffer(
       dtNs,
       epochNsStr,
     },
-    identity,
-    provenance: reader.provenanceMeta,
-    overlay: reader.overlayMeta,
-    models: reader.modelsMeta?.models ?? [],
+    identity: baseIdentity,
+    provenance: baseReader.provenanceMeta,
+    overlay: baseReader.overlayMeta,
+    models: baseReader.modelsMeta?.models ?? [],
+    ...(attachedOverlayReports && attachedOverlayReports.length > 0
+      ? { attachedOverlays: attachedOverlayReports }
+      : {}),
   };
 
   return {
-    reader,
+    reader: baseReader,
     summary,
     blocks,
     timeline,
@@ -1911,9 +2187,293 @@ export async function inspectEpisodeBuffer(
     plots,
     eventTracks,
     async close(): Promise<void> {
-      await reader.close();
+      await baseReader.close();
+      for (const r of extraReaders) {
+        try {
+          await r.close();
+        } catch {
+          // Ignore already-closed overlay reader
+        }
+      }
     },
   };
+}
+
+export async function inspectEpisodeBuffer(
+  data: ArrayBuffer | Uint8Array,
+  options: { verifyIdentity?: boolean } = {}
+): Promise<InspectedEpisode> {
+  const u8 = data instanceof Uint8Array ? data : new Uint8Array(data);
+  const reader = await WShardReader.openBuffer(u8);
+  try {
+    const identity: IdentityVerificationResult =
+      options.verifyIdentity === false
+        ? reader.hasBlock(BLOCK_META_IDENTITY)
+          ? {
+              status: 'UNVERIFIED',
+              hex: null,
+              claimedHex: reader.episodeIdentity,
+              leafCount: Object.keys(reader.identityMeta?.entries ?? {}).length,
+              detail: 'meta/identity present (verification skipped by caller)',
+            }
+          : {
+              status: 'UNSEALED',
+              hex: null,
+              claimedHex: null,
+              leafCount: 0,
+              detail: 'No meta/identity seal present in episode',
+            }
+        : await verifyReaderIdentity(reader);
+
+    return await buildInspectedEpisode(reader, u8.byteLength, identity, []);
+  } catch (err) {
+    await reader.close();
+    throw err;
+  }
+}
+
+/**
+ * Inspect a base `.wshard` episode together with zero or more derived overlay
+ * `.wshard` files in-browser (100% client-side, fail-closed cryptographic link check).
+ *
+ * Security invariants (matching Python `load_wshard(overlays=...)` & Go `OpenWShard`):
+ *  - Always verifies SHA-256 `meta/identity` on the base episode AND every overlay.
+ *  - Rejects overlays missing `meta/overlay` (`wshard.overlay.v1`), tampered overlays,
+ *    tampered/unsealed base episodes, `parent_identity` mismatches, and uniform `length_T`
+ *    mismatches without merging any of their blocks.
+ *  - Never honors an untrusted overlay's self-asserted `meta/overlay.allow_override`;
+ *    overriding colliding blocks requires explicit caller `options.allowOverride === true`.
+ *  - Scopes merging strictly to data/event/overlay lanes (never overwrites base `meta/*`,
+ *    `time/ticks`, or `time/timestamps_ns`).
+ */
+export async function inspectEpisodeWithOverlays(
+  baseData: ArrayBuffer | Uint8Array,
+  overlays: readonly OverlayBufferInput[],
+  options: { allowOverride?: boolean } = {}
+): Promise<InspectedEpisode> {
+  const allowOverride = options.allowOverride === true;
+  const baseU8 = baseData instanceof Uint8Array ? baseData : new Uint8Array(baseData);
+  const baseReader = await WShardReader.openBuffer(baseU8);
+  const accepted: Array<{
+    fileName: string;
+    reader: WShardReader;
+    byteLength: number;
+    allowOverride: boolean;
+  }> = [];
+
+  try {
+    const baseIdentity = await verifyReaderIdentity(baseReader);
+    const baseEpMeta = baseReader.episodeMeta!;
+    const occupiedBlocks = new Set<string>(
+      baseReader
+        .indexEntries()
+        .map((e) => e.name)
+        .filter((n) => isOverlayMergeableBlock(n))
+    );
+
+    const reports: AttachedOverlayReport[] = [];
+
+    for (const ovInput of overlays) {
+      const ovU8 =
+        ovInput.data instanceof Uint8Array ? ovInput.data : new Uint8Array(ovInput.data);
+      let ovReader: WShardReader;
+      try {
+        ovReader = await WShardReader.openBuffer(ovU8);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        reports.push({
+          fileName: ovInput.name,
+          overlayKind: 'unknown',
+          parentEpisodeId: '',
+          claimedParentIdentity: '',
+          linkStatus: 'OVERLAY_TAMPERED',
+          overlayIdentity: {
+            status: 'TAMPERED',
+            hex: null,
+            claimedHex: null,
+            leafCount: 0,
+            detail: `Failed to parse overlay: ${msg}`,
+            error: msg,
+          },
+          addedBlocks: [],
+          overriddenBlocks: [],
+          detail: `Rejected: failed to open overlay shard (${msg})`,
+        });
+        continue;
+      }
+
+      const ovMeta = ovReader.overlayMeta;
+      const ovIdentity = await verifyReaderIdentity(ovReader);
+      const ovKind = ovMeta?.overlay_kind ?? 'unknown';
+      const parentEpId = ovMeta?.parent_episode_id ?? '';
+      const claimedParent = ovMeta?.parent_identity ?? '';
+
+      const rejectOverlay = async (
+        linkStatus: OverlayLinkStatus,
+        detail: string
+      ): Promise<void> => {
+        await ovReader.close();
+        reports.push({
+          fileName: ovInput.name,
+          overlayKind: ovKind,
+          parentEpisodeId: parentEpId,
+          claimedParentIdentity: claimedParent,
+          linkStatus,
+          overlayIdentity: ovIdentity,
+          addedBlocks: [],
+          overriddenBlocks: [],
+          detail,
+        });
+      };
+
+      if (!ovMeta || ovMeta.schema !== 'wshard.overlay.v1') {
+        await rejectOverlay(
+          'MISSING_OVERLAY_META',
+          'Rejected: file does not carry a valid wshard.overlay.v1 meta/overlay block'
+        );
+        continue;
+      }
+
+      if (ovIdentity.status !== 'VERIFIED') {
+        await rejectOverlay(
+          'OVERLAY_TAMPERED',
+          `Rejected: overlay cryptographic identity is ${ovIdentity.status} (${ovIdentity.detail})`
+        );
+        continue;
+      }
+
+      if (baseIdentity.status === 'TAMPERED') {
+        await rejectOverlay(
+          'BASE_TAMPERED',
+          'Rejected: base episode failed cryptographic verification; refusing to link overlay'
+        );
+        continue;
+      }
+
+      if (baseIdentity.status !== 'VERIFIED' || !baseIdentity.hex) {
+        await rejectOverlay(
+          'BASE_UNSEALED',
+          'Rejected: base episode has no verified meta/identity seal'
+        );
+        continue;
+      }
+
+      if (claimedParent !== baseIdentity.hex) {
+        await rejectOverlay(
+          'PARENT_MISMATCH',
+          `Rejected: overlay parent_identity (${claimedParent.slice(0, 16)}…) != base verified identity (${baseIdentity.hex.slice(0, 16)}…)`
+        );
+        continue;
+      }
+
+      // Scope collision check strictly to mergeable data/event/overlay blocks
+      const ovMergeable = ovReader
+        .indexEntries()
+        .map((e) => e.name)
+        .filter((n) => isOverlayMergeableBlock(n));
+
+      // Uniform length compatibility check (ROBOTICS_V02_SPEC.md §3.3):
+      // Fail closed if the overlay carries ANY uniform (non-timed) data/control/omen/
+      // uncert/residual block and its length_T (including 0) differs from base length_T.
+      const ovEpMeta = ovReader.episodeMeta!;
+      const ovChannels = ovReader.channelsMeta?.channels ?? [];
+      const ovTimedPrimaryBlocks = new Set<string>();
+      for (const c of ovChannels) {
+        if (c.time_block || ovReader.hasBlock(`time/signal/${c.id}`)) {
+          ovTimedPrimaryBlocks.add(c.signal_block ?? signalBlock(c.id));
+        }
+      }
+      const hasUniformOverlayBlock = ovMergeable.some(
+        (n) =>
+          !n.startsWith('event/') &&
+          !n.startsWith('time/') &&
+          !n.startsWith('index/') &&
+          !ovTimedPrimaryBlocks.has(n)
+      );
+      if (baseEpMeta.length_T > 0 && hasUniformOverlayBlock && ovEpMeta.length_T !== baseEpMeta.length_T) {
+        await rejectOverlay(
+          'LENGTH_MISMATCH',
+          `Rejected: overlay length_T=${ovEpMeta.length_T} != base length_T=${baseEpMeta.length_T}`
+        );
+        continue;
+      }
+
+      const colliding = ovMergeable.filter((n) => occupiedBlocks.has(n));
+      // Guard against unprivileged cross-lane channel ID shadowing (e.g. an overlay
+      // adding signal/aux_ctrl with id="ctrl" when base already owns action/ctrl).
+      const baseMaps = resolveChannelMaps(baseReader);
+      const ovMergeableSet = new Set(ovMergeable);
+      const shadowedIds: string[] = [];
+      if (!allowOverride) {
+        const ovChMaps = resolveChannelMaps(ovReader);
+        for (const [cid, def] of ovChMaps.signalChannelById.entries()) {
+          const primary = def.signal_block ?? signalBlock(def.id);
+          if (ovMergeableSet.has(primary) && baseMaps.actionChannelById.has(cid)) {
+            shadowedIds.push(`signal:${cid} (shadows action/${cid})`);
+          }
+        }
+        for (const [cid, def] of ovChMaps.actionChannelById.entries()) {
+          const primary = actionBlock(def.id);
+          if (ovMergeableSet.has(primary) && baseMaps.signalChannelById.has(cid)) {
+            shadowedIds.push(`action:${cid} (shadows signal/${cid})`);
+          }
+        }
+      }
+      if ((colliding.length > 0 || shadowedIds.length > 0) && !allowOverride) {
+        const allConflicts = [...colliding, ...shadowedIds];
+        await rejectOverlay(
+          'CONFLICT',
+          `Rejected: collides with existing block/channel [${allConflicts.join(', ')}] (allowOverride=false)`
+        );
+        continue;
+      }
+
+      const added = ovMergeable.filter((n) => !occupiedBlocks.has(n));
+      for (const n of ovMergeable) {
+        occupiedBlocks.add(n);
+      }
+
+      accepted.push({
+        fileName: ovInput.name,
+        reader: ovReader,
+        byteLength: ovU8.byteLength,
+        allowOverride,
+      });
+
+      reports.push({
+        fileName: ovInput.name,
+        overlayKind: ovKind,
+        parentEpisodeId: parentEpId,
+        claimedParentIdentity: claimedParent,
+        linkStatus: 'LINK_VERIFIED',
+        overlayIdentity: ovIdentity,
+        addedBlocks: added,
+        overriddenBlocks: colliding,
+        detail:
+          colliding.length > 0
+            ? `Link verified (SHA-256 match); added ${added.length}, overrode ${colliding.length} block(s)`
+            : `Link verified (SHA-256 match); attached ${added.length} block(s)`,
+      });
+    }
+
+    return await buildInspectedEpisode(
+      baseReader,
+      baseU8.byteLength,
+      baseIdentity,
+      accepted,
+      reports
+    );
+  } catch (err) {
+    await baseReader.close();
+    for (const ov of accepted) {
+      try {
+        await ov.reader.close();
+      } catch {
+        // Ignore close error
+      }
+    }
+    throw err;
+  }
 }
 
 // ============================================================
@@ -1972,7 +2532,8 @@ export async function extractCameraRgbaFrame(
   }
 
   if (!cam._cachedRawBytes) {
-    cam._cachedRawBytes = await inspected.reader.readBlock(cam.signalBlock);
+    const owner = cam._ownerReader ?? inspected.reader;
+    cam._cachedRawBytes = await owner.readBlock(cam.signalBlock);
   }
   const raw = cam._cachedRawBytes;
 
@@ -2044,7 +2605,8 @@ export async function extractCameraRgbaFrame(
 export async function inspectVideoFrameGop(
   inspected: InspectedEpisode,
   channelId: string,
-  stepIdx: number
+  stepIdx: number,
+  options: { fullGop?: boolean } = {}
 ): Promise<InspectedVideoFrameGop> {
   const cam = inspected.cameras.find((c) => c.id === channelId);
   if (!cam || cam.kind !== 'video' || !cam.videoIndex || !cam.videoMeta) {
@@ -2095,9 +2657,30 @@ export async function inspectVideoFrameGop(
     };
   }
 
-  const { gop, packets } = await inspected.reader.getVideoGopPackets(cam.id, frameIdx);
+  const owner = cam._ownerReader ?? inspected.reader;
+  let fetchTargetIdx = frameIdx;
+  if (options.fullGop) {
+    // Extend to the last frame of the enclosing GOP (capped to 64 frames) so
+    // WebCodecs decodes & caches the entire GOP once during forward playback.
+    const entries = cam.videoIndex.entries;
+    let kfIdx = frameIdx;
+    while (kfIdx > 0 && !entries[kfIdx].isKeyframe) {
+      kfIdx--;
+    }
+    let endIdx = frameIdx;
+    while (
+      endIdx + 1 < entries.length &&
+      !entries[endIdx + 1].isKeyframe &&
+      endIdx - kfIdx + 1 < 64
+    ) {
+      endIdx++;
+    }
+    fetchTargetIdx = endIdx;
+  }
+  const { gop, packets } = await owner.getVideoGopPackets(cam.id, fetchTargetIdx);
   const targetEntry = cam.videoIndex.entries[frameIdx];
-  const targetPacket = packets[packets.length - 1].data;
+  const targetRelIdx = Math.max(0, Math.min(packets.length - 1, frameIdx - gop.keyframeIdx));
+  const targetPacket = packets[targetRelIdx].data;
   const firstKeyframePacket = packets[0]?.data;
 
   const previewLen = Math.min(16, targetPacket.byteLength);

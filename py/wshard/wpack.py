@@ -18,16 +18,18 @@ Implements ROBOTICS_V02_SPEC.md §4:
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import hashlib
-import io
 import json
 import mmap
 import os
 from pathlib import Path
 import re
 import struct
+import sys
 import tempfile
 import threading
+import weakref
 from dataclasses import dataclass
 from typing import (
     Any,
@@ -66,7 +68,8 @@ from .compress import (
     Compressor,
     compression_byte,
 )
-from .types import Channel, DType, Episode, Modality
+from .types import Episode, VideoIndex, VideoMeta
+from .video import _decode_gop_run
 from .wshard import (
     CONTENT_TYPE_BLOB,
     CONTENT_TYPE_JSON,
@@ -86,6 +89,7 @@ from .wshard import (
     _parse_and_validate_entries,
     _parse_and_validate_header,
     _parse_index_entry,
+    _parse_video_meta,
     _read_blocks,
     _resolve_block_compression,
     _validate_lanes,
@@ -119,17 +123,36 @@ _STARTUP_PREFIX_BYTES = HEADER_SIZE + INDEX_ENTRY_SIZE  # 64B header + 48B Entry
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$", re.IGNORECASE)
 
-# Local WVID constants matching ROBOTICS_V02_SPEC.md §1.3–§1.4 (used when wshard.video
-# is not yet installed/merged, or as normative fallback).
-_VIDEO_INDEX_MAGIC = b"WVID"
-_VIDEO_INDEX_VERSION = 1
-_VIDEO_INDEX_HEADER_SIZE = 16
-_VIDEO_INDEX_RECORD_SIZE = 32
-_VIDEO_FLAG_KEYFRAME = 0x00000001
-_MAX_VIDEO_FRAMES = 1_000_000
-_MAX_VIDEO_PACKET_BYTES = 64 * 1024 * 1024
-_MAX_VIDEO_PACKET_GAP_BYTES = 64
-_MAX_VIDEO_GOP_BYTES = 256 * 1024 * 1024
+DEFAULT_META_CACHE_MAX_ENTRIES = 1024
+DEFAULT_META_CACHE_MAX_BYTES = 64 * 1024 * 1024  # 64 MiB
+
+# Process-wide weak registry for deadlock-free os.fork() lock/cache resets on POSIX.
+_FORK_RESET_OBJECTS: "weakref.WeakSet[Any]" = weakref.WeakSet()
+_FORK_REGISTRY_LOCK = threading.Lock()
+
+
+def _register_fork_reset(obj: Any) -> None:
+    with _FORK_REGISTRY_LOCK:
+        _FORK_RESET_OBJECTS.add(obj)
+
+
+def _after_fork_in_child() -> None:
+    global _FORK_REGISTRY_LOCK
+    _FORK_REGISTRY_LOCK = threading.Lock()
+    for obj in list(_FORK_RESET_OBJECTS):
+        try:
+            obj._reset_after_fork()
+        except Exception:
+            pass
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_after_fork_in_child)
+
+
+def _expand_path(path: Union[str, Path]) -> Path:
+    """Expand ``~`` on string/Path filesystem paths."""
+    return Path(path).expanduser()
 
 
 def _align64(offset: int) -> int:
@@ -193,7 +216,7 @@ class FileRangeReader:
     """Local file ``RangeReader`` using ``os.pread`` on POSIX (locked seek+read fallback)."""
 
     def __init__(self, path: Union[str, Path]) -> None:
-        self.path = Path(path)
+        self.path = _expand_path(path)
         self._fh = open(self.path, "rb")
         self._fd = self._fh.fileno()
         self._size = os.fstat(self._fd).st_size
@@ -201,6 +224,10 @@ class FileRangeReader:
         self._closed = False
         self.bytes_read: int = 0
         self.request_count: int = 0
+        _register_fork_reset(self)
+
+    def _reset_after_fork(self) -> None:
+        self._lock = threading.Lock()
 
     def size(self) -> int:
         return self._size
@@ -264,7 +291,7 @@ class MmapRangeReader:
     """Local file ``RangeReader`` backed by read-only ``mmap.mmap`` slicing."""
 
     def __init__(self, path: Union[str, Path]) -> None:
-        self.path = Path(path)
+        self.path = _expand_path(path)
         self._fh = open(self.path, "rb")
         self._size = os.fstat(self._fh.fileno()).st_size
         self._mm: Optional[mmap.mmap] = None
@@ -274,6 +301,10 @@ class MmapRangeReader:
         self._closed = False
         self.bytes_read: int = 0
         self.request_count: int = 0
+        _register_fork_reset(self)
+
+    def _reset_after_fork(self) -> None:
+        self._lock = threading.Lock()
 
     def size(self) -> int:
         return self._size
@@ -359,6 +390,11 @@ class HttpRangeReader:
         self._lock = threading.Lock()
         self.bytes_read: int = 0
         self.request_count: int = 0
+        _register_fork_reset(self)
+
+    def _reset_after_fork(self) -> None:
+        self._lock = threading.Lock()
+        self._opener = urllib.request.build_opener(_NoRedirectToNonHttpHandler)
 
     def _build_headers(self, range_header: Optional[str] = None) -> Dict[str, str]:
         hdrs: Dict[str, str] = {}
@@ -639,7 +675,7 @@ class WPackWriter:
         allow_unsealed: bool = False,
         compress_index: CompressionType = CompressionType.ZSTD,
     ) -> None:
-        self.output_path = Path(output_path)
+        self.output_path = _expand_path(output_path)
         self.verify = bool(verify)
         self.allow_unsealed = bool(allow_unsealed)
         self.compress_index = CompressionType(compress_index)
@@ -656,7 +692,7 @@ class WPackWriter:
                 f"Cannot exceed MAX_PACK_EPISODES ({MAX_PACK_EPISODES})"
             )
         rec = _inspect_input_wshard(
-            Path(path),
+            _expand_path(path),
             verify=self.verify,
             allow_unsealed=self.allow_unsealed,
         )
@@ -930,7 +966,7 @@ def pack_wshards(
 
     shard_paths: List[Path] = []
     for item in raw_inputs:
-        p = Path(item)
+        p = _expand_path(item)
         if not p.exists():
             raise FileNotFoundError(f"Pack input path not found: {p}")
         if p.is_dir():
@@ -1003,9 +1039,9 @@ def unpack_wpack(
     verify: bool = True,
 ) -> List[Path]:
     """Extract selected (or all) episodes from a ``.wpack`` bundle atomically."""
-    out_dir = Path(output_dir)
+    out_dir = _expand_path(output_dir)
 
-    with WPackReader(wpack_path, use_mmap=False) as reader:
+    with WPackReader(wpack_path, use_mmap=False, meta_cache_max_entries=0) as reader:
         target_ids = (
             list(episode_ids) if episode_ids is not None else reader.episode_ids()
         )
@@ -1081,235 +1117,85 @@ def unpack_wpack(
 
 
 # ============================================================
-# Local WVID Index & GOP Decoder Helper (§1.3–§1.8, §4.3)
+# Dual-Budget Bounded LRU Cache & Cached Video Track (v0.3)
 # ============================================================
 
 
-@dataclass(frozen=True)
-class _LocalVideoFrame:
-    frame_idx: int
-    flags: int
-    pts_ns: int
-    byte_offset: int
-    byte_len: int
+_DC_SLOTS: Dict[str, Any] = {"slots": True} if sys.version_info >= (3, 10) else {}
 
 
-def _parse_wvid_bytes(
-    data: bytes, bitstream_len: int
-) -> List[_LocalVideoFrame]:
-    """Validate and parse a ``WVID`` v1 binary index per ROBOTICS_V02_SPEC.md §1.3–§1.4."""
-    if len(data) < _VIDEO_INDEX_HEADER_SIZE:
-        raise ValueError(f"WVID index too short: {len(data)} bytes")
-    magic, version, entry_size, frame_count, hdr_flags = struct.unpack_from(
-        "<4sHHII", data, 0
-    )
-    if magic != _VIDEO_INDEX_MAGIC:
-        raise ValueError(f"Invalid WVID magic: {magic!r}")
-    if version != _VIDEO_INDEX_VERSION:
-        raise ValueError(f"Unsupported WVID version: {version}")
-    if entry_size != _VIDEO_INDEX_RECORD_SIZE:
-        raise ValueError(f"Invalid WVID entry_size: {entry_size}")
-    if hdr_flags != 0:
-        raise ValueError(f"Invalid WVID header flags: 0x{hdr_flags:08x}")
-    if frame_count > _MAX_VIDEO_FRAMES:
-        raise ValueError(
-            f"WVID frame_count {frame_count} exceeds {_MAX_VIDEO_FRAMES}"
-        )
-    expected_len = _VIDEO_INDEX_HEADER_SIZE + _VIDEO_INDEX_RECORD_SIZE * frame_count
-    if len(data) != expected_len:
-        raise ValueError(
-            f"WVID byte length {len(data)} != expected {expected_len}"
-        )
-
-    entries: List[_LocalVideoFrame] = []
-    for i in range(frame_count):
-        off = _VIDEO_INDEX_HEADER_SIZE + i * _VIDEO_INDEX_RECORD_SIZE
-        f_idx, flags, pts_ns, byte_offset, byte_len, reserved = struct.unpack_from(
-            "<IIqQII", data, off
-        )
-        if f_idx != i:
-            raise ValueError(f"WVID record {i} has frame_idx={f_idx}")
-        if (flags & ~_VIDEO_FLAG_KEYFRAME) != 0 or reserved != 0:
-            raise ValueError(f"WVID record {i} has reserved flags/bits set")
-        if i == 0 and (flags & _VIDEO_FLAG_KEYFRAME) == 0:
-            raise ValueError("WVID record 0 must be a keyframe")
-        if byte_len > _MAX_VIDEO_PACKET_BYTES:
-            raise ValueError(
-                f"WVID record {i} byte_len {byte_len} exceeds {_MAX_VIDEO_PACKET_BYTES}"
-            )
-        if i > 0:
-            prev = entries[i - 1]
-            if pts_ns < prev.pts_ns:
-                raise ValueError(
-                    f"WVID non-monotonic pts_ns at frame {i}: {pts_ns} < {prev.pts_ns}"
-                )
-            prev_end = prev.byte_offset + prev.byte_len
-            if byte_offset < prev_end or byte_offset > prev_end + _MAX_VIDEO_PACKET_GAP_BYTES:
-                raise ValueError(
-                    f"WVID invalid packet offset at frame {i}: "
-                    f"byte_offset={byte_offset}, prev_end={prev_end}"
-                )
-        if byte_offset > bitstream_len or byte_len > bitstream_len - byte_offset:
-            raise ValueError(
-                f"WVID record {i} extent [{byte_offset}, {byte_offset + byte_len}) "
-                f"exceeds signal bitstream length {bitstream_len}"
-            )
-        entries.append(
-            _LocalVideoFrame(
-                frame_idx=f_idx,
-                flags=flags,
-                pts_ns=pts_ns,
-                byte_offset=byte_offset,
-                byte_len=byte_len,
-            )
-        )
-    return entries
+@dataclass(frozen=True, **_DC_SLOTS)
+class _CachedVideoTrack:
+    ch_def: Dict[str, Any]
+    vmeta: VideoMeta
+    vidx: VideoIndex
+    sig_abs_base: int
+    sig_orig_size: int
+    height: int
+    width: int
 
 
-def _minimal_gop_runs(
-    entries: Sequence[Any], indices: Sequence[int]
-) -> List[Tuple[int, int, List[int]]]:
-    """Group target frame indices into ``(kf_idx, end_idx, sorted_targets)`` runs (§1.7)."""
-    frame_count = len(entries)
-    unique_targets = sorted(set(int(q) for q in indices))
-    for q in unique_targets:
-        if q < 0 or q >= frame_count:
-            raise IndexError(
-                f"Video frame index {q} out of range [0, {frame_count})"
-            )
+class _BoundedLRUCache:
+    """Entry-count and byte-budget bounded LRU cache (caller holds lock)."""
 
-    by_kf: Dict[int, List[int]] = {}
-    for q in unique_targets:
-        kf = q
-        while kf > 0 and (entries[kf].flags & _VIDEO_FLAG_KEYFRAME) == 0:
-            kf -= 1
-        if (entries[kf].flags & _VIDEO_FLAG_KEYFRAME) == 0:
-            raise ValueError(f"No preceding keyframe found for frame {q}")
-        by_kf.setdefault(kf, []).append(q)
+    def __init__(self, max_entries: int, max_bytes: int) -> None:
+        self.max_entries = max_entries
+        self.max_bytes = max_bytes
+        self._items: "OrderedDict[Any, Tuple[Any, int]]" = OrderedDict()
+        self.bytes_used: int = 0
+        self.hits: int = 0
+        self.misses: int = 0
 
-    runs: List[Tuple[int, int, List[int]]] = []
-    for kf in sorted(by_kf):
-        targets = by_kf[kf]
-        end_idx = targets[-1]
-        span_len = (
-            entries[end_idx].byte_offset + entries[end_idx].byte_len
-        ) - entries[kf].byte_offset
-        if span_len > _MAX_VIDEO_GOP_BYTES:
-            raise ValueError(
-                f"GOP byte span {span_len} exceeds MAX_VIDEO_GOP_BYTES ({_MAX_VIDEO_GOP_BYTES})"
-            )
-        runs.append((kf, end_idx, targets))
-    return runs
+    def get(self, key: Any) -> Any:
+        if self.max_entries <= 0 or self.max_bytes <= 0:
+            self.misses += 1
+            return None
+        pair = self._items.get(key)
+        if pair is None:
+            self.misses += 1
+            return None
+        self._items.move_to_end(key)
+        self.hits += 1
+        return pair[0]
 
+    def put(self, key: Any, value: Any, est_bytes: int) -> None:
+        if self.max_entries <= 0 or self.max_bytes <= 0:
+            return
+        size = max(1, int(est_bytes))
+        old = self._items.pop(key, None)
+        if old is not None:
+            self.bytes_used -= old[1]
+        if size > self.max_bytes:
+            return
+        while (
+            len(self._items) >= self.max_entries
+            or self.bytes_used + size > self.max_bytes
+        ) and self._items:
+            _, (_, evicted_sz) = self._items.popitem(last=False)
+            self.bytes_used -= evicted_sz
+        self._items[key] = (value, size)
+        self.bytes_used += size
 
-def _decode_gop_slice(
-    gop_buf: bytes,
-    start_byte: int,
-    entries: Sequence[Any],
-    kf: int,
-    end_idx: int,
-    targets: Sequence[int],
-    ch_def: Dict[str, Any],
-) -> Dict[int, np.ndarray]:
-    """Decode ``targets`` from a single fetched GOP buffer into RGB ``uint8[H,W,3]``."""
-    vmeta_dict = ch_def.get("video") or {}
-    codec = str(vmeta_dict.get("codec", "")).lower()
-    height = int(vmeta_dict.get("height", ch_def.get("shape", [0, 0, 3])[0]))
-    width = int(vmeta_dict.get("width", ch_def.get("shape", [0, 0, 3])[1]))
+    def pop(self, key: Any) -> None:
+        old = self._items.pop(key, None)
+        if old is not None:
+            self.bytes_used -= old[1]
 
-    # Prefer wshard.video.decode_video_frames when available after v0.2 merge.
-    try:
-        from .video import (  # type: ignore[import-not-found]
-            VideoFrameEntry as _CoreFrame,
-            VideoIndex as _CoreIndex,
-            VideoMeta as _CoreMeta,
-            decode_video_frames as _core_decode,
-        )
-    except ImportError:
-        _core_decode = None
-
-    if _core_decode is not None:
-        rebased = [
-            _CoreFrame(
-                frame_idx=j - kf,
-                flags=int(entries[j].flags),
-                pts_ns=int(entries[j].pts_ns),
-                byte_offset=int(entries[j].byte_offset) - start_byte,
-                byte_len=int(entries[j].byte_len),
-            )
-            for j in range(kf, end_idx + 1)
+    def pop_prefix(self, episode_id: str) -> None:
+        to_remove = [
+            k
+            for k in self._items
+            if k == episode_id or (isinstance(k, tuple) and k and k[0] == episode_id)
         ]
-        gop_idx = _CoreIndex(entries=rebased)
-        gop_meta = _CoreMeta(
-            codec=codec,
-            pix_fmt=str(vmeta_dict.get("pix_fmt", "yuv420p")),
-            width=width,
-            height=height,
-            gop_size=int(vmeta_dict.get("gop_size", 30)),
-            fps=float(vmeta_dict.get("fps", 30.0)),
-            codec_config_b64=vmeta_dict.get("codec_config_b64"),
-        )
-        gop_ch = Channel(
-            name=str(ch_def.get("id", "")),
-            dtype=DType.UINT8,
-            shape=[height, width, 3],
-            data=np.frombuffer(gop_buf, dtype=np.uint8),
-            modality=Modality.VIDEO,
-            content_type=ch_def.get("content_type"),
-        )
-        setattr(gop_ch, "video", gop_meta)
-        setattr(gop_ch, "video_index", gop_idx)
-        arr = _core_decode(gop_ch, [q - kf for q in targets])
-        return {q: arr[idx] for idx, q in enumerate(targets)}
+        for k in to_remove:
+            self.pop(k)
 
-    # Standalone fallback decoder (MJPEG via Pillow/PyAV; H.264/AV1 via PyAV).
-    out: Dict[int, np.ndarray] = {}
-    if codec == "mjpeg":
-        try:
-            from PIL import Image
-        except ImportError:
-            Image = None  # type: ignore[assignment]
-        if Image is not None:
-            for q in targets:
-                rec = entries[q]
-                rel = int(rec.byte_offset) - start_byte
-                pkt = gop_buf[rel : rel + int(rec.byte_len)]
-                with Image.open(io.BytesIO(pkt)) as img:
-                    rgb = np.asarray(img.convert("RGB"), dtype=np.uint8)
-                out[q] = rgb
-            return out
+    def clear(self) -> None:
+        self._items.clear()
+        self.bytes_used = 0
 
-    if codec not in ("h264", "av1", "mjpeg"):
-        raise ValueError(f"Unsupported video codec {codec!r}")
-
-    try:
-        import av
-    except ImportError as exc:
-        raise ImportError(
-            f"PyAV ('av') is required to decode {codec!r} video blocks"
-        ) from exc
-
-    ctx = av.CodecContext.create(codec, "r")
-    decoded_frames: List[np.ndarray] = []
-    for j in range(kf, end_idx + 1):
-        rec = entries[j]
-        rel = int(rec.byte_offset) - start_byte
-        pkt_bytes = gop_buf[rel : rel + int(rec.byte_len)]
-        if len(pkt_bytes) == 0:
-            raise ValueError(f"Empty video packet at frame {j}")
-        for frame in ctx.decode(av.Packet(pkt_bytes)):
-            decoded_frames.append(frame.to_ndarray(format="rgb24"))
-    for frame in ctx.decode(None):
-        decoded_frames.append(frame.to_ndarray(format="rgb24"))
-
-    need = end_idx - kf + 1
-    if len(decoded_frames) < need:
-        raise ValueError(
-            f"Video GOP decode produced {len(decoded_frames)} frames, expected {need}"
-        )
-    for q in targets:
-        out[q] = decoded_frames[q - kf]
-    return out
+    def __len__(self) -> int:
+        return len(self._items)
 
 
 # ============================================================
@@ -1372,7 +1258,18 @@ class WPackReader:
         source: Union[str, Path, RangeReader],
         *,
         use_mmap: bool = True,
+        meta_cache_max_entries: int = DEFAULT_META_CACHE_MAX_ENTRIES,
+        meta_cache_max_bytes: int = DEFAULT_META_CACHE_MAX_BYTES,
     ) -> None:
+        if not _is_strict_int(meta_cache_max_entries) or meta_cache_max_entries < 0:
+            raise ValueError(
+                f"meta_cache_max_entries must be a non-negative int, got {meta_cache_max_entries!r}"
+            )
+        if not _is_strict_int(meta_cache_max_bytes) or meta_cache_max_bytes < 0:
+            raise ValueError(
+                f"meta_cache_max_bytes must be a non-negative int, got {meta_cache_max_bytes!r}"
+            )
+
         if isinstance(source, (str, Path)):
             self._owns_reader = True
             self._reader: RangeReader = (
@@ -1391,6 +1288,20 @@ class WPackReader:
             self._reader = source
 
         self._closed = False
+        self._cache_lock = threading.Lock()
+        self._meta_cache_max_entries = meta_cache_max_entries
+        self._meta_cache_max_bytes = meta_cache_max_bytes
+        self._inner_header_cache = _BoundedLRUCache(
+            meta_cache_max_entries, meta_cache_max_bytes
+        )
+        self._channels_meta_cache = _BoundedLRUCache(
+            meta_cache_max_entries, meta_cache_max_bytes
+        )
+        self._video_index_cache = _BoundedLRUCache(
+            meta_cache_max_entries, meta_cache_max_bytes
+        )
+        _register_fork_reset(self)
+
         try:
             self._hdr, self._pack_identity, self._ordered_ids, self._entries_by_id, self._raw_pack_index = (
                 self._open_and_parse_index()
@@ -1399,6 +1310,48 @@ class WPackReader:
             if self._owns_reader:
                 self._reader.close()
             raise
+
+    def _reset_after_fork(self) -> None:
+        self._cache_lock = threading.Lock()
+        self._inner_header_cache.clear()
+        self._channels_meta_cache.clear()
+        self._video_index_cache.clear()
+
+    def clear_caches(self) -> None:
+        """Clear all bounded inner-header, ``meta/channels``, and ``WVID`` caches."""
+        with self._cache_lock:
+            self._inner_header_cache.clear()
+            self._channels_meta_cache.clear()
+            self._video_index_cache.clear()
+
+    def _evict_episode_caches(self, episode_id: str) -> None:
+        with self._cache_lock:
+            self._inner_header_cache.pop(episode_id)
+            self._channels_meta_cache.pop(episode_id)
+            self._video_index_cache.pop_prefix(episode_id)
+
+    def cache_stats(self) -> Dict[str, int]:
+        """Return per-cache bounded metadata/WVID hit, miss, entry, and byte counters.
+
+        Note: ``meta_cache_max_entries`` and ``meta_cache_max_bytes`` apply
+        independently to each of the 3 metadata caches (inner headers, channel
+        tables, and parsed WVID video tracks), matching Go ``WPackReader``.
+        """
+        with self._cache_lock:
+            return {
+                "header_hits": self._inner_header_cache.hits,
+                "header_misses": self._inner_header_cache.misses,
+                "header_entries": len(self._inner_header_cache),
+                "header_bytes": self._inner_header_cache.bytes_used,
+                "channels_hits": self._channels_meta_cache.hits,
+                "channels_misses": self._channels_meta_cache.misses,
+                "channels_entries": len(self._channels_meta_cache),
+                "channels_bytes": self._channels_meta_cache.bytes_used,
+                "video_hits": self._video_index_cache.hits,
+                "video_misses": self._video_index_cache.misses,
+                "video_entries": len(self._video_index_cache),
+                "video_bytes": self._video_index_cache.bytes_used,
+            }
 
     def _open_and_parse_index(
         self,
@@ -1688,6 +1641,24 @@ class WPackReader:
         )
         return inner_hdr, named_entries
 
+    def _get_inner_header_cached(
+        self, meta: PackEpisodeEntry
+    ) -> Tuple[Dict[str, Any], List[Tuple[str, Dict[str, Any]]], Dict[str, Dict[str, Any]]]:
+        """Fetch inner header/index, reusing the bounded LRU cache when warm."""
+        with self._cache_lock:
+            cached = self._inner_header_cache.get(meta.episode_id)
+        if cached is not None:
+            return cached
+
+        inner_hdr, named_entries = self._parse_inner_header_and_entries(meta)
+        entry_by_name = {name: entry for name, entry in named_entries}
+        val = (inner_hdr, named_entries, entry_by_name)
+        est_bytes = meta.header_bytes + len(named_entries) * 256
+        with self._cache_lock:
+            if not self._closed:
+                self._inner_header_cache.put(meta.episode_id, val, est_bytes)
+        return val
+
     def load_episode(
         self,
         episode_id: str,
@@ -1714,44 +1685,48 @@ class WPackReader:
                 raise ValueError(
                     f"Episode {episode_id!r} has no recorded identity in meta/pack_index"
                 )
-            raw_ep = self.read_raw_wshard(episode_id)
-            inner_hdr = _parse_and_validate_header(
-                raw_ep[:HEADER_SIZE], len(raw_ep), expected_role=ROLE_WSHARD
-            )
-            idx_end = HEADER_SIZE + int(inner_hdr["entry_count"]) * INDEX_ENTRY_SIZE
-            st_off = int(inner_hdr["string_table_offset"])
-            ds_off = int(inner_hdr["data_section_offset"])
-            named = _parse_and_validate_entries(
-                raw_ep[HEADER_SIZE:idx_end],
-                raw_ep[st_off:ds_off],
-                inner_hdr,
-                len(raw_ep),
-            )
-            all_blocks: Dict[str, bytes] = {}
-            all_compressed: Set[str] = set()
-            for bname, bentry in named:
-                if _resolve_block_compression(bentry["flags"], inner_hdr["compression_default"], bname) is not None:
-                    all_compressed.add(bname)
-                boff = int(bentry["data_offset"])
-                bsz = int(bentry["disk_size"])
-                all_blocks[bname] = _decode_block_payload(
-                    raw_ep[boff : boff + bsz],
-                    bentry,
-                    bname,
-                    inner_hdr["compression_default"],
-                    int(inner_hdr["flags"]) | SHARD_FLAG_HAS_CHECKSUMS,
+            try:
+                raw_ep = self.read_raw_wshard(episode_id)
+                inner_hdr = _parse_and_validate_header(
+                    raw_ep[:HEADER_SIZE], len(raw_ep), expected_role=ROLE_WSHARD
                 )
-            _verify_identity_from_blocks(all_blocks, expected=meta.identity)
-            if "meta/episode" not in all_blocks:
-                raise ValueError(
-                    f"Episode {episode_id!r} missing 'meta/episode' block"
+                idx_end = HEADER_SIZE + int(inner_hdr["entry_count"]) * INDEX_ENTRY_SIZE
+                st_off = int(inner_hdr["string_table_offset"])
+                ds_off = int(inner_hdr["data_section_offset"])
+                named = _parse_and_validate_entries(
+                    raw_ep[HEADER_SIZE:idx_end],
+                    raw_ep[st_off:ds_off],
+                    inner_hdr,
+                    len(raw_ep),
                 )
-            inner_ep_doc = json.loads(all_blocks["meta/episode"].decode("utf-8"))
-            if inner_ep_doc.get("episode_id") != episode_id:
-                raise ValueError(
-                    f"Embedded episode_id {inner_ep_doc.get('episode_id')!r} != "
-                    f"pack_index episode_id {episode_id!r}"
-                )
+                all_blocks: Dict[str, bytes] = {}
+                all_compressed: Set[str] = set()
+                for bname, bentry in named:
+                    if _resolve_block_compression(bentry["flags"], inner_hdr["compression_default"], bname) is not None:
+                        all_compressed.add(bname)
+                    boff = int(bentry["data_offset"])
+                    bsz = int(bentry["disk_size"])
+                    all_blocks[bname] = _decode_block_payload(
+                        raw_ep[boff : boff + bsz],
+                        bentry,
+                        bname,
+                        inner_hdr["compression_default"],
+                        int(inner_hdr["flags"]) | SHARD_FLAG_HAS_CHECKSUMS,
+                    )
+                _verify_identity_from_blocks(all_blocks, expected=meta.identity)
+                if "meta/episode" not in all_blocks:
+                    raise ValueError(
+                        f"Episode {episode_id!r} missing 'meta/episode' block"
+                    )
+                inner_ep_doc = json.loads(all_blocks["meta/episode"].decode("utf-8"))
+                if inner_ep_doc.get("episode_id") != episode_id:
+                    raise ValueError(
+                        f"Embedded episode_id {inner_ep_doc.get('episode_id')!r} != "
+                        f"pack_index episode_id {episode_id!r}"
+                    )
+            except Exception:
+                self._evict_episode_caches(episode_id)
+                raise
             if channel_filter is not None or lane_filter is not None:
                 filtered = {
                     k: v
@@ -1763,8 +1738,8 @@ class WPackReader:
             return _episode_from_blocks(filtered, compressed_blocks=all_compressed)
 
         # Minimal Range-GET path (§4.3):
-        # 1. Range-GET #1: inner header + index + string table
-        inner_hdr, named_entries = self._parse_inner_header_and_entries(meta)
+        # 1. Range-GET #1: inner header + index + string table (0 RTTs when cached!)
+        inner_hdr, named_entries, _entry_by_name = self._get_inner_header_cached(meta)
 
         # 2. Filter entries BEFORE issuing payload Range-GETs
         if channel_filter is not None or lane_filter is not None:
@@ -1809,65 +1784,73 @@ class WPackReader:
 
         return _episode_from_blocks(blocks, compressed_blocks=compressed_names)
 
-    def read_video_frames(
+    def _get_video_track_cached(
         self,
-        episode_id: str,
+        meta: PackEpisodeEntry,
         cam: str,
-        indices: Sequence[int],
-        *,
-        coalesce_gap_bytes: int = 4096,
-    ) -> np.ndarray:
-        """Seek-only GOP video frame reader inside a ``.wpack`` (§4.3 step 4).
+        coalesce_gap_bytes: int,
+    ) -> _CachedVideoTrack:
+        cache_key = (meta.episode_id, cam)
+        with self._cache_lock:
+            cached_track = self._video_index_cache.get(cache_key)
+        if cached_track is not None:
+            return cached_track
 
-        Issues:
-          - 1 Range-GET for the inner ``header_bytes``
-          - Coalesced Range-GET(s) for ``meta/channels`` + ``index/<cam>``
-          - Exactly **1** Range-GET per minimal enclosing GOP in ``signal/<cam>``.
-        """
-        if self._closed:
-            raise ValueError("WPackReader is closed")
-        meta = self.get_entry(episode_id)
-        inner_hdr, named_entries = self._parse_inner_header_and_entries(meta)
-        entry_by_name = {name: entry for name, entry in named_entries}
-
+        inner_hdr, _named_entries, entry_by_name = self._get_inner_header_cached(meta)
         if "meta/channels" not in entry_by_name:
-            raise ValueError(f"Episode {episode_id!r} missing 'meta/channels'")
-
-        default_idx_name = f"index/{cam}"
-        initial_targets: List[Tuple[str, Dict[str, Any]]] = [
-            ("meta/channels", entry_by_name["meta/channels"])
-        ]
-        if default_idx_name in entry_by_name:
-            initial_targets.append((default_idx_name, entry_by_name[default_idx_name]))
+            raise ValueError(f"Episode {meta.episode_id!r} missing 'meta/channels'")
 
         comp_default = inner_hdr["compression_default"]
         enforced_flags = int(inner_hdr["flags"]) | SHARD_FLAG_HAS_CHECKSUMS
+        default_idx_name = f"index/{cam}"
+
+        with self._cache_lock:
+            meta_channels = self._channels_meta_cache.get(meta.episode_id)
 
         fetched: Dict[str, bytes] = {}
-        empty_init, init_spans = _coalesce_entries(
-            meta.offset, initial_targets, coalesce_gap_bytes
-        )
-        for name, entry in empty_init:
-            fetched[name] = _decode_block_payload(
-                b"", entry, name, comp_default, enforced_flags
-            )
-        for s, e, items in init_spans:
-            buf = _read_exact(
-                self._reader,
-                s,
-                e - s,
-                f"episode {episode_id!r} video meta/index span",
-            )
-            for name, entry, abs_s, abs_e in items:
-                fetched[name] = _decode_block_payload(
-                    buf[abs_s - s : abs_e - s],
-                    entry,
-                    name,
-                    comp_default,
-                    enforced_flags,
-                )
+        initial_targets: List[Tuple[str, Dict[str, Any]]] = []
+        if meta_channels is None:
+            initial_targets.append(("meta/channels", entry_by_name["meta/channels"]))
+        if default_idx_name in entry_by_name:
+            initial_targets.append((default_idx_name, entry_by_name[default_idx_name]))
 
-        meta_channels = json.loads(fetched["meta/channels"].decode("utf-8"))
+        if initial_targets:
+            empty_init, init_spans = _coalesce_entries(
+                meta.offset, initial_targets, coalesce_gap_bytes
+            )
+            for name, entry in empty_init:
+                fetched[name] = _decode_block_payload(
+                    b"", entry, name, comp_default, enforced_flags
+                )
+            for s, e, items in init_spans:
+                buf = _read_exact(
+                    self._reader,
+                    s,
+                    e - s,
+                    f"episode {meta.episode_id!r} video meta/index span",
+                )
+                for name, entry, abs_s, abs_e in items:
+                    fetched[name] = _decode_block_payload(
+                        buf[abs_s - s : abs_e - s],
+                        entry,
+                        name,
+                        comp_default,
+                        enforced_flags,
+                    )
+
+        if meta_channels is None:
+            raw_mc = fetched["meta/channels"]
+            meta_channels = json.loads(
+                raw_mc.decode("utf-8"),
+                parse_constant=_reject_constant,
+                object_pairs_hook=_no_duplicate_keys,
+            )
+            with self._cache_lock:
+                if not self._closed:
+                    self._channels_meta_cache.put(
+                        meta.episode_id, meta_channels, max(256, len(raw_mc) * 2)
+                    )
+
         ch_def: Optional[Dict[str, Any]] = None
         for d in meta_channels.get("channels", []):
             if d.get("id") == cam or d.get("signal_block") == f"signal/{cam}":
@@ -1875,18 +1858,18 @@ class WPackReader:
                 break
         if ch_def is None:
             raise KeyError(
-                f"Video channel {cam!r} not found in episode {episode_id!r}"
+                f"Video channel {cam!r} not found in episode {meta.episode_id!r}"
             )
 
         sig_name = str(ch_def.get("signal_block", f"signal/{cam}"))
         idx_name = str(ch_def.get("index_block", default_idx_name))
         if sig_name not in entry_by_name:
             raise ValueError(
-                f"Video bitstream block {sig_name!r} missing in episode {episode_id!r}"
+                f"Video bitstream block {sig_name!r} missing in episode {meta.episode_id!r}"
             )
         if idx_name not in entry_by_name:
             raise ValueError(
-                f"Video index block {idx_name!r} missing in episode {episode_id!r}"
+                f"Video index block {idx_name!r} missing in episode {meta.episode_id!r}"
             )
 
         if idx_name not in fetched:
@@ -1914,58 +1897,112 @@ class WPackReader:
                 f"Video bitstream block {sig_name!r} disk_size != orig_size"
             )
 
-        # Parse WVID via wshard.video.VideoIndex if present, else local parser.
-        try:
-            from .video import VideoIndex as _CoreVideoIndex  # type: ignore[import-not-found]
-
-            parsed_vidx = _CoreVideoIndex.from_bytes(
-                fetched[idx_name], bitstream_len=bitstream_len
+        vidx = VideoIndex.from_bytes(fetched[idx_name], bitstream_len=bitstream_len)
+        vmeta_raw = ch_def.get("video")
+        if vmeta_raw is None:
+            raise ValueError(
+                f"Channel {cam!r} in episode {meta.episode_id!r} missing video metadata"
             )
-            wvid_entries: Sequence[Any] = parsed_vidx.entries
-        except ImportError:
-            wvid_entries = _parse_wvid_bytes(fetched[idx_name], bitstream_len)
-
-        vmeta_dict = ch_def.get("video") or {}
-        shape = ch_def.get("shape") or [
-            int(vmeta_dict.get("height", 0)),
-            int(vmeta_dict.get("width", 0)),
-            3,
-        ]
-        height, width = int(shape[0]), int(shape[1])
-
-        if len(indices) == 0:
-            return np.zeros((0, height, width, 3), dtype=np.uint8)
-
-        gop_runs = _minimal_gop_runs(wvid_entries, indices)
+        vmeta = _parse_video_meta(vmeta_raw)
+        height, width = int(vmeta.height), int(vmeta.width)
         sig_abs_base = meta.offset + int(sig_entry["data_offset"])
+
+        track = _CachedVideoTrack(
+            ch_def=ch_def,
+            vmeta=vmeta,
+            vidx=vidx,
+            sig_abs_base=sig_abs_base,
+            sig_orig_size=bitstream_len,
+            height=height,
+            width=width,
+        )
+        # Estimate in-memory footprint (slotted VideoFrameEntry ~80B + list/tuple overhead)
+        est_bytes = 512 + len(vidx.entries) * 96
+        with self._cache_lock:
+            if not self._closed:
+                self._video_index_cache.put(cache_key, track, est_bytes)
+        return track
+
+    def read_video_frames(
+        self,
+        episode_id: str,
+        cam: str,
+        indices: Sequence[int],
+        *,
+        coalesce_gap_bytes: int = 4096,
+        use_decoder_pool: bool = True,
+        decoder_threads: Optional[int] = None,
+    ) -> np.ndarray:
+        """Seek-only GOP video frame reader inside a ``.wpack`` (§4.3 step 4).
+
+        Cold first access for ``(episode_id, cam)`` issues:
+          - 1 Range-GET for the inner ``header_bytes``
+          - Coalesced Range-GET(s) for ``meta/channels`` + ``index/<cam>``
+          - Exactly **1** Range-GET per minimal enclosing GOP in ``signal/<cam>``.
+
+        Warm repeat accesses reuse the bounded LRU metadata & WVID cache and
+        issue ONLY **1** Range-GET per enclosing GOP (0 Range-GETs when ``indices``
+        is empty).
+        """
+        if self._closed:
+            raise ValueError("WPackReader is closed")
+        if coalesce_gap_bytes < 0:
+            raise ValueError(
+                f"coalesce_gap_bytes must be >= 0, got {coalesce_gap_bytes}"
+            )
+
+        # Strictly validate & materialize indices upfront (rejecting bool/float).
+        req: List[int] = []
+        for q in indices:
+            if not isinstance(q, (int, np.integer)) or isinstance(q, bool):
+                raise ValueError(f"Frame index must be an int, got {type(q).__name__}")
+            req.append(int(q))
+
+        meta = self.get_entry(episode_id)
+        track = self._get_video_track_cached(meta, cam, coalesce_gap_bytes)
+
+        H, W = track.height, track.width
+        if not req:
+            return np.empty((0, H, W, 3), dtype=np.uint8)
+
+        gop_runs = track.vidx.minimal_gop_runs(req)
+        entries = track.vidx.entries
+        vmeta = track.vmeta
 
         decoded_by_idx: Dict[int, np.ndarray] = {}
         for kf, end_idx, gop_targets in gop_runs:
-            start_byte = int(wvid_entries[kf].byte_offset)
-            end_byte = int(wvid_entries[end_idx].byte_offset) + int(
-                wvid_entries[end_idx].byte_len
-            )
+            start_byte = entries[kf].byte_offset
+            end_byte = entries[end_idx].byte_offset + entries[end_idx].byte_len
             span_len = end_byte - start_byte
             # Issue ONLY 1 Range-GET for this enclosing GOP!
             gop_buf = _read_exact(
                 self._reader,
-                sig_abs_base + start_byte,
+                track.sig_abs_base + start_byte,
                 span_len,
                 f"video GOP [{kf}..{end_idx}]",
             )
             decoded_by_idx.update(
-                _decode_gop_slice(
+                _decode_gop_run(
+                    vmeta.codec,
+                    W,
+                    H,
+                    entries,
                     gop_buf,
-                    start_byte,
-                    wvid_entries,
                     kf,
                     end_idx,
                     gop_targets,
-                    ch_def,
+                    base_byte_offset=start_byte,
+                    pix_fmt=vmeta.pix_fmt,
+                    codec_config_b64=vmeta.codec_config_b64,
+                    use_decoder_pool=use_decoder_pool,
+                    decoder_threads=decoder_threads,
                 )
             )
 
-        return np.stack([decoded_by_idx[int(q)] for q in indices], axis=0)
+        out = np.empty((len(req), H, W, 3), dtype=np.uint8)
+        for pos, q in enumerate(req):
+            out[pos] = decoded_by_idx[q]
+        return out
 
     def verify(self) -> List[str]:
         """Verify outer Shard v2 structure and every episode's cryptographic identity.
@@ -2090,13 +2127,20 @@ class WPackReader:
                         f"but embedded .wshard has {IDENTITY_BLOCK!r}"
                     )
             except Exception as exc:
+                self._evict_episode_caches(ep_id)
                 errors.append(f"{ep_id}: {exc}")
 
+        if errors:
+            self.clear_caches()
         return errors
 
     def close(self) -> None:
         if not self._closed:
-            self._closed = True
+            with self._cache_lock:
+                self._closed = True
+                self._inner_header_cache.clear()
+                self._channels_meta_cache.clear()
+                self._video_index_cache.clear()
             self._reader.close()
 
     def __enter__(self) -> "WPackReader":

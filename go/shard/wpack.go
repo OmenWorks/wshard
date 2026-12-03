@@ -11,6 +11,7 @@ package shard
 
 import (
 	"bytes"
+	"container/list"
 	"encoding/json"
 	"fmt"
 	"hash/crc32"
@@ -20,6 +21,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"unicode/utf8"
 )
 
@@ -36,6 +38,9 @@ const (
 	wpackStartupReadSize    = ShardHeaderSize + ShardIndexEntrySize // 64 + 48 = 112 bytes
 	defaultCoalesceGapBytes = 4096
 	wpackCopyBufSize        = 1 << 20 // 1 MiB streaming copy buffer
+
+	defaultWPackCacheEntries = 1024
+	defaultWPackCacheBytes   = 64 << 20 // 64 MiB per cache
 )
 
 // RangeReader provides random-access byte-range reads (local file, mmap, or HTTP Range-GET).
@@ -500,11 +505,159 @@ func writeZeroPadding(w io.Writer, n uint64) error {
 }
 
 // ============================================================
+// Bounded Dual-Budget LRU Cache for WPackReader (v0.3)
+// ============================================================
+
+type wpackLRUEntry struct {
+	key      string
+	val      any
+	estBytes int64
+}
+
+type wpackLRU struct {
+	maxEntries int
+	maxBytes   int64
+	bytesUsed  int64
+	hits       int64
+	misses     int64
+	ll         *list.List
+	items      map[string]*list.Element
+}
+
+func newWPackLRU(maxEntries int, maxBytes int64) *wpackLRU {
+	return &wpackLRU{
+		maxEntries: maxEntries,
+		maxBytes:   maxBytes,
+		ll:         list.New(),
+		items:      make(map[string]*list.Element),
+	}
+}
+
+func (c *wpackLRU) get(key string) (any, bool) {
+	if c.maxEntries <= 0 || c.maxBytes <= 0 {
+		c.misses++
+		return nil, false
+	}
+	el, ok := c.items[key]
+	if !ok {
+		c.misses++
+		return nil, false
+	}
+	c.ll.MoveToFront(el)
+	c.hits++
+	return el.Value.(*wpackLRUEntry).val, true
+}
+
+func (c *wpackLRU) put(key string, val any, estBytes int64) {
+	if c.maxEntries <= 0 || c.maxBytes <= 0 {
+		return
+	}
+	if estBytes < 1 {
+		estBytes = 1
+	}
+	if old, ok := c.items[key]; ok {
+		c.bytesUsed -= old.Value.(*wpackLRUEntry).estBytes
+		c.ll.Remove(old)
+		delete(c.items, key)
+	}
+	if estBytes > c.maxBytes {
+		return
+	}
+	for (c.ll.Len() >= c.maxEntries || c.bytesUsed+estBytes > c.maxBytes) && c.ll.Len() > 0 {
+		tail := c.ll.Back()
+		ent := tail.Value.(*wpackLRUEntry)
+		c.bytesUsed -= ent.estBytes
+		delete(c.items, ent.key)
+		c.ll.Remove(tail)
+	}
+	el := c.ll.PushFront(&wpackLRUEntry{key: key, val: val, estBytes: estBytes})
+	c.items[key] = el
+	c.bytesUsed += estBytes
+}
+
+func (c *wpackLRU) delete(key string) {
+	if el, ok := c.items[key]; ok {
+		c.bytesUsed -= el.Value.(*wpackLRUEntry).estBytes
+		c.ll.Remove(el)
+		delete(c.items, key)
+	}
+}
+
+func (c *wpackLRU) deletePrefix(prefix string) {
+	for k := range c.items {
+		if k == prefix || strings.HasPrefix(k, prefix+"\x00") {
+			c.delete(k)
+		}
+	}
+}
+
+func (c *wpackLRU) clear() {
+	c.ll.Init()
+	clear(c.items)
+	c.bytesUsed = 0
+}
+
+func (c *wpackLRU) setLimits(maxEntries int, maxBytes int64) {
+	if maxEntries < 0 {
+		maxEntries = 0
+	}
+	if maxBytes < 0 {
+		maxBytes = 0
+	}
+	c.maxEntries = maxEntries
+	c.maxBytes = maxBytes
+	if maxEntries == 0 || maxBytes == 0 {
+		c.clear()
+		return
+	}
+	for (c.ll.Len() > c.maxEntries || c.bytesUsed > c.maxBytes) && c.ll.Len() > 0 {
+		tail := c.ll.Back()
+		ent := tail.Value.(*wpackLRUEntry)
+		c.bytesUsed -= ent.estBytes
+		delete(c.items, ent.key)
+		c.ll.Remove(tail)
+	}
+}
+
+// Immutable cached inner Shard header + index (never caches mutable ShardReader).
+type wpackCachedInnerHeader struct {
+	header      *ShardHeader
+	index       []*IndexEntry
+	stringTable []byte
+	nameMap     map[uint64][]int
+}
+
+type wpackCachedVideoTrack struct {
+	meta         *WShardVideoMeta
+	index        *VideoIndex
+	sigBlock     string
+	sigAbsOffset uint64
+	sigOrigSize  uint64
+}
+
+// WPackCacheStats reports WPackReader bounded cache hit, miss, entry, and byte counters.
+type WPackCacheStats struct {
+	HeaderHits      int64
+	HeaderMisses    int64
+	HeaderEntries   int
+	HeaderBytes     int64
+	ChannelsHits    int64
+	ChannelsMisses  int64
+	ChannelsEntries int
+	ChannelsBytes   int64
+	VideoHits       int64
+	VideoMisses     int64
+	VideoEntries    int
+	VideoBytes      int64
+}
+
+// ============================================================
 // WPackReader
 // ============================================================
 
 // WPackReader provides O(1) episode lookup and minimal Range-GET episode loading
-// over local or remote .wpack bundles.
+// over local or remote .wpack bundles, with thread-safe bounded inner-header
+// and WVID video index caching.
 type WPackReader struct {
 	rr           RangeReader
 	ownedFile    *os.File
@@ -513,7 +666,12 @@ type WPackReader struct {
 	packIdentity string
 	entries      []PackEpisodeEntry
 	byID         map[string]int
-	closed       bool
+
+	mu            sync.Mutex
+	closed        bool
+	headerCache   *wpackLRU
+	channelsCache *wpackLRU
+	videoCache    *wpackLRU
 }
 
 // OpenWPack opens a local .wpack bundle for reading.
@@ -712,13 +870,86 @@ func OpenWPackRange(rr RangeReader) (*WPackReader, error) {
 	}
 
 	return &WPackReader{
-		rr:           rr,
-		header:       hdr,
-		rawPackIndex: idxBytes,
-		packIdentity: leafHex(idxBytes),
-		entries:      doc.Episodes,
-		byID:         byID,
+		rr:            rr,
+		header:        hdr,
+		rawPackIndex:  idxBytes,
+		packIdentity:  leafHex(idxBytes),
+		entries:       doc.Episodes,
+		byID:          byID,
+		headerCache:   newWPackLRU(defaultWPackCacheEntries, defaultWPackCacheBytes),
+		channelsCache: newWPackLRU(defaultWPackCacheEntries, defaultWPackCacheBytes),
+		videoCache:    newWPackLRU(defaultWPackCacheEntries, defaultWPackCacheBytes),
 	}, nil
+}
+
+// SetCacheCapacity updates the maximum entry count of the bounded metadata/WVID
+// caches (keeping the default 64 MiB byte budget). Passing <= 0 clears and disables caching.
+func (p *WPackReader) SetCacheCapacity(maxEntries int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if maxEntries <= 0 {
+		p.headerCache.setLimits(0, 0)
+		p.channelsCache.setLimits(0, 0)
+		p.videoCache.setLimits(0, 0)
+		return
+	}
+	p.headerCache.setLimits(maxEntries, defaultWPackCacheBytes)
+	p.channelsCache.setLimits(maxEntries, defaultWPackCacheBytes)
+	p.videoCache.setLimits(maxEntries, defaultWPackCacheBytes)
+}
+
+// SetCacheLimits configures both max entry count and max byte budget for each
+// bounded LRU cache. Passing <= 0 for either clears and disables caching.
+func (p *WPackReader) SetCacheLimits(maxEntries int, maxBytes int64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.headerCache.setLimits(maxEntries, maxBytes)
+	p.channelsCache.setLimits(maxEntries, maxBytes)
+	p.videoCache.setLimits(maxEntries, maxBytes)
+}
+
+// ClearCaches empties all bounded inner-header, meta/channels, and WVID caches.
+func (p *WPackReader) ClearCaches() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.headerCache.clear()
+	p.channelsCache.clear()
+	p.videoCache.clear()
+}
+
+func (p *WPackReader) evictEpisodeCaches(episodeID string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.headerCache.delete(episodeID)
+	p.channelsCache.delete(episodeID)
+	p.videoCache.deletePrefix(episodeID)
+}
+
+// CacheStats returns a snapshot of cache hit/miss/entry/byte counters.
+func (p *WPackReader) CacheStats() WPackCacheStats {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return WPackCacheStats{
+		HeaderHits:      p.headerCache.hits,
+		HeaderMisses:    p.headerCache.misses,
+		HeaderEntries:   p.headerCache.ll.Len(),
+		HeaderBytes:     p.headerCache.bytesUsed,
+		ChannelsHits:    p.channelsCache.hits,
+		ChannelsMisses:  p.channelsCache.misses,
+		ChannelsEntries: p.channelsCache.ll.Len(),
+		ChannelsBytes:   p.channelsCache.bytesUsed,
+		VideoHits:       p.videoCache.hits,
+		VideoMisses:     p.videoCache.misses,
+		VideoEntries:    p.videoCache.ll.Len(),
+		VideoBytes:      p.videoCache.bytesUsed,
+	}
+}
+
+func (p *WPackReader) isClosed() bool {
+	p.mu.Lock()
+	c := p.closed
+	p.mu.Unlock()
+	return c
 }
 
 // PackIdentity returns the 64-hex SHA-256 of the uncompressed meta/pack_index JSON.
@@ -774,11 +1005,280 @@ func (p *WPackReader) openEmbeddedShard(entry PackEpisodeEntry) (*ShardReader, e
 	return inner, nil
 }
 
-// OpenEpisode loads episodeID from the bundle using minimal ReadAt sub-range reads:
-// 1 ReadAt for [offset, offset + header_bytes), plus range-coalesced ReadAt spans
-// for only the blocks matching opts.Lanes and opts.Channels.
-func (p *WPackReader) OpenEpisode(episodeID string, opts OpenWShardOptions) (*WShardEpisode, error) {
+// openEmbeddedShardCached returns a fresh lightweight *ShardReader wrapper backed
+// by immutable cached header/index metadata (0 ReadAt calls on cache hit; never
+// shares mutable spanCache or closed state across callers).
+func (p *WPackReader) openEmbeddedShardCached(entry PackEpisodeEntry) (*ShardReader, error) {
+	off, ok := uint64ToInt64(entry.Offset)
+	if !ok {
+		return nil, fmt.Errorf("wpack: episode %q offset exceeds int64", entry.EpisodeID)
+	}
+	sz, ok := uint64ToInt64(entry.Size)
+	if !ok {
+		return nil, fmt.Errorf("wpack: episode %q size exceeds int64", entry.EpisodeID)
+	}
+
+	p.mu.Lock()
 	if p.closed {
+		p.mu.Unlock()
+		return nil, ErrShardClosed
+	}
+	cached, ok := p.headerCache.get(entry.EpisodeID)
+	p.mu.Unlock()
+	if ok {
+		h := cached.(*wpackCachedInnerHeader)
+		return &ShardReader{
+			ra:          io.NewSectionReader(p.rr, off, sz),
+			header:      h.header,
+			index:       h.index,
+			stringTable: h.stringTable,
+			nameMap:     h.nameMap,
+		}, nil
+	}
+
+	inner, err := p.openEmbeddedShard(entry)
+	if err != nil {
+		return nil, err
+	}
+	snap := &wpackCachedInnerHeader{
+		header:      inner.header,
+		index:       inner.index,
+		stringTable: inner.stringTable,
+		nameMap:     inner.nameMap,
+	}
+	estBytes := int64(entry.HeaderBytes) + int64(len(inner.index))*96
+	p.mu.Lock()
+	if !p.closed {
+		p.headerCache.put(entry.EpisodeID, snap, estBytes)
+	}
+	p.mu.Unlock()
+	return inner, nil
+}
+
+func (p *WPackReader) getVideoTrackCached(episodeID, cam string) (*wpackCachedVideoTrack, error) {
+	if cam == "" {
+		return nil, fmt.Errorf("wshard: empty video channel name")
+	}
+	entry, ok := p.GetEntry(episodeID)
+	if !ok {
+		return nil, fmt.Errorf("%w: episode %q", ErrEntryNotFound, episodeID)
+	}
+
+	cacheKey := episodeID + "\x00" + cam
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return nil, ErrShardClosed
+	}
+	if cached, hit := p.videoCache.get(cacheKey); hit {
+		p.mu.Unlock()
+		return cached.(*wpackCachedVideoTrack), nil
+	}
+	p.mu.Unlock()
+
+	inner, err := p.openEmbeddedShardCached(entry)
+	if err != nil {
+		return nil, fmt.Errorf("wpack: open episode %q: %w", episodeID, err)
+	}
+	defer inner.Close()
+
+	// Check per-episode meta/channels cache to avoid re-reading on 2nd/3rd cameras.
+	var defs []wshardChannelDef
+	p.mu.Lock()
+	if cachedCh, hit := p.channelsCache.get(episodeID); hit {
+		defs = cachedCh.([]wshardChannelDef)
+	}
+	p.mu.Unlock()
+
+	shortCam := strings.TrimPrefix(cam, "signal/")
+	defaultIdxBlock := JoinPath("index", shortCam)
+
+	// Coalesce meta/channels + default index/<cam> into 1 ReadAt on cold touch.
+	var toPrefetch []int
+	if defs == nil {
+		if slot := inner.Lookup("meta/channels"); slot >= 0 {
+			toPrefetch = append(toPrefetch, slot)
+		}
+	}
+	if slot := inner.Lookup(defaultIdxBlock); slot >= 0 {
+		toPrefetch = append(toPrefetch, slot)
+	}
+	if len(toPrefetch) > 0 {
+		if err := inner.prefetchEntryRanges(toPrefetch, defaultCoalesceGapBytes); err != nil {
+			return nil, fmt.Errorf("wpack: prefetch video meta/index for %q: %w", episodeID, err)
+		}
+	}
+
+	if defs == nil {
+		chanRaw, err := inner.ReadEntryByName("meta/channels")
+		if err != nil {
+			return nil, fmt.Errorf("wpack: episode %q read meta/channels: %w", episodeID, err)
+		}
+		defs, err = parseChannelsMetaDefs(chanRaw)
+		if err != nil {
+			return nil, fmt.Errorf("wpack: episode %q: %w", episodeID, err)
+		}
+		p.mu.Lock()
+		if !p.closed {
+			p.channelsCache.put(episodeID, defs, int64(len(chanRaw))*2+256)
+		}
+		p.mu.Unlock()
+	}
+
+	def, sigBlock, idxBlock, err := resolveVideoChannelDef(defs, cam)
+	if err != nil {
+		return nil, fmt.Errorf("wpack: episode %q: %w", episodeID, err)
+	}
+	sigSlot := inner.Lookup(sigBlock)
+	if sigSlot < 0 {
+		return nil, fmt.Errorf("%w: %q in episode %q", ErrEntryNotFound, sigBlock, episodeID)
+	}
+	sigEntry := inner.index[sigSlot]
+	if sigEntry.ContentType() != ContentTypeVideo {
+		return nil, fmt.Errorf("wpack: episode %q entry %q content_type 0x%04x != ContentTypeVideo (0x%04x)",
+			episodeID, sigBlock, sigEntry.ContentType(), ContentTypeVideo)
+	}
+	if sigEntry.IsCompressed() {
+		return nil, fmt.Errorf("wpack: episode %q video entry %q must be uncompressed", episodeID, sigBlock)
+	}
+	if sigEntry.DiskSize != sigEntry.OrigSize {
+		return nil, fmt.Errorf("%w: episode %q uncompressed video entry %q disk_size %d != orig_size %d",
+			ErrIndexCorrupt, episodeID, sigBlock, sigEntry.DiskSize, sigEntry.OrigSize)
+	}
+	if sigEntry.DataOffset > math.MaxUint64-entry.Offset {
+		return nil, fmt.Errorf("%w: episode %q video data offset overflows uint64", ErrIndexCorrupt, episodeID)
+	}
+
+	idxRaw, err := inner.ReadEntryByName(idxBlock)
+	if err != nil {
+		return nil, fmt.Errorf("wpack: episode %q read %s: %w", episodeID, idxBlock, err)
+	}
+	vidx, err := DecodeVideoIndex(idxRaw, sigEntry.OrigSize)
+	if err != nil {
+		return nil, fmt.Errorf("wpack: episode %q %s: %w", episodeID, idxBlock, err)
+	}
+
+	track := &wpackCachedVideoTrack{
+		meta:         cloneVideoMeta(def.Video),
+		index:        vidx,
+		sigBlock:     sigBlock,
+		sigAbsOffset: entry.Offset + sigEntry.DataOffset,
+		sigOrigSize:  sigEntry.OrigSize,
+	}
+	estBytes := int64(len(vidx.Entries))*32 + 512
+	p.mu.Lock()
+	if !p.closed {
+		p.videoCache.put(cacheKey, track, estBytes)
+	}
+	p.mu.Unlock()
+	return track, nil
+}
+
+// ReadVideoIndex returns a cloned WVID v1 VideoIndex and WShardVideoMeta for
+// (episodeID, cam), using the bounded cache on warm accesses.
+func (p *WPackReader) ReadVideoIndex(episodeID, cam string) (*VideoIndex, *WShardVideoMeta, error) {
+	track, err := p.getVideoTrackCached(episodeID, cam)
+	if err != nil {
+		return nil, nil, err
+	}
+	return cloneVideoIndex(track.index), cloneVideoMeta(track.meta), nil
+}
+
+// ReadVideoPacketRange performs a direct ReadAt byte-range seek into signal/<cam>
+// for episodeID without reading the full video stream (1 ReadAt when warm).
+func (p *WPackReader) ReadVideoPacketRange(episodeID, cam string, relOffset, length uint64) ([]byte, error) {
+	track, err := p.getVideoTrackCached(episodeID, cam)
+	if err != nil {
+		return nil, err
+	}
+	if relOffset > track.sigOrigSize || length > track.sigOrigSize-relOffset {
+		return nil, fmt.Errorf("wpack: episode %q video packet range [%d, +%d) exceeds %q size %d",
+			episodeID, relOffset, length, track.sigBlock, track.sigOrigSize)
+	}
+	if length > MaxVideoGOPBytes {
+		return nil, fmt.Errorf("wpack: video packet range length %d exceeds limit %d", length, MaxVideoGOPBytes)
+	}
+	if relOffset > math.MaxUint64-track.sigAbsOffset {
+		return nil, fmt.Errorf("%w: video packet offset overflows uint64", ErrIndexCorrupt)
+	}
+	absOff, ok := uint64ToInt64(track.sigAbsOffset + relOffset)
+	if !ok {
+		return nil, fmt.Errorf("%w: video packet offset exceeds int64", ErrIndexCorrupt)
+	}
+	n, ok := uint64ToInt(length)
+	if !ok {
+		return nil, fmt.Errorf("%w: video packet length exceeds int", ErrIndexCorrupt)
+	}
+	buf := make([]byte, n)
+	if err := readFullAt(p.rr, buf, absOff); err != nil {
+		return nil, fmt.Errorf("wpack: episode %q read video range [%d, +%d): %w", episodeID, relOffset, length, err)
+	}
+	return buf, nil
+}
+
+// ReadVideoGOP performs a seek-only ReadAt for the minimal enclosing GOP
+// covering frameIdx in (episodeID, cam) (1 ReadAt when warm).
+func (p *WPackReader) ReadVideoGOP(episodeID, cam string, frameIdx uint32) (GOPSlice, []byte, error) {
+	track, err := p.getVideoTrackCached(episodeID, cam)
+	if err != nil {
+		return GOPSlice{}, nil, err
+	}
+	slice, err := track.index.EnclosingGOP(frameIdx)
+	if err != nil {
+		return GOPSlice{}, nil, err
+	}
+	absOff, ok := uint64ToInt64(track.sigAbsOffset + slice.ByteOffset)
+	if !ok {
+		return GOPSlice{}, nil, fmt.Errorf("%w: video GOP offset exceeds int64", ErrIndexCorrupt)
+	}
+	n, ok := uint64ToInt(slice.ByteLen)
+	if !ok {
+		return GOPSlice{}, nil, fmt.Errorf("%w: video GOP length exceeds int", ErrIndexCorrupt)
+	}
+	buf := make([]byte, n)
+	if err := readFullAt(p.rr, buf, absOff); err != nil {
+		return GOPSlice{}, nil, fmt.Errorf("wpack: episode %q read video GOP [%d..%d]: %w",
+			episodeID, slice.KeyframeIdx, slice.EndFrameIdx, err)
+	}
+	return slice, buf, nil
+}
+
+// ReadVideoGOPs performs minimal seek-only ReadAt calls for all enclosing GOPs
+// covering the requested frame indices in (episodeID, cam).
+func (p *WPackReader) ReadVideoGOPs(episodeID, cam string, indices []uint32) ([]GOPSlice, [][]byte, error) {
+	track, err := p.getVideoTrackCached(episodeID, cam)
+	if err != nil {
+		return nil, nil, err
+	}
+	slices, err := track.index.MinimalGOPRanges(indices)
+	if err != nil {
+		return nil, nil, err
+	}
+	payloads := make([][]byte, len(slices))
+	for i, s := range slices {
+		absOff, ok := uint64ToInt64(track.sigAbsOffset + s.ByteOffset)
+		if !ok {
+			return nil, nil, fmt.Errorf("%w: video GOP offset exceeds int64", ErrIndexCorrupt)
+		}
+		n, ok := uint64ToInt(s.ByteLen)
+		if !ok {
+			return nil, nil, fmt.Errorf("%w: video GOP length exceeds int", ErrIndexCorrupt)
+		}
+		buf := make([]byte, n)
+		if err := readFullAt(p.rr, buf, absOff); err != nil {
+			return nil, nil, fmt.Errorf("wpack: episode %q read video GOP [%d..%d]: %w",
+				episodeID, s.KeyframeIdx, s.EndFrameIdx, err)
+		}
+		payloads[i] = buf
+	}
+	return slices, payloads, nil
+}
+
+// OpenEpisode loads episodeID from the bundle using minimal ReadAt sub-range reads:
+// 1 ReadAt for [offset, offset + header_bytes) (0 when warm), plus range-coalesced
+// ReadAt spans for only the blocks matching opts.Lanes and opts.Channels.
+func (p *WPackReader) OpenEpisode(episodeID string, opts OpenWShardOptions) (*WShardEpisode, error) {
+	if p.isClosed() {
 		return nil, ErrShardClosed
 	}
 	laneSet, chanSet, err := buildFilterSets(opts)
@@ -790,7 +1290,18 @@ func (p *WPackReader) OpenEpisode(episodeID string, opts OpenWShardOptions) (*WS
 		return nil, fmt.Errorf("%w: episode %q", ErrEntryNotFound, episodeID)
 	}
 
-	inner, err := p.openEmbeddedShard(entry)
+	verifyLinks := len(opts.Overlays) > 0
+	if verifyLinks && opts.VerifyLinks != nil {
+		verifyLinks = *opts.VerifyLinks
+	}
+
+	// Cryptographic link verification ALWAYS bypasses inner-header cache and reads fresh bytes.
+	var inner *ShardReader
+	if verifyLinks {
+		inner, err = p.openEmbeddedShard(entry)
+	} else {
+		inner, err = p.openEmbeddedShardCached(entry)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("wpack: open episode %q: %w", episodeID, err)
 	}
@@ -798,15 +1309,17 @@ func (p *WPackReader) OpenEpisode(episodeID string, opts OpenWShardOptions) (*WS
 
 	var overlayIdentities []string
 	if len(opts.Overlays) > 0 {
-		verifyLinks := true
-		if opts.VerifyLinks != nil {
-			verifyLinks = *opts.VerifyLinks
-		}
 		var srcID string
 		if verifyLinks {
 			srcID, err = verifyIdentityReader(inner)
 			if err != nil {
+				p.evictEpisodeCaches(episodeID)
 				return nil, fmt.Errorf("%w: verify embedded episode %q: %v", ErrOverlayLink, episodeID, err)
+			}
+			if entry.Identity != srcID {
+				p.evictEpisodeCaches(episodeID)
+				return nil, fmt.Errorf("%w: embedded episode %q identity %s != pack_index identity %s",
+					ErrOverlayLink, episodeID, srcID, entry.Identity)
 			}
 		}
 		overlayIdentities, err = verifyOverlayLinksAgainstID(srcID, opts.Overlays, verifyLinks)
@@ -836,7 +1349,7 @@ func (p *WPackReader) OpenEpisode(episodeID string, opts OpenWShardOptions) (*WS
 
 // ReadRawWShard returns the raw embedded .wshard bytes for episodeID.
 func (p *WPackReader) ReadRawWShard(episodeID string) ([]byte, error) {
-	if p.closed {
+	if p.isClosed() {
 		return nil, ErrShardClosed
 	}
 	entry, ok := p.GetEntry(episodeID)
@@ -909,7 +1422,7 @@ func ensureSafeUnpackDest(realOutDir, dest string) error {
 // that could escape outputDir. When verify is true, every extracted episode
 // passes full VerifyIdentity and matches its recorded pack_index identity.
 func (p *WPackReader) Unpack(outputDir string, episodeIDs []string, verify bool) error {
-	if p.closed {
+	if p.isClosed() {
 		return ErrShardClosed
 	}
 	if outputDir == "" {
@@ -1084,7 +1597,7 @@ func (p *WPackReader) verifyEpisodeEntry(entry PackEpisodeEntry) error {
 // episode's inner header_bytes, meta/episode ID, CRC32C checksums, and
 // non-empty cryptographic meta/identity against pack_index.
 func (p *WPackReader) Verify() []error {
-	if p.closed {
+	if p.isClosed() {
 		return []error{ErrShardClosed}
 	}
 	var errs []error
@@ -1186,22 +1699,32 @@ func (p *WPackReader) Verify() []error {
 
 	for _, entry := range p.entries {
 		if err := p.verifyEpisodeEntry(entry); err != nil {
+			p.evictEpisodeCaches(entry.EpisodeID)
 			errs = append(errs, err)
 		}
+	}
+	if len(errs) > 0 {
+		p.ClearCaches()
 	}
 	return errs
 }
 
 // Close closes the WPackReader (and underlying *os.File if opened via OpenWPack).
 func (p *WPackReader) Close() error {
+	p.mu.Lock()
 	if p.closed {
+		p.mu.Unlock()
 		return nil
 	}
 	p.closed = true
-	if p.ownedFile != nil {
-		err := p.ownedFile.Close()
-		p.ownedFile = nil
-		return err
+	p.headerCache.clear()
+	p.channelsCache.clear()
+	p.videoCache.clear()
+	f := p.ownedFile
+	p.ownedFile = nil
+	p.mu.Unlock()
+	if f != nil {
+		return f.Close()
 	}
 	return nil
 }

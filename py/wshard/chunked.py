@@ -21,7 +21,7 @@ from typing import Iterator, List, Optional, Dict, Any
 import numpy as np
 
 from ._canonjson import canon_json, from_json_loose
-from .types import Episode, Channel, DType, Residual, Provenance
+from .types import Episode, Channel, Residual, Provenance
 from .residual import (
     pack_residual_bits,
     unpack_residual_bits,
@@ -161,7 +161,7 @@ class ChunkedEpisodeWriter:
         compression: CompressionType = CompressionType.NONE,
         compression_level: CompressionLevel = CompressionLevel.DEFAULT,
     ):
-        self.base_path = Path(base_path)
+        self.base_path = Path(base_path).expanduser()
         self.episode_id = episode_id
         self.chunk_size_t = chunk_size_t
         self.compression = compression
@@ -418,7 +418,7 @@ class ChunkedEpisodeReader:
     """
 
     def __init__(self, manifest_path: str):
-        self.manifest_path = Path(manifest_path)
+        self.manifest_path = Path(manifest_path).expanduser()
         self.base_dir = self.manifest_path.parent
         self.manifest: Optional[ChunkManifest] = None
 
@@ -644,7 +644,7 @@ def validate_chunk_chain(manifest: ChunkManifest, base_dir: str) -> None:
         ValueError: naming the first chunk that breaks verification or chain linkage.
     """
     prev_identity = ""
-    base = Path(base_dir)
+    base = Path(base_dir).expanduser()
     for i, entry in enumerate(
         sorted(manifest.chunks, key=lambda c: c["chunk_index"])
     ):

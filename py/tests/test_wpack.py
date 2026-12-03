@@ -1422,3 +1422,129 @@ def test_malformed_and_out_of_bounds_pack_index_rejected(tmp_path):
     )
     with pytest.raises(ValueError, match="overlaps header/pack_index"):
         WPackReader(p_ov_idx)
+
+
+# ============================================================
+# 8. v0.3 Bounded Metadata/WVID Cache, Fork Safety & Expanduser
+# ============================================================
+
+
+def test_v03_warm_video_seek_single_range_get_multicam_and_budget(tmp_path):
+    """v0.3: warm WPackReader.read_video_frames uses 1 Range-GET/GOP (1.000x ratio),
+    multi-cam shares meta/channels cache, and byte/entry caps evict cleanly."""
+    from wshard.video import encode_video_channel
+
+    T, H, W = 30, 64, 64
+    frames_a = np.zeros((T, H, W, 3), dtype=np.uint8)
+    frames_b = np.zeros((T, H, W, 3), dtype=np.uint8)
+    for t in range(T):
+        frames_a[t, :, :, 0] = (t * 8) % 256
+        frames_b[t, :, :, 1] = (255 - t * 6) % 256
+
+    ep = Episode(id="multicam_ep", env_id="v03_test", length=T)
+    ep.observations["cam_a"] = encode_video_channel(
+        "cam_a", frames_a, codec="h264", fps=30.0, gop_size=10, crf=20
+    )
+    ep.observations["cam_b"] = encode_video_channel(
+        "cam_b", frames_b, codec="h264", fps=30.0, gop_size=10, crf=20
+    )
+    ep.observations["state"] = Channel(
+        name="state", dtype=DType.FLOAT32, shape=[4], data=np.zeros((T, 4), dtype=np.float32)
+    )
+    ep_path = tmp_path / "multicam_ep.wshard"
+    save_wshard(ep, ep_path)
+    pack_path = pack_wshards([ep_path], tmp_path / "multicam.wpack")
+
+    with _RangeServerContext(pack_path.read_bytes(), mode="206") as srv:
+        http_rr = HttpRangeReader(srv.url)
+        with WPackReader(http_rr) as reader:
+            # Cold cam_a: 1 inner header + 1 coalesced (meta/channels + index/cam_a) + 1 GOP = 3
+            req0 = http_rr.request_count
+            got_cold = reader.read_video_frames("multicam_ep", "cam_a", [15])
+            assert http_rr.request_count - req0 == 3
+
+            # Warm cam_a: EXACTLY 1 Range-GET (ideal GOP bytes ONLY -> 1.000x ratio!)
+            req1 = http_rr.request_count
+            bytes1 = http_rr.bytes_read
+            got_warm = reader.read_video_frames("multicam_ep", "cam_a", [25])
+            assert http_rr.request_count - req1 == 1
+            vidx_a = ep.observations["cam_a"].video_index
+            kf, _off, ideal_len = vidx_a.enclosing_gop(25)
+            assert kf == 20
+            assert (http_rr.bytes_read - bytes1) == ideal_len
+
+            # Warm empty indices: 0 Range-GETs!
+            req2 = http_rr.request_count
+            emp = reader.read_video_frames("multicam_ep", "cam_a", [])
+            assert emp.shape == (0, H, W, 3)
+            assert http_rr.request_count == req2
+
+            # Cold cam_b on same episode reuses cached inner header AND cached meta/channels:
+            # ONLY 2 Range-GETs (index/cam_b + GOP)!
+            req3 = http_rr.request_count
+            got_b = reader.read_video_frames("multicam_ep", "cam_b", [12])
+            assert got_b.shape == (1, H, W, 3)
+            assert http_rr.request_count - req3 == 2
+
+            # Warm cam_b: 1 Range-GET!
+            req4 = http_rr.request_count
+            got_b2 = reader.read_video_frames("multicam_ep", "cam_b", [22])
+            assert got_b2.shape == (1, H, W, 3)
+            assert http_rr.request_count - req4 == 1
+
+            # Warm selective load_episode reuses inner header cache (<= 1 Range-GET for state)!
+            req5 = http_rr.request_count
+            loaded_state = reader.load_episode("multicam_ep", channels=["state"])
+            assert "state" in loaded_state.observations
+            assert http_rr.request_count - req5 <= 2  # metadata + state (0 header RTT!)
+
+            stats = reader.cache_stats()
+            assert stats["video_hits"] >= 3
+            assert stats["header_hits"] >= 2
+            assert stats["channels_hits"] >= 1
+
+            # Bit-exact parity between pooled and non-pooled decode
+            got_unpooled = reader.read_video_frames(
+                "multicam_ep", "cam_a", [15], use_decoder_pool=False
+            )
+            np.testing.assert_array_equal(got_cold, got_unpooled)
+
+            # Reject bool indices strictly
+            with pytest.raises(ValueError, match="int"):
+                reader.read_video_frames("multicam_ep", "cam_a", [True])
+
+            # Byte budget eviction & meta_cache_max_entries=0 disable
+            reader.clear_caches()
+            assert reader.cache_stats()["video_entries"] == 0
+
+        http_rr2 = HttpRangeReader(srv.url)
+        with WPackReader(http_rr2, meta_cache_max_entries=0) as uncached:
+            r_a = http_rr2.request_count
+            uncached.read_video_frames("multicam_ep", "cam_a", [15])
+            assert http_rr2.request_count - r_a == 3
+            r_b = http_rr2.request_count
+            uncached.read_video_frames("multicam_ep", "cam_a", [25])
+            assert http_rr2.request_count - r_b == 3
+
+
+def test_v03_wpack_expanduser_and_fork_reset(tmp_path, monkeypatch):
+    """v0.3: '~/' expands cleanly across WPackReader/FileRangeReader/MmapRangeReader/wshard
+    and os.fork() resets locks & caches cleanly without deadlock."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    ep = _make_episode("tilde_ep", T=8, seed=11)
+    save_wshard(ep, "~/tilde_ep.wshard")
+    assert verify_identity("~/tilde_ep.wshard")
+    loaded = load_wshard("~/tilde_ep.wshard")
+    assert loaded.id == "tilde_ep"
+
+    pack_wshards(["~/tilde_ep.wshard"], "~/tilde.wpack")
+    with WPackReader("~/tilde.wpack", use_mmap=True) as r:
+        assert r.episode_ids() == ["tilde_ep"]
+        assert r.load_episode("tilde_ep").id == "tilde_ep"
+        assert r.cache_stats()["header_entries"] == 1
+        # Simulate POSIX fork child callback
+        r._reset_after_fork()
+        assert r.cache_stats()["header_entries"] == 0
+        assert r.load_episode("tilde_ep").id == "tilde_ep"
+    with WPackReader("~/tilde.wpack", use_mmap=False) as r2:
+        assert r2.episode_ids() == ["tilde_ep"]

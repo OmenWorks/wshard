@@ -17,8 +17,6 @@ rather than accepted-and-ignored; Go and TypeScript match.
 """
 
 import hashlib
-import io
-import json
 import os
 import struct
 from pathlib import Path
@@ -28,11 +26,8 @@ import numpy as np
 import xxhash
 
 from .types import (
-    Episode,
-    Channel,
     DType,
     TimebaseSpec,
-    TimebaseType,
     Modality,
     Provenance,
 )
@@ -124,7 +119,7 @@ class WShardStreamWriter:
         compression_level: CompressionLevel = CompressionLevel.DEFAULT,
         flush_interval: Optional[int] = None,
     ):
-        self.path = Path(path)
+        self.path = Path(path).expanduser()
         self.episode_id = episode_id
         self.channel_defs = {cd.name: cd for cd in channel_defs}
         self.max_timesteps = max_timesteps

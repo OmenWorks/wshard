@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sync"
 	"sync/atomic"
 	"testing"
 )
@@ -887,4 +888,312 @@ func TestWPackUnpackHardeningDotfilesDotDotAndSymlinks(t *testing.T) {
 	if err != nil || fi.Mode()&os.ModeSymlink == 0 {
 		t.Fatalf("expected symlink %s to remain untouched, got %v / %v", linkTarget, fi, err)
 	}
+}
+
+func writeVideoTestEpisode(t *testing.T, dir, epID string, numFrames, gopSize int) (string, []byte, *VideoIndex) {
+	t.Helper()
+	var bitstream bytes.Buffer
+	entries := make([]VideoFrameEntry, numFrames)
+	for i := 0; i < numFrames; i++ {
+		isKF := i%gopSize == 0
+		pktLen := 256
+		if isKF {
+			pktLen = 1024
+		}
+		pkt := bytes.Repeat([]byte{byte((i*37 + 11) & 0xFF)}, pktLen)
+		off := uint64(bitstream.Len())
+		bitstream.Write(pkt)
+		var flags uint32
+		if isKF {
+			flags = VideoFlagKeyframe
+		}
+		entries[i] = VideoFrameEntry{
+			FrameIdx:   uint32(i),
+			Flags:      flags,
+			PTSNS:      int64(i) * 33_333_333,
+			ByteOffset: off,
+			ByteLen:    uint32(pktLen),
+		}
+	}
+	vidx := &VideoIndex{Version: VideoIndexVersion, Entries: entries}
+	bs := bitstream.Bytes()
+	ep := &WShardEpisode{
+		ID:       epID,
+		EnvID:    "video_test",
+		LengthT:  numFrames,
+		Timebase: WShardTimebase{Type: "ticks", TickHz: 30},
+		Observations: map[string]*WShardChannel{
+			"cam_front": {
+				Name:        "cam_front",
+				DType:       "u8",
+				Shape:       []int{64, 64, 3},
+				Data:        bs,
+				Modality:    string(ModalityVideo),
+				ContentType: "video/h264",
+				Video: &WShardVideoMeta{
+					Codec:   "h264",
+					PixFmt:  "yuv420p",
+					Width:   64,
+					Height:  64,
+					GopSize: gopSize,
+					FPS:     30.0,
+				},
+				VideoIndex: vidx,
+			},
+			"state": {
+				Name:  "state",
+				DType: "f32",
+				Shape: []int{4},
+				Data:  makeFloat32Data(numFrames, 4, 1.0),
+			},
+		},
+		Actions: map[string]*WShardChannel{
+			"ctrl": {Name: "ctrl", DType: "f32", Shape: []int{2}, Data: makeFloat32Data(numFrames, 2, 2.0)},
+		},
+	}
+	p := filepath.Join(dir, epID+".wshard")
+	if err := CreateWShard(p, ep); err != nil {
+		t.Fatalf("CreateWShard(%s): %v", epID, err)
+	}
+	return p, bs, vidx
+}
+
+type countingRangeReader struct {
+	data  []byte
+	reads atomic.Int64
+	bytes atomic.Int64
+}
+
+func (c *countingRangeReader) ReadAt(p []byte, off int64) (int, error) {
+	if off < 0 || off > int64(len(c.data)) {
+		return 0, fmt.Errorf("offset %d out of range", off)
+	}
+	n := copy(p, c.data[off:])
+	c.reads.Add(1)
+	c.bytes.Add(int64(n))
+	if n < len(p) {
+		return n, fmt.Errorf("short read")
+	}
+	return n, nil
+}
+
+func (c *countingRangeReader) Size() int64 { return int64(len(c.data)) }
+
+func TestWPackV03WarmVideoGOPSeekAndCacheRace(t *testing.T) {
+	dir := t.TempDir()
+	epPath, bs, vidx := writeVideoTestEpisode(t, dir, "vid_000", 60, 10)
+	packPath := filepath.Join(dir, "vid.wpack")
+	if err := PackWShards(packPath, []string{epPath}, PackOptions{}); err != nil {
+		t.Fatalf("PackWShards: %v", err)
+	}
+
+	// 1. Standalone ShardReader video helpers parity
+	sr, err := OpenShard(epPath)
+	if err != nil {
+		t.Fatalf("OpenShard: %v", err)
+	}
+	defer sr.Close()
+	srIdx, srMeta, err := sr.ReadVideoIndex("cam_front")
+	if err != nil {
+		t.Fatalf("ShardReader.ReadVideoIndex: %v", err)
+	}
+	if len(srIdx.Entries) != 60 || srMeta.Codec != "h264" || srMeta.GopSize != 10 {
+		t.Fatalf("unexpected standalone video index/meta: len=%d meta=%+v", len(srIdx.Entries), srMeta)
+	}
+	sSlice, sData, err := sr.ReadVideoGOP("cam_front", 25)
+	if err != nil {
+		t.Fatalf("ShardReader.ReadVideoGOP: %v", err)
+	}
+	if sSlice.KeyframeIdx != 20 || sSlice.EndFrameIdx != 25 || !bytes.Equal(sData, bs[sSlice.ByteOffset:sSlice.ByteOffset+sSlice.ByteLen]) {
+		t.Fatalf("standalone ReadVideoGOP mismatch")
+	}
+
+	// 2. WPackReader cold vs warm ReadAt count
+	rawPack, err := os.ReadFile(packPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cr := &countingRangeReader{data: rawPack}
+	wp, err := OpenWPackRange(cr)
+	if err != nil {
+		t.Fatalf("OpenWPackRange: %v", err)
+	}
+	defer wp.Close()
+
+	// Cold GOP seek: 1 inner header + 1..2 (meta/channels + index/cam_front) + 1 GOP = 3..4 ReadAts
+	c0 := cr.reads.Load()
+	gSlice, gData, err := wp.ReadVideoGOP("vid_000", "cam_front", 15)
+	if err != nil {
+		t.Fatalf("ReadVideoGOP cold: %v", err)
+	}
+	coldReads := cr.reads.Load() - c0
+	if coldReads < 3 || coldReads > 4 {
+		t.Fatalf("expected 3..4 ReadAt calls on cold GOP seek, got %d", coldReads)
+	}
+	if !bytes.Equal(gData, bs[gSlice.ByteOffset:gSlice.ByteOffset+gSlice.ByteLen]) {
+		t.Fatalf("cold GOP payload mismatch")
+	}
+
+	// Warm GOP seek: EXACTLY 1 ReadAt (ONLY the enclosing GOP bytes!)
+	c1 := cr.reads.Load()
+	b1 := cr.bytes.Load()
+	gSlice2, gData2, err := wp.ReadVideoGOP("vid_000", "cam_front", 47)
+	if err != nil {
+		t.Fatalf("ReadVideoGOP warm: %v", err)
+	}
+	if got := cr.reads.Load() - c1; got != 1 {
+		t.Fatalf("expected 1 ReadAt on warm GOP seek, got %d", got)
+	}
+	wantSlice, _ := vidx.EnclosingGOP(47)
+	if uint64(cr.bytes.Load()-b1) != wantSlice.ByteLen {
+		t.Fatalf("warm GOP bytes read = %d, want exact ideal %d", cr.bytes.Load()-b1, wantSlice.ByteLen)
+	}
+	if !bytes.Equal(gData2, bs[gSlice2.ByteOffset:gSlice2.ByteOffset+gSlice2.ByteLen]) {
+		t.Fatalf("warm GOP payload mismatch")
+	}
+
+	// Multi-GOP ReadVideoGOPs (2 distinct GOPs -> 2 ReadAts warm!)
+	c2 := cr.reads.Load()
+	slices, payloads, err := wp.ReadVideoGOPs("vid_000", "cam_front", []uint32{5, 33, 35})
+	if err != nil {
+		t.Fatalf("ReadVideoGOPs: %v", err)
+	}
+	if len(slices) != 2 || len(payloads) != 2 || cr.reads.Load()-c2 != 2 {
+		t.Fatalf("expected 2 GOP slices / 2 ReadAts, got slices=%d reads=%d", len(slices), cr.reads.Load()-c2)
+	}
+
+	// Mutation isolation: mutating returned VideoIndex.Entries must NOT corrupt cached copy
+	gotIdx, gotMeta, err := wp.ReadVideoIndex("vid_000", "cam_front")
+	if err != nil {
+		t.Fatalf("ReadVideoIndex: %v", err)
+	}
+	gotIdx.Entries[0].ByteLen = 999999
+	gotMeta.Codec = "corrupted"
+	gotIdx2, gotMeta2, err := wp.ReadVideoIndex("vid_000", "cam_front")
+	if err != nil {
+		t.Fatalf("ReadVideoIndex #2: %v", err)
+	}
+	if gotIdx2.Entries[0].ByteLen == 999999 || gotMeta2.Codec != "h264" {
+		t.Fatalf("cache aliasing bug: mutated caller copy corrupted cache")
+	}
+
+	// 3. Concurrency (-race) stress test across goroutines
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for k := 0; k < 25; k++ {
+				f := uint32((id*7 + k*3) % 60)
+				if _, _, err := wp.ReadVideoGOP("vid_000", "cam_front", f); err != nil {
+					t.Errorf("concurrent ReadVideoGOP: %v", err)
+					return
+				}
+				if k%10 == 0 {
+					if _, err := wp.OpenEpisode("vid_000", OpenWShardOptions{Channels: []string{"state"}}); err != nil {
+						t.Errorf("concurrent OpenEpisode: %v", err)
+						return
+					}
+					_ = wp.CacheStats()
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	// Disable cache cleanly via SetCacheCapacity(0)
+	wp.SetCacheCapacity(0)
+	if st := wp.CacheStats(); st.HeaderEntries != 0 || st.VideoEntries != 0 {
+		t.Fatalf("expected empty caches after SetCacheCapacity(0), got %+v", st)
+	}
+	c3 := cr.reads.Load()
+	if _, _, err := wp.ReadVideoGOP("vid_000", "cam_front", 15); err != nil {
+		t.Fatal(err)
+	}
+	if got := cr.reads.Load() - c3; got != coldReads {
+		t.Fatalf("expected %d ReadAt calls with cache disabled, got %d", coldReads, got)
+	}
+}
+
+func BenchmarkWPackReadVideoGOP(b *testing.B) {
+	dir := b.TempDir()
+	// Build a 120-frame video episode (GOP=15) inside a .wpack
+	var bitstream bytes.Buffer
+	entries := make([]VideoFrameEntry, 120)
+	for i := 0; i < 120; i++ {
+		isKF := i%15 == 0
+		pktLen := 512
+		if isKF {
+			pktLen = 4096
+		}
+		pkt := bytes.Repeat([]byte{byte(i & 0xFF)}, pktLen)
+		off := uint64(bitstream.Len())
+		bitstream.Write(pkt)
+		var flags uint32
+		if isKF {
+			flags = VideoFlagKeyframe
+		}
+		entries[i] = VideoFrameEntry{
+			FrameIdx:   uint32(i),
+			Flags:      flags,
+			PTSNS:      int64(i) * 33_333_333,
+			ByteOffset: off,
+			ByteLen:    uint32(pktLen),
+		}
+	}
+	ep := &WShardEpisode{
+		ID:       "bench_ep",
+		EnvID:    "bench",
+		LengthT:  120,
+		Timebase: WShardTimebase{Type: "ticks", TickHz: 30},
+		Observations: map[string]*WShardChannel{
+			"cam": {
+				Name: "cam", DType: "u8", Shape: []int{240, 320, 3},
+				Data: bitstream.Bytes(), Modality: string(ModalityVideo), ContentType: "video/h264",
+				Video:      &WShardVideoMeta{Codec: "h264", PixFmt: "yuv420p", Width: 320, Height: 240, GopSize: 15, FPS: 30},
+				VideoIndex: &VideoIndex{Version: VideoIndexVersion, Entries: entries},
+			},
+		},
+	}
+	epPath := filepath.Join(dir, "bench_ep.wshard")
+	if err := CreateWShard(epPath, ep); err != nil {
+		b.Fatal(err)
+	}
+	packPath := filepath.Join(dir, "bench.wpack")
+	if err := PackWShards(packPath, []string{epPath}, PackOptions{}); err != nil {
+		b.Fatal(err)
+	}
+
+	b.Run("uncached_v02_baseline", func(b *testing.B) {
+		wp, err := OpenWPack(packPath)
+		if err != nil {
+			b.Fatal(err)
+		}
+		defer wp.Close()
+		wp.SetCacheCapacity(0)
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if _, _, err := wp.ReadVideoGOP("bench_ep", "cam", uint32((i*17)%120)); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("cached_v03", func(b *testing.B) {
+		wp, err := OpenWPack(packPath)
+		if err != nil {
+			b.Fatal(err)
+		}
+		defer wp.Close()
+		// Warm up once
+		if _, _, err := wp.ReadVideoGOP("bench_ep", "cam", 0); err != nil {
+			b.Fatal(err)
+		}
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if _, _, err := wp.ReadVideoGOP("bench_ep", "cam", uint32((i*17)%120)); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 }

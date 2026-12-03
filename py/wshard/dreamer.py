@@ -12,7 +12,6 @@ Common keys:
   - stepid: step indices
 """
 
-import io
 from pathlib import Path
 from typing import Union, Optional, BinaryIO
 import numpy as np
@@ -71,7 +70,7 @@ def load_dreamer(
     """
     # Load NPZ (allow_pickle=False prevents arbitrary code execution on untrusted files)
     if isinstance(path_or_file, (str, Path)):
-        path = Path(path_or_file)
+        path = Path(path_or_file).expanduser()
         if uuid is None:
             # Try to extract from filename: {timestamp}-{uuid}-{succ}-{length}.npz
             parts = path.stem.split("-")
@@ -219,10 +218,12 @@ def save_dreamer(
     arrays["is_first"] = is_first
 
     # Save
-    if isinstance(path_or_file, (str, Path)):
-        np.savez(path_or_file, **arrays)
-    else:
-        np.savez(path_or_file, **arrays)
+    target: Union[Path, BinaryIO] = (
+        Path(path_or_file).expanduser()
+        if isinstance(path_or_file, (str, Path))
+        else path_or_file
+    )
+    np.savez(target, **arrays)
 
 
 def _array_to_channel(name: str, arr: np.ndarray) -> Optional[Channel]:

@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import argparse
 import os
-import struct
 import sys
 from pathlib import Path
 
@@ -37,88 +36,8 @@ def green(t: str) -> str:  return _coloured(t, _GREEN)
 def yellow(t: str) -> str: return _coloured(t, _YELLOW)
 
 
-# ---------------------------------------------------------------------------
-# Low-level W-SHARD header / index parser (no decompression)
-# Used by `verify` to walk blocks without needing to import wshard internals.
-# ---------------------------------------------------------------------------
-_MAGIC = b"SHRD"
-_HEADER_SIZE = 64
-_INDEX_ENTRY_SIZE = 48
-
-# EntryFlag bits (must match wshard.compress)
+# EntryFlag bit (matches wshard.compress.BLOCK_FLAG_COMPRESSED)
 _BLOCK_FLAG_COMPRESSED = 0x0001
-_BLOCK_FLAG_ZSTD       = 0x0002
-_BLOCK_FLAG_LZ4        = 0x0004
-
-
-def _read_header(data: bytes) -> dict:
-    """Parse the 64-byte W-SHARD file header."""
-    if len(data) < _HEADER_SIZE:
-        raise ValueError(f"File too short for W-SHARD header ({len(data)} bytes)")
-    if data[:4] != _MAGIC:
-        raise ValueError(f"Not a W-SHARD file (magic={data[:4]!r})")
-    version = data[4]
-    role    = data[5]
-    flags              = struct.unpack_from("<H", data, 6)[0]
-    alignment          = data[8]
-    compression_default = data[9]
-    index_entry_size   = struct.unpack_from("<H", data, 10)[0]
-    entry_count        = struct.unpack_from("<I", data, 12)[0]
-    string_table_offset = struct.unpack_from("<Q", data, 16)[0]
-    data_section_offset = struct.unpack_from("<Q", data, 24)[0]
-    schema_offset       = struct.unpack_from("<Q", data, 32)[0]
-    total_file_size     = struct.unpack_from("<Q", data, 40)[0]
-    return dict(
-        version=version,
-        role=role,
-        flags=flags,
-        alignment=alignment,
-        compression_default=compression_default,
-        index_entry_size=index_entry_size,
-        entry_count=entry_count,
-        string_table_offset=string_table_offset,
-        data_section_offset=data_section_offset,
-        schema_offset=schema_offset,
-        total_file_size=total_file_size,
-    )
-
-
-def _read_index_entries(data: bytes, hdr: dict) -> list[dict]:
-    """Return a list of parsed index entry dicts."""
-    es = hdr["index_entry_size"]
-    n  = hdr["entry_count"]
-    entries = []
-    for i in range(n):
-        off = _HEADER_SIZE + i * es
-        e = data[off : off + es]
-        if len(e) < 44:
-            break
-        entries.append(dict(
-            name_hash  = struct.unpack_from("<Q", e, 0)[0],
-            name_offset= struct.unpack_from("<I", e, 8)[0],
-            name_len   = struct.unpack_from("<H", e, 12)[0],
-            flags      = struct.unpack_from("<H", e, 14)[0],
-            data_offset= struct.unpack_from("<Q", e, 16)[0],
-            disk_size  = struct.unpack_from("<Q", e, 24)[0],
-            orig_size  = struct.unpack_from("<Q", e, 32)[0],
-            checksum   = struct.unpack_from("<I", e, 40)[0],
-        ))
-    return entries
-
-
-def _resolve_names(data: bytes, hdr: dict, entries: list[dict]) -> list[tuple[str, dict]]:
-    """Attach names (from string table) to each entry."""
-    st_off = int(hdr["string_table_offset"])
-    ds_off = int(hdr["data_section_offset"])
-    st_size = ds_off - st_off
-    string_table = data[st_off : st_off + st_size]
-    named = []
-    for e in entries:
-        no = e["name_offset"]
-        nl = e["name_len"]
-        name = string_table[no : no + nl].decode("utf-8", errors="replace")
-        named.append((name, e))
-    return named
 
 
 # ---------------------------------------------------------------------------
@@ -126,7 +45,7 @@ def _resolve_names(data: bytes, hdr: dict, entries: list[dict]) -> list[tuple[st
 # ---------------------------------------------------------------------------
 
 def cmd_inspect(args: argparse.Namespace) -> int:
-    path = Path(args.path)
+    path = Path(args.path).expanduser()
     if not path.exists():
         print(f"error: file not found: {path}", file=sys.stderr)
         return 1
@@ -335,7 +254,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
     )
     from wshard.compress import decompress as _ws_decompress, MAX_DECOMPRESS_SIZE
 
-    path = Path(args.path)
+    path = Path(args.path).expanduser()
     if not path.exists():
         print(f"error: file not found: {path}", file=sys.stderr)
         return 1
@@ -523,8 +442,8 @@ def _parse_format(name: str):
 def cmd_convert(args: argparse.Namespace) -> int:
     from wshard.convert import detect_format, load, save
 
-    in_path  = Path(args.input)
-    out_path = Path(args.output)
+    in_path  = Path(args.input).expanduser()
+    out_path = Path(args.output).expanduser()
 
     # Resolve formats
     try:
@@ -569,7 +488,7 @@ def cmd_export(args: argparse.Namespace) -> int:
     from wshard.convert import load, save
     from wshard.types import Format
 
-    in_path = Path(args.path)
+    in_path = Path(args.path).expanduser()
     if not in_path.exists():
         print(f"error: file not found: {in_path}", file=sys.stderr)
         return 1
@@ -581,7 +500,7 @@ def cmd_export(args: argparse.Namespace) -> int:
         return 2
 
     if args.output:
-        out_path = Path(args.output)
+        out_path = Path(args.output).expanduser()
     else:
         ext = _FORMAT_EXT.get(out_fmt.name, f".{out_fmt.value}")
         out_path = in_path.with_suffix(ext)

@@ -433,7 +433,7 @@ await reader.close();
 ```bash
 wshard inspect episode.wshard                      # block inventory (also inspects .wpack & --episode <id>)
 wshard verify episode.wshard --identity --strict   # streaming CRC32C + xxHash64 + SHA-256 meta/identity check
-wshard qa dataset_dir/ --json qa.json --quarantine quarantine.json
+wshard qa dataset_dir/ --profile robotics_teleop --workers 8 --json qa.json --quarantine quarantine.json
 wshard pack episodes_dir/ -o dataset.wpack         # 64B-aligned .wpack bundle for Range-GET
 wshard unpack dataset.wpack -o extracted_dir/      # bit-exact verified unpack
 wshard convert input.npz output.wshard             # DreamerV3 NPZ <-> W-SHARD
@@ -497,6 +497,8 @@ cd golden && go run generate.go                         # Regenerate golden fixt
 
 ## Documentation Map
 
+- **[Why Robotics Labs Need W-SHARD & Cowrie](docs/WHY_WSHARD_AND_COWRIE_ROBOTICS.md)** — plain-spoken engineering thesis on the unverified robotics data seam, two-plane separation, honest boundaries, and adoption ladder.
+- **[Concrete Architecture & Consolidated Wins Guide](docs/ARCHITECTURE_AND_WINS_GUIDE.md)** — end-to-end wire blueprint, pre-v0.3 upgrades (1-RTT warm GOP seeks, fork-safe decoder pool, calibrated parallel QA, live `(base + overlay)` viewer), CI-tested recipes, and all three receipt families + Drop-with-Numbers ledger.
 - **[Cloud H100 Training Deep Dive](docs/CLOUD_TRAINING_DEEP_DIVE.md)** — 6-run H100 monograph comparing W-SHARD v0.2 + Cowrie v1.3.1 against matched conventional Parquet/AV1/MP4/`.npy` baselines, with companion guides ([AC-JEPA](examples/cloud_training/01_ac_jepa/GUIDE.md), [Flow-ACT](examples/cloud_training/02_flow_policy/GUIDE.md), [VQ-LAM + DataComp-VLM](examples/cloud_training/03_vq_lam/GUIDE.md)).
 - **[Robotics v0.2 Wire & API Spec](docs/ROBOTICS_V02_SPEC.md)** — normative specification for `WVID` video, multi-rate/events, overlays, `.wpack`, `wshard qa`, and bridges.
 - **[Format Overview](docs/FORMAT.md)** — 64B header, 48B index, namespaces, and identity rules.

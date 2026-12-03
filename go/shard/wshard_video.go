@@ -9,6 +9,7 @@ package shard
 import (
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"math"
 	"sort"
@@ -443,4 +444,173 @@ func (r *ShardReader) ReadVideoPacketRange(cam string, relOffset, length uint64)
 		return nil, fmt.Errorf("%w: video packet offset overflows uint64", ErrIndexCorrupt)
 	}
 	return r.readRawRange(e.DataOffset+relOffset, length)
+}
+
+func cloneVideoMeta(m *WShardVideoMeta) *WShardVideoMeta {
+	if m == nil {
+		return nil
+	}
+	cp := *m
+	return &cp
+}
+
+func cloneVideoIndex(idx *VideoIndex) *VideoIndex {
+	if idx == nil {
+		return nil
+	}
+	entries := make([]VideoFrameEntry, len(idx.Entries))
+	copy(entries, idx.Entries)
+	return &VideoIndex{
+		Version: idx.Version,
+		Flags:   idx.Flags,
+		Entries: entries,
+	}
+}
+
+func resolveVideoChannelDef(channels []wshardChannelDef, cam string) (wshardChannelDef, string, string, error) {
+	if cam == "" {
+		return wshardChannelDef{}, "", "", fmt.Errorf("wshard: empty video channel name")
+	}
+	wantSig := cam
+	shortCam := cam
+	if strings.HasPrefix(cam, "signal/") {
+		shortCam = strings.TrimPrefix(cam, "signal/")
+	} else {
+		wantSig = JoinPath("signal", cam)
+	}
+	for _, def := range channels {
+		if def.ID == shortCam || def.SignalBlock == wantSig {
+			if def.Video == nil {
+				return wshardChannelDef{}, "", "", fmt.Errorf("wshard: channel %q is not declared as a video channel in meta/channels", cam)
+			}
+			if _, err := validateVideoMeta(def.Video); err != nil {
+				return wshardChannelDef{}, "", "", err
+			}
+			sigBlock := def.SignalBlock
+			if sigBlock == "" {
+				sigBlock = wantSig
+			}
+			idxBlock := def.IndexBlock
+			if idxBlock == "" {
+				idxBlock = JoinPath("index", shortCam)
+			}
+			return def, sigBlock, idxBlock, nil
+		}
+	}
+	return wshardChannelDef{}, "", "", fmt.Errorf("%w: video channel %q", ErrEntryNotFound, cam)
+}
+
+func parseChannelsMetaDefs(raw []byte) ([]wshardChannelDef, error) {
+	var channelsMeta wshardChannelsMeta
+	if err := json.Unmarshal(raw, &channelsMeta); err == nil && channelsMeta.Channels != nil {
+		return channelsMeta.Channels, nil
+	}
+	var legacy map[string]wshardChannelDef
+	if err := json.Unmarshal(raw, &legacy); err != nil {
+		return nil, fmt.Errorf("wshard: parse meta/channels: %w", err)
+	}
+	defs := make([]wshardChannelDef, 0, len(legacy))
+	for fullName, def := range legacy {
+		if def.SignalBlock == "" {
+			def.SignalBlock = fullName
+		}
+		if def.ID == "" {
+			def.ID = pathRemainder(fullName)
+		}
+		defs = append(defs, def)
+	}
+	return defs, nil
+}
+
+// ReadVideoIndex parses and validates meta/channels + index/<cam> for a video
+// channel without reading the full signal/<cam> bitstream.
+func (r *ShardReader) ReadVideoIndex(cam string) (*VideoIndex, *WShardVideoMeta, error) {
+	vidx, vmeta, _, err := r.readVideoIndexWithBlock(cam)
+	return vidx, vmeta, err
+}
+
+func (r *ShardReader) readVideoIndexWithBlock(cam string) (*VideoIndex, *WShardVideoMeta, string, error) {
+	if r.closed {
+		return nil, nil, "", ErrShardClosed
+	}
+	if cam == "" {
+		return nil, nil, "", fmt.Errorf("wshard: empty video channel name")
+	}
+	chanRaw, err := r.ReadEntryByName("meta/channels")
+	if err != nil {
+		return nil, nil, "", fmt.Errorf("wshard: read meta/channels: %w", err)
+	}
+	defs, err := parseChannelsMetaDefs(chanRaw)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	def, sigBlock, idxBlock, err := resolveVideoChannelDef(defs, cam)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	sigSlot := r.Lookup(sigBlock)
+	if sigSlot < 0 {
+		return nil, nil, "", fmt.Errorf("%w: %q", ErrEntryNotFound, sigBlock)
+	}
+	sigEntry := r.index[sigSlot]
+	if sigEntry.ContentType() != ContentTypeVideo {
+		return nil, nil, "", fmt.Errorf("wshard: entry %q content_type 0x%04x != ContentTypeVideo (0x%04x)",
+			sigBlock, sigEntry.ContentType(), ContentTypeVideo)
+	}
+	if sigEntry.IsCompressed() {
+		return nil, nil, "", fmt.Errorf("wshard: video entry %q must be uncompressed for byte-range seeks", sigBlock)
+	}
+	if sigEntry.DiskSize != sigEntry.OrigSize {
+		return nil, nil, "", fmt.Errorf("%w: uncompressed video entry %q disk_size %d != orig_size %d",
+			ErrIndexCorrupt, sigBlock, sigEntry.DiskSize, sigEntry.OrigSize)
+	}
+	idxRaw, err := r.ReadEntryByName(idxBlock)
+	if err != nil {
+		return nil, nil, "", fmt.Errorf("wshard: read %s: %w", idxBlock, err)
+	}
+	vidx, err := DecodeVideoIndex(idxRaw, sigEntry.OrigSize)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	return vidx, cloneVideoMeta(def.Video), sigBlock, nil
+}
+
+// ReadVideoGOP performs a seek-only byte-range read for the minimal enclosing
+// GOP covering frameIdx in the camera's video signal block.
+func (r *ShardReader) ReadVideoGOP(cam string, frameIdx uint32) (GOPSlice, []byte, error) {
+	vidx, _, sigBlock, err := r.readVideoIndexWithBlock(cam)
+	if err != nil {
+		return GOPSlice{}, nil, err
+	}
+	slice, err := vidx.EnclosingGOP(frameIdx)
+	if err != nil {
+		return GOPSlice{}, nil, err
+	}
+	data, err := r.ReadVideoPacketRange(sigBlock, slice.ByteOffset, slice.ByteLen)
+	if err != nil {
+		return GOPSlice{}, nil, err
+	}
+	return slice, data, nil
+}
+
+// ReadVideoGOPs performs minimal seek-only byte-range reads for all enclosing
+// GOPs covering the requested frame indices in the camera's video signal block.
+func (r *ShardReader) ReadVideoGOPs(cam string, indices []uint32) ([]GOPSlice, [][]byte, error) {
+	vidx, _, sigBlock, err := r.readVideoIndexWithBlock(cam)
+	if err != nil {
+		return nil, nil, err
+	}
+	slices, err := vidx.MinimalGOPRanges(indices)
+	if err != nil {
+		return nil, nil, err
+	}
+	payloads := make([][]byte, len(slices))
+	for i, s := range slices {
+		buf, err := r.ReadVideoPacketRange(sigBlock, s.ByteOffset, s.ByteLen)
+		if err != nil {
+			return nil, nil, err
+		}
+		payloads[i] = buf
+	}
+	return slices, payloads, nil
 }

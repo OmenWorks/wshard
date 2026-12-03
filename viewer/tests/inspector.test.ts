@@ -46,6 +46,8 @@ import {
 } from '@wshard/core';
 import {
   inspectEpisodeBuffer,
+  inspectEpisodeWithOverlays,
+  peekIsOverlayShard,
   extractCameraRgbaFrame,
   inspectVideoFrameGop,
   getSnapshotAtStep,
@@ -54,6 +56,7 @@ import {
   sortBlockInventory,
   buildWebCodecsCandidateConfigs,
   resolveCausalSample,
+  formatBytes,
   escapeHtml,
 } from '../src/inspector.js';
 
@@ -683,5 +686,270 @@ describe('Block-name matching, Robotics v0.2 video GOPs, multi-rate timelines, e
     const viewerSrc = fs.readFileSync(path.resolve(__dirname, '..', 'src', 'viewer.ts'), 'utf-8');
     expect(viewerSrc).not.toContain('${vs.fps}');
     expect(viewerSrc).toContain('esc(String(vs.fps))');
+  });
+
+  it('v0.3: inspects (base + overlay) live in-browser, pairs 14D action/* omen+uncert+residual, and fails closed on spoof/tamper/conflict', async () => {
+    const T = 8;
+    const D_ACT = 14;
+    const stateVals = Array.from({ length: T * 4 }, (_, i) => i * 0.1);
+    const actVals = Array.from({ length: T * D_ACT }, (_, i) => ((i % D_ACT) - 7) * 0.05);
+
+    const baseBlocks: TestBlockSpec[] = [
+      {
+        name: 'meta/wshard',
+        data: Buffer.from('{"endianness":"little","format":"W-SHARD","residual_edges":"pad","version":"0.2"}'),
+        contentType: CONTENT_TYPE_JSON,
+      },
+      {
+        name: 'meta/episode',
+        data: Buffer.from(
+          JSON.stringify({
+            env_id: 'lerobot/xvla-soft-fold',
+            episode_id: 'xvla_ep_000',
+            length_T: T,
+            timebase: { dt_ns: 50_000_000, tick_hz: 20, type: 'ticks' },
+          })
+        ),
+        contentType: CONTENT_TYPE_JSON,
+      },
+      {
+        name: 'meta/channels',
+        data: Buffer.from(
+          JSON.stringify({
+            channels: [
+              { dtype: 'f32', id: 'state', shape: [4], signal_block: 'signal/state' },
+              { dtype: 'f32', id: 'ctrl', shape: [D_ACT], signal_block: 'action/ctrl' },
+            ],
+          })
+        ),
+        contentType: CONTENT_TYPE_JSON,
+      },
+      { name: 'signal/state', data: encodeFloat32(stateVals) },
+      { name: 'action/ctrl', data: encodeFloat32(actVals) },
+      { name: 'time/ticks', data: encodeInt32([0, 1, 2, 3, 4, 5, 6, 7]) },
+    ];
+
+    const sealedBase = buildTestShard(baseBlocks, { sealIdentity: true });
+    const baseInspected = await inspectEpisodeBuffer(sealedBase);
+    const baseId = baseInspected.summary.identity.hex!;
+    expect(baseInspected.summary.identity.status).toBe('VERIFIED');
+    expect(await peekIsOverlayShard(sealedBase)).toBe(false);
+    await baseInspected.close();
+
+    // verifyIdentity: false must emit UNVERIFIED, never VERIFIED (Carbon P0-2)
+    const skippedEp = await inspectEpisodeBuffer(sealedBase, { verifyIdentity: false });
+    expect(skippedEp.summary.identity.status).toBe('UNVERIFIED');
+    expect(skippedEp.summary.identity.hex).toBeNull();
+    await skippedEp.close();
+
+    // Binary IEC unit formatting check
+    expect(formatBytes(1024 * 1024)).toBe('1.00 MiB');
+
+    // Build valid 14D flow-policy overlay (omen/action + uncert/action + 14D residual/action + event)
+    const omenVals = actVals.map((v) => v + 0.02);
+    const uncertVals = Array.from({ length: T * D_ACT }, () => 0.05);
+    // 14D raw bitmask: T=8 -> 1 byte per dim, 14 bytes total; dim d gets bit pattern (d % 2 ? 0xAA : 0x55)
+    const residual14D = Buffer.from(Array.from({ length: D_ACT }, (_, d) => (d % 2 === 1 ? 0xaa : 0x55)));
+
+    const buildOverlay = (opts: {
+      parentId?: string;
+      lengthT?: number;
+      allowOverrideFlag?: boolean;
+      extraBlocks?: TestBlockSpec[];
+      tamperAfterSeal?: boolean;
+    } = {}): Buffer => {
+      const ovBlocks: TestBlockSpec[] = [
+        {
+          name: 'meta/wshard',
+          data: Buffer.from('{"endianness":"little","format":"W-SHARD","residual_edges":"pad","version":"0.2"}'),
+          contentType: CONTENT_TYPE_JSON,
+        },
+        {
+          name: 'meta/episode',
+          data: Buffer.from(
+            JSON.stringify({
+              episode_id: 'xvla_ep_000',
+              length_T: opts.lengthT ?? T,
+              timebase: { dt_ns: 50_000_000, tick_hz: 20, type: 'ticks' },
+            })
+          ),
+          contentType: CONTENT_TYPE_JSON,
+        },
+        {
+          name: 'meta/channels',
+          data: Buffer.from(JSON.stringify({ channels: [] })),
+          contentType: CONTENT_TYPE_JSON,
+        },
+        {
+          name: 'meta/overlay',
+          data: Buffer.from(
+            JSON.stringify({
+              allow_override: opts.allowOverrideFlag ?? false,
+              overlay_kind: 'omen',
+              parent_episode_id: 'xvla_ep_000',
+              parent_identity: opts.parentId ?? baseId,
+              schema: 'wshard.overlay.v1',
+            })
+          ),
+          contentType: CONTENT_TYPE_JSON,
+        },
+        { name: 'omen/action/flow_policy_dit', data: encodeFloat32(omenVals) },
+        { name: 'uncert/action/flow_policy_dit/std', data: encodeFloat32(uncertVals) },
+        { name: 'residual/action/sign2nddiff', data: residual14D },
+        {
+          name: 'event/policy_phases',
+          data: Buffer.from(
+            JSON.stringify({
+              schema: 'wshard.event.v1',
+              segments: [{ start_ns: 0, end_ns: 200_000_000, label: 'fold', meta: {} }],
+            })
+          ),
+          contentType: CONTENT_TYPE_JSON,
+        },
+        ...(opts.extraBlocks ?? []),
+      ];
+      if (!opts.tamperAfterSeal) {
+        return buildTestShard(ovBlocks, { sealIdentity: true });
+      }
+      const idBlk = canonIdentityBlock(ovBlocks);
+      ovBlocks.find((b) => b.name === 'omen/action/flow_policy_dit')!.data[0] ^= 0xff;
+      ovBlocks.push({ name: 'meta/identity', data: idBlk, contentType: CONTENT_TYPE_JSON });
+      return buildTestShard(ovBlocks, { sealIdentity: false });
+    };
+
+    const goodOverlay = buildOverlay();
+    expect(await peekIsOverlayShard(goodOverlay)).toBe(true);
+
+    // 1. Happy path: LINK_VERIFIED + 14D action/ctrl overlay pairing + zero duplicate omen card!
+    const merged = await inspectEpisodeWithOverlays(sealedBase, [
+      { name: 'flow_overlay.wshard', data: goodOverlay },
+    ]);
+    expect(merged.summary.attachedOverlays).toHaveLength(1);
+    expect(merged.summary.attachedOverlays![0].linkStatus).toBe('LINK_VERIFIED');
+    expect(merged.eventTracks.map((e) => e.name)).toEqual(['policy_phases']);
+
+    const actPlot = merged.plots.find((p) => p.blockName === 'action/ctrl')!;
+    expect(actPlot.dims).toBe(14);
+    expect(actPlot.omenOverlays).toHaveLength(1);
+    expect(actPlot.omenOverlays[0].modelId).toBe('flow_policy_dit');
+    expect(actPlot.omenOverlays[0].dims).toBe(14);
+    expect(actPlot.uncertOverlays).toHaveLength(1);
+    expect(actPlot.uncertOverlays[0].dims).toBe(14);
+    expect(actPlot.residualOverlay).not.toBeNull();
+    expect(actPlot.residualOverlay!.dims).toBe(14);
+    expect(actPlot.residualOverlay!.steps).toBe(T);
+
+    // No duplicate standalone omen plot emitted for 'action'
+    expect(merged.plots.filter((p) => p.lane === 'omen')).toHaveLength(0);
+
+    // Block inventory displays 14D residual shape and sourceFile attribution
+    const resRow = merged.blocks.find((b) => b.name === 'residual/action/sign2nddiff')!;
+    expect(resRow.shape).toBe('[8, 14]');
+    expect(resRow.sourceFile).toBe('flow_overlay.wshard');
+
+    const snap0 = getSnapshotAtStep(merged, 0);
+    const actReadout = snap0.readouts.find((r) => r.blockName === 'action/ctrl')!;
+    expect(actReadout.omenValues![0].values).toHaveLength(14);
+    expect(actReadout.residualSigns).toHaveLength(14);
+    await merged.close();
+
+    // 2. Parent mismatch, tampered overlay, length mismatch -> fail closed (NOT merged)
+    const wrongParentOv = buildOverlay({ parentId: 'a'.repeat(64) });
+    const tamperedOv = buildOverlay({ tamperAfterSeal: true });
+    const badLenOv = buildOverlay({ lengthT: 99 });
+    const rejected = await inspectEpisodeWithOverlays(sealedBase, [
+      { name: 'wrong_parent.wshard', data: wrongParentOv },
+      { name: 'tampered.wshard', data: tamperedOv },
+      { name: 'bad_len.wshard', data: badLenOv },
+    ]);
+    expect(rejected.summary.attachedOverlays!.map((r) => r.linkStatus)).toEqual([
+      'PARENT_MISMATCH',
+      'OVERLAY_TAMPERED',
+      'LENGTH_MISMATCH',
+    ]);
+    expect(rejected.plots.find((p) => p.blockName === 'action/ctrl')!.omenOverlays).toHaveLength(0);
+    expect(rejected.eventTracks).toHaveLength(0);
+    await rejected.close();
+
+    // 3. Untrusted overlay with self-asserted allow_override=true colliding on signal/state
+    //    MUST be rejected (CONFLICT) unless caller opts into { allowOverride: true }!
+    const collidingOv = buildOverlay({
+      allowOverrideFlag: true,
+      extraBlocks: [{ name: 'signal/state', data: encodeFloat32(stateVals.map(() => 999.0)) }],
+    });
+    const blocked = await inspectEpisodeWithOverlays(sealedBase, [
+      { name: 'evil_override.wshard', data: collidingOv },
+    ]);
+    expect(blocked.summary.attachedOverlays![0].linkStatus).toBe('CONFLICT');
+    expect(blocked.plots.find((p) => p.blockName === 'signal/state')!.values[0]).toBeCloseTo(0.0, 5);
+    await blocked.close();
+
+    const optedIn = await inspectEpisodeWithOverlays(
+      sealedBase,
+      [{ name: 'explicit_override.wshard', data: collidingOv }],
+      { allowOverride: true }
+    );
+    expect(optedIn.summary.attachedOverlays![0].linkStatus).toBe('LINK_VERIFIED');
+    expect(optedIn.summary.attachedOverlays![0].overriddenBlocks).toContain('signal/state');
+    expect(optedIn.plots.find((p) => p.blockName === 'signal/state')!.values[0]).toBeCloseTo(999.0, 5);
+    await optedIn.close();
+
+    // 4. Unsealed base -> BASE_UNSEALED (refuses overlay link)
+    const unsealedBase = buildTestShard(baseBlocks, { sealIdentity: false });
+    const unsealedRes = await inspectEpisodeWithOverlays(unsealedBase, [
+      { name: 'flow_overlay.wshard', data: goodOverlay },
+    ]);
+    expect(unsealedRes.summary.attachedOverlays![0].linkStatus).toBe('BASE_UNSEALED');
+    await unsealedRes.close();
+
+    // 5. Carbon P0-3 regressions: length_T=0 uniform overlay -> LENGTH_MISMATCH;
+    //    unprivileged cross-lane channel-ID hijack (signal/aux_ctrl with id="ctrl") -> CONFLICT.
+    const zeroLenOv = buildOverlay({ lengthT: 0 });
+    const zeroLenRes = await inspectEpisodeWithOverlays(sealedBase, [
+      { name: 'zero_len.wshard', data: zeroLenOv },
+    ]);
+    expect(zeroLenRes.summary.attachedOverlays![0].linkStatus).toBe('LENGTH_MISMATCH');
+    await zeroLenRes.close();
+
+    const hijackOvBlocks: TestBlockSpec[] = [
+      {
+        name: 'meta/wshard',
+        data: Buffer.from(JSON.stringify({ format: 'W-SHARD', version: '0.2' })),
+        contentType: CONTENT_TYPE_JSON,
+      },
+      {
+        name: 'meta/episode',
+        data: Buffer.from(JSON.stringify({ episode_id: 'xvla_ep_000', length_T: T })),
+        contentType: CONTENT_TYPE_JSON,
+      },
+      {
+        name: 'meta/channels',
+        data: Buffer.from(
+          JSON.stringify({
+            channels: [{ id: 'ctrl', dtype: 'f32', shape: [2], signal_block: 'signal/aux_ctrl' }],
+          })
+        ),
+        contentType: CONTENT_TYPE_JSON,
+      },
+      {
+        name: 'meta/overlay',
+        data: Buffer.from(
+          JSON.stringify({
+            schema: 'wshard.overlay.v1',
+            parent_identity: baseId,
+            parent_episode_id: 'xvla_ep_000',
+            overlay_kind: 'prediction',
+          })
+        ),
+        contentType: CONTENT_TYPE_JSON,
+      },
+      { name: 'signal/aux_ctrl', data: encodeFloat32(new Array(T * 2).fill(0.5)) },
+    ];
+    const hijackOv = buildTestShard(hijackOvBlocks, { sealIdentity: true });
+    const hijackRes = await inspectEpisodeWithOverlays(sealedBase, [
+      { name: 'hijack.wshard', data: hijackOv },
+    ]);
+    expect(hijackRes.summary.attachedOverlays![0].linkStatus).toBe('CONFLICT');
+    await hijackRes.close();
   });
 });

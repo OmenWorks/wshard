@@ -12,16 +12,12 @@ This captures whether each point is:
 This module is fully vectorized with NumPy for high performance.
 """
 
-from typing import List, Optional, Tuple
+from typing import Tuple
+import struct
 import numpy as np
 
-# Optional cowrie integration for BITMASK encoding
-try:
-    from cowrie.gen2 import Value, BitmaskData
-
-    HAS_COWRIE = True
-except ImportError:
-    HAS_COWRIE = False
+_BIT_POWERS = np.array([1, 2, 4, 8, 16, 32, 64, 128], dtype=np.uint8)
+_BIT_POWERS_3D = _BIT_POWERS.reshape(1, 8, 1)
 
 
 def sign2nd_diff(prev: float, curr: float, next_val: float) -> int:
@@ -150,8 +146,7 @@ def pack_residual_bits(residuals: np.ndarray) -> bytes:
     bits = bits.reshape(-1, 8)
 
     # Pack bits LSB-first: bit[i] contributes (1 << i)
-    powers = np.array([1, 2, 4, 8, 16, 32, 64, 128], dtype=np.uint8)
-    packed = np.sum(bits * powers, axis=1, dtype=np.uint8)
+    packed = np.sum(bits * _BIT_POWERS, axis=1, dtype=np.uint8)
 
     return bytes(packed)
 
@@ -174,8 +169,7 @@ def unpack_residual_bits(packed: bytes, T: int) -> np.ndarray:
 
     # Expand each byte to 8 bits using bit masks
     # Shape: [num_bytes, 8]
-    bit_masks = np.array([1, 2, 4, 8, 16, 32, 64, 128], dtype=np.uint8)
-    bits = ((packed_arr[:, np.newaxis] & bit_masks) > 0).astype(np.int8)
+    bits = ((packed_arr[:, np.newaxis] & _BIT_POWERS) > 0).astype(np.int8)
 
     # Flatten and truncate to T
     bits = bits.ravel()[:T]
@@ -211,8 +205,7 @@ def pack_multidim_residual_bits(residuals: np.ndarray) -> bytes:
     bits = bits.reshape(-1, 8, D)
 
     # Pack bits LSB-first for each dimension
-    powers = np.array([1, 2, 4, 8, 16, 32, 64, 128], dtype=np.uint8).reshape(1, 8, 1)
-    packed = np.sum(bits * powers, axis=1, dtype=np.uint8)  # [num_bytes_per_dim, D]
+    packed = np.sum(bits * _BIT_POWERS_3D, axis=1, dtype=np.uint8)  # [num_bytes_per_dim, D]
 
     # Transpose to [D, num_bytes_per_dim] then flatten (dims concatenated)
     packed = packed.T.ravel()
@@ -239,9 +232,8 @@ def unpack_multidim_residual_bits(packed: bytes, T: int, D: int) -> np.ndarray:
     packed_arr = packed_arr.reshape(D, bytes_per_dim)
 
     # Expand each byte to 8 bits
-    bit_masks = np.array([1, 2, 4, 8, 16, 32, 64, 128], dtype=np.uint8)
     # Shape: [D, bytes_per_dim, 8]
-    bits = ((packed_arr[:, :, np.newaxis] & bit_masks) > 0).astype(np.int8)
+    bits = ((packed_arr[:, :, np.newaxis] & _BIT_POWERS) > 0).astype(np.int8)
 
     # Reshape to [D, bytes_per_dim * 8] then truncate and transpose
     bits = bits.reshape(D, -1)[:, :T].T  # [T, D]
@@ -371,100 +363,38 @@ def unpack_bool_mask(packed: bytes, T: int) -> np.ndarray:
 
 
 # ============================================================
-# Cowrie BITMASK integration (Gap 3)
+# Length-prefixed packed bitmask helpers
 # ============================================================
 
 def pack_residual_bitmask(residuals: np.ndarray) -> bytes:
-    """
-    Pack residuals using cowrie BITMASK API.
-
-    Uses cowrie's BitmaskData for validation and bit packing if available,
-    but stores only the raw packed bits (identical wire format to
-    pack_residual_bits). This ensures backward compatibility — old readers
-    can still decode the block as raw LSB-first bits.
-
-    Args:
-        residuals: 1D int8 array of shape [T] with values in {-1, 0, +1}
-
-    Returns:
-        Raw packed bytes, ceil(T/8) bytes (identical format to pack_residual_bits)
-    """
-    if HAS_COWRIE:
-        # Use cowrie's BitmaskData for validation, extract raw bits
-        bools = [bool(r > 0) for r in residuals]
-        bm = Value.bitmask_from_bools(bools)
-        return bytes(bm.data.bits)
-
-    # Fallback: raw LSB-first packing
+    """Pack 1D curvature-sign residuals to LSB-first bytes (alias for ``pack_residual_bits``)."""
     return pack_residual_bits(residuals)
 
 
 def unpack_residual_bitmask(data: bytes, T: int) -> np.ndarray:
-    """
-    Unpack residuals using cowrie BITMASK API.
-
-    Interprets raw packed bits via cowrie's BitmaskData if available,
-    otherwise falls back to raw bit unpacking. The on-disk format
-    is the same either way (LSB-first packed bytes).
-
-    Args:
-        data: Raw packed bytes
-        T: Number of timesteps
-
-    Returns:
-        int8 array of shape [T] with values in {-1, +1}
-    """
-    if HAS_COWRIE and len(data) > 0:
-        bm = BitmaskData(count=T, bits=data)
-        bools = bm.to_bools()
-        return np.array([1 if b else -1 for b in bools], dtype=np.int8)
-
-    # Fallback: raw LSB-first unpacking
+    """Unpack 1D curvature-sign residuals from LSB-first bytes (alias for ``unpack_residual_bits``)."""
     return unpack_residual_bits(data, T)
 
 
 def pack_multidim_residual_bitmask(residuals: np.ndarray) -> bytes:
-    """
-    Pack multi-dimensional residuals using cowrie BITMASK per dimension.
-
-    Args:
-        residuals: 2D int8 array of shape [T, D]
-
-    Returns:
-        Concatenated cowrie BITMASK bytes with length-prefixed segments
-    """
-    import struct
-
-    T, D = residuals.shape
+    """Pack multi-dimensional residuals ``[T, D]`` into length-prefixed per-dimension bitmask segments."""
+    _, D = residuals.shape
     segments = []
     for d in range(D):
-        segment = pack_residual_bitmask(residuals[:, d])
-        # Length-prefix each segment for parsing
+        segment = pack_residual_bits(residuals[:, d])
         segments.append(struct.pack("<I", len(segment)))
         segments.append(segment)
     return b"".join(segments)
 
 
 def unpack_multidim_residual_bitmask(data: bytes, T: int, D: int) -> np.ndarray:
-    """
-    Unpack multi-dimensional residuals from cowrie BITMASK segments.
-
-    Args:
-        data: Concatenated length-prefixed BITMASK segments
-        T: Number of timesteps
-        D: Number of dimensions
-
-    Returns:
-        int8 array of shape [T, D]
-    """
-    import struct
-
+    """Unpack multi-dimensional residuals ``[T, D]`` from length-prefixed per-dimension bitmask segments."""
     result = np.zeros((T, D), dtype=np.int8)
     offset = 0
     for d in range(D):
-        seg_len = struct.unpack("<I", data[offset:offset + 4])[0]
+        seg_len = struct.unpack_from("<I", data, offset)[0]
         offset += 4
         segment = data[offset:offset + seg_len]
         offset += seg_len
-        result[:, d] = unpack_residual_bitmask(segment, T)
+        result[:, d] = unpack_residual_bits(segment, T)
     return result

@@ -22,7 +22,7 @@ def detect_format(path: Union[str, Path]) -> Format:
     Returns:
         Detected format
     """
-    path = Path(path)
+    path = Path(path).expanduser()
     suffix = path.suffix.lower()
     name = path.name.lower()
 

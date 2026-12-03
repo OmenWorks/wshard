@@ -24,6 +24,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 DOCS = [
     "README.md", "py/README.md", "docs/FORMAT.md", "docs/DEEP_DIVE.md",
     "docs/FAQ.md", "docs/WHY_NOT_HDF5.md", "docs/WHY_NOT_LEROBOT.md",
+    "docs/WHY_WSHARD_AND_COWRIE_ROBOTICS.md", "docs/ARCHITECTURE_AND_WINS_GUIDE.md",
     "docs/ROADMAP.md", "bench/README.md", "SECURITY.md",
 ]
 

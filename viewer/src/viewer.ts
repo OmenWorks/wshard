@@ -10,6 +10,8 @@
 
 import {
   inspectEpisodeBuffer,
+  inspectEpisodeWithOverlays,
+  peekIsOverlayShard,
   extractCameraRgbaFrame,
   inspectVideoFrameGop,
   getSnapshotAtStep,
@@ -27,6 +29,8 @@ import {
   type BlockSortKey,
   type StepChannelReadout,
   type StepSnapshot,
+  type AttachedOverlayReport,
+  type OverlayBufferInput,
 } from './inspector.js';
 
 export { escapeHtml };
@@ -112,10 +116,38 @@ function fmtNum(v: number): string {
 // ── Viewer State ─────────────────────────────────────────────────────────────
 
 let currentEp: InspectedEpisode | null = null;
+let currentBaseInput: { name: string; bytes: Uint8Array } | null = null;
+let attachedOverlayInputs: OverlayBufferInput[] = [];
+let fileLoadToken = 0;
 let currentStep = 0;
 let selectedCameraId = '';
 let blockSortKey: BlockSortKey = 'index';
 let blockSortAsc = true;
+
+// Active-GOP WebCodecs ImageBitmap cache (eliminates redundant GOP re-decodes during playback)
+interface CachedWebCodecsGop {
+  key: string;
+  startFrameIdx: number;
+  width: number;
+  height: number;
+  bitmaps: ImageBitmap[];
+}
+let activeGopBitmapCache: CachedWebCodecsGop | null = null;
+
+// Per-mount AbortController for window drag listeners (prevents listener/DOM leaks across mounts)
+let mountAbortController: AbortController | null = null;
+
+function clearActiveGopBitmapCache(): void {
+  if (!activeGopBitmapCache) return;
+  for (const bmp of activeGopBitmapCache.bitmaps) {
+    try {
+      bmp.close();
+    } catch {
+      // Ignore already-closed ImageBitmap
+    }
+  }
+  activeGopBitmapCache = null;
+}
 
 // Per-plot dimension filter: -1 means "All (up to first 4 dims)", >= 0 means single dim
 const plotDimSelection = new Map<string, number>();
@@ -168,7 +200,9 @@ function renderMetadataPanel(ep: InspectedEpisode): void {
       ? `✓ IDENTITY VERIFIED (SHA-256 · ${idInfo.leafCount} leaves)`
       : idInfo.status === 'TAMPERED'
         ? '✕ IDENTITY TAMPERED / CHECKSUM MISMATCH'
-        : '○ UNSEALED EPISODE (no meta/identity)';
+        : idInfo.status === 'UNVERIFIED'
+          ? '○ IDENTITY UNVERIFIED (verification skipped)'
+          : '○ UNSEALED EPISODE (no meta/identity)';
 
   const hashLine =
     idInfo.status === 'VERIFIED' && idInfo.hex
@@ -191,7 +225,7 @@ function renderMetadataPanel(ep: InspectedEpisode): void {
     const ov = summary.overlay;
     overlayHtml = `
       <div class="meta-box">
-        <h3>Derived Overlay Link (meta/overlay)</h3>
+        <h3>Derived Overlay Link (meta/overlay) <span class="badge badge-warn">UNVERIFIED PARENT (standalone)</span></h3>
         <table class="kv-table"><tbody>
           <tr><th>schema</th><td class="mono">${esc(ov.schema)}</td></tr>
           <tr><th>overlay_kind</th><td><span class="badge badge-omen">${esc(ov.overlay_kind)}</span></td></tr>
@@ -199,6 +233,54 @@ function renderMetadataPanel(ep: InspectedEpisode): void {
           <tr><th>parent_identity</th><td class="mono" style="font-size:11px">${esc(ov.parent_identity)}</td></tr>
           <tr><th>allow_override</th><td class="mono">${ov.allow_override ? 'true' : 'false'}</td></tr>
         </tbody></table>
+      </div>`;
+  }
+
+  let attachedOverlaysHtml = '';
+  if (summary.attachedOverlays && summary.attachedOverlays.length > 0) {
+    const badgeForStatus = (ov: AttachedOverlayReport): string => {
+      switch (ov.linkStatus) {
+        case 'LINK_VERIFIED':
+          return ov.overriddenBlocks.length > 0
+            ? '<span class="badge badge-verified">✓ LINK VERIFIED</span> <span class="badge badge-warn">OVERRIDDEN</span>'
+            : '<span class="badge badge-verified">✓ LINK VERIFIED</span>';
+        case 'BASE_UNSEALED':
+          return '<span class="badge badge-warn">○ BASE UNSEALED</span>';
+        case 'BASE_TAMPERED':
+          return '<span class="badge badge-tampered">✕ BASE TAMPERED</span>';
+        case 'OVERLAY_TAMPERED':
+          return '<span class="badge badge-tampered">✕ OVERLAY TAMPERED</span>';
+        case 'PARENT_MISMATCH':
+          return '<span class="badge badge-tampered">✕ PARENT MISMATCH</span>';
+        case 'LENGTH_MISMATCH':
+          return '<span class="badge badge-tampered">✕ LENGTH MISMATCH</span>';
+        case 'CONFLICT':
+          return '<span class="badge badge-tampered">✕ BLOCK CONFLICT</span>';
+        case 'MISSING_OVERLAY_META':
+          return '<span class="badge badge-tampered">✕ MISSING meta/overlay</span>';
+      }
+    };
+    const rowsHtml = summary.attachedOverlays
+      .map(
+        (ov) => `
+          <tr>
+            <td class="mono">${esc(ov.fileName)}</td>
+            <td><span class="badge badge-omen">${esc(ov.overlayKind)}</span></td>
+            <td>${badgeForStatus(ov)}</td>
+            <td class="mono" style="font-size:11px">${esc(ov.detail)}</td>
+          </tr>`
+      )
+      .join('');
+    attachedOverlaysHtml = `
+      <div class="meta-box" style="grid-column: 1 / -1;">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px">
+          <h3 style="margin:0">Attached Derived Overlays (${summary.attachedOverlays.length})</h3>
+          <button id="btn-clear-overlays" class="btn" type="button">Clear Overlays</button>
+        </div>
+        <table class="kv-table">
+          <thead><tr><th>File</th><th>Kind</th><th>Link Status</th><th>Verification Detail</th></tr></thead>
+          <tbody>${rowsHtml}</tbody>
+        </table>
       </div>`;
   }
 
@@ -255,8 +337,15 @@ function renderMetadataPanel(ep: InspectedEpisode): void {
       </div>
       ${overlayHtml}
       ${provenanceHtml}
+      ${attachedOverlaysHtml}
     </div>
   `;
+  const clearBtn = document.getElementById('btn-clear-overlays');
+  if (clearBtn) {
+    clearBtn.addEventListener('click', () => {
+      void clearAttachedOverlays();
+    });
+  }
   section.classList.remove('hidden');
 }
 
@@ -371,21 +460,34 @@ function stepFromFraction(ep: InspectedEpisode, frac: number): number {
 
 function attachScrubDrag(targetEl: HTMLElement, getFrac: (ev: MouseEvent) => number): void {
   let dragging = false;
+  const signal = mountAbortController?.signal;
   const update = (ev: MouseEvent) => {
     if (!currentEp) return;
     pausePlayback();
     setPlayheadStep(stepFromFraction(currentEp, getFrac(ev)));
   };
-  targetEl.addEventListener('mousedown', (ev) => {
-    dragging = true;
-    update(ev);
-  });
-  window.addEventListener('mousemove', (ev) => {
-    if (dragging) update(ev);
-  });
-  window.addEventListener('mouseup', () => {
-    dragging = false;
-  });
+  targetEl.addEventListener(
+    'mousedown',
+    (ev) => {
+      dragging = true;
+      update(ev);
+    },
+    signal ? { signal } : undefined
+  );
+  window.addEventListener(
+    'mousemove',
+    (ev) => {
+      if (dragging) update(ev);
+    },
+    signal ? { signal } : undefined
+  );
+  window.addEventListener(
+    'mouseup',
+    () => {
+      dragging = false;
+    },
+    signal ? { signal } : undefined
+  );
 }
 
 function setupEventTracks(ep: InspectedEpisode): void {
@@ -482,10 +584,14 @@ function setupCameraSection(ep: InspectedEpisode): void {
     select.appendChild(opt);
   }
 
-  selectedCameraId = ep.cameras[0].id;
+  const prevSelected = selectedCameraId;
+  selectedCameraId = ep.cameras.some((c) => c.id === prevSelected)
+    ? prevSelected
+    : ep.cameras[0].id;
   select.value = selectedCameraId;
   select.onchange = () => {
     selectedCameraId = select.value;
+    clearActiveGopBitmapCache();
     if (currentEp) void renderCameraAtStep(currentEp, currentStep);
   };
 
@@ -494,11 +600,42 @@ function setupCameraSection(ep: InspectedEpisode): void {
 
 async function tryDecodeVideoFrameWithWebCodecs(
   gopInfo: InspectedVideoFrameGop,
-  canvas: HTMLCanvasElement
+  canvas: HTMLCanvasElement,
+  renderToken: number,
+  loadToken: number
 ): Promise<{ decoded: boolean; reason?: string }> {
+  const isStale = () => renderToken !== cameraRenderToken || loadToken !== fileLoadToken;
+  const targetOffset =
+    gopInfo.sourceFrameIdx !== null ? gopInfo.sourceFrameIdx - gopInfo.gop.keyframeIdx : -1;
+  const cacheKey = `${loadToken}:${gopInfo.channelId}:${gopInfo.gop.keyframeIdx}`;
+
+  // Reuse already-decoded ImageBitmap from the active GOP cache (0 decoder calls during playback)
+  if (
+    activeGopBitmapCache &&
+    activeGopBitmapCache.key === cacheKey &&
+    targetOffset >= 0 &&
+    targetOffset < activeGopBitmapCache.bitmaps.length
+  ) {
+    if (isStale()) return { decoded: false, reason: 'stale render' };
+    canvas.width = activeGopBitmapCache.width;
+    canvas.height = activeGopBitmapCache.height;
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      ctx.drawImage(
+        activeGopBitmapCache.bitmaps[targetOffset],
+        0,
+        0,
+        canvas.width,
+        canvas.height
+      );
+    }
+    return { decoded: true };
+  }
+
   const g = globalThis as unknown as {
     VideoDecoder?: BrowserVideoDecoderStatic;
     EncodedVideoChunk?: BrowserEncodedVideoChunkStatic;
+    createImageBitmap?: (src: unknown) => Promise<ImageBitmap>;
   };
   if (!g.VideoDecoder || !g.EncodedVideoChunk) {
     return { decoded: false, reason: 'WebCodecs VideoDecoder API not available in this browser context' };
@@ -509,6 +646,7 @@ async function tryDecodeVideoFrameWithWebCodecs(
 
   let chosenConfig: BrowserVideoDecoderConfig | null = null;
   for (const cand of gopInfo.webCodecsConfigs) {
+    if (isStale()) return { decoded: false, reason: 'stale render' };
     try {
       const cfg: BrowserVideoDecoderConfig = {
         codec: cand.codec,
@@ -521,6 +659,7 @@ async function tryDecodeVideoFrameWithWebCodecs(
         cfg.description = descCopy;
       }
       const sup = await VideoDecoderCtor.isConfigSupported(cfg);
+      if (isStale()) return { decoded: false, reason: 'stale render' };
       if (sup.supported) {
         chosenConfig = cfg;
         break;
@@ -559,6 +698,7 @@ async function tryDecodeVideoFrameWithWebCodecs(
       decoder.decode(chunk);
     }
     await decoder.flush();
+    if (isStale()) return { decoded: false, reason: 'stale render' };
 
     if (decodeErr || decodedFrames.length === 0) {
       return {
@@ -567,12 +707,50 @@ async function tryDecodeVideoFrameWithWebCodecs(
       };
     }
 
-    const targetFrame = decodedFrames[decodedFrames.length - 1];
-    canvas.width = gopInfo.width || targetFrame.codedWidth || 320;
-    canvas.height = gopInfo.height || targetFrame.codedHeight || 240;
+    const drawIdx =
+      targetOffset >= 0 && targetOffset < decodedFrames.length
+        ? targetOffset
+        : decodedFrames.length - 1;
+    const targetFrame = decodedFrames[drawIdx];
+    const drawW = gopInfo.width || targetFrame.codedWidth || 320;
+    const drawH = gopInfo.height || targetFrame.codedHeight || 240;
+    canvas.width = drawW;
+    canvas.height = drawH;
     const ctx = canvas.getContext('2d');
     if (ctx) {
       ctx.drawImage(targetFrame as unknown as CanvasImageSource, 0, 0, canvas.width, canvas.height);
+    }
+
+    // Cache full decoded GOP bitmaps when browser supports createImageBitmap
+    if (typeof g.createImageBitmap === 'function' && decodedFrames.length <= 64) {
+      const settled = await Promise.allSettled(decodedFrames.map((f) => g.createImageBitmap!(f)));
+      const created: ImageBitmap[] = [];
+      let allOk = true;
+      for (const s of settled) {
+        if (s.status === 'fulfilled') {
+          created.push(s.value);
+        } else {
+          allOk = false;
+        }
+      }
+      if (!allOk || isStale()) {
+        for (const bmp of created) {
+          try {
+            bmp.close();
+          } catch {
+            // Ignore close error
+          }
+        }
+      } else {
+        clearActiveGopBitmapCache();
+        activeGopBitmapCache = {
+          key: cacheKey,
+          startFrameIdx: gopInfo.gop.keyframeIdx,
+          width: drawW,
+          height: drawH,
+          bitmaps: created,
+        };
+      }
     }
     return { decoded: true };
   } catch (err) {
@@ -724,8 +902,10 @@ async function renderCameraAtStep(ep: InspectedEpisode, stepIdx: number): Promis
   }
 
   // v0.2 ContentTypeVideo (`mjpeg`, `h264`, `av1`)
-  const gopInfo = await inspectVideoFrameGop(ep, cam.id, stepIdx);
-  if (token !== cameraRenderToken) return;
+  const loadToken = fileLoadToken;
+  const isMjpeg = (cam.videoSummary?.codec ?? '').toLowerCase() === 'mjpeg';
+  const gopInfo = await inspectVideoFrameGop(ep, cam.id, stepIdx, { fullGop: !isMjpeg });
+  if (token !== cameraRenderToken || loadToken !== fileLoadToken) return;
 
   canvas.style.width = '';
   canvas.style.height = '';
@@ -763,8 +943,8 @@ async function renderCameraAtStep(ep: InspectedEpisode, stepIdx: number): Promis
       decodeModeLabel = 'WVID Packet Inspector Fallback';
     }
   } else {
-    const wcRes = await tryDecodeVideoFrameWithWebCodecs(gopInfo, canvas);
-    if (token !== cameraRenderToken) return;
+    const wcRes = await tryDecodeVideoFrameWithWebCodecs(gopInfo, canvas, token, loadToken);
+    if (token !== cameraRenderToken || loadToken !== fileLoadToken) return;
     if (wcRes.decoded) {
       decodeModeLabel = 'WebCodecs VideoDecoder (GOP Seek)';
     } else {
@@ -1362,45 +1542,191 @@ function hideAllSections(): void {
   }
 }
 
-async function handleFile(file: File): Promise<void> {
-  pausePlayback();
-  hideAllSections();
+async function mountInspectedEpisode(
+  inspected: InspectedEpisode,
+  labelText: string,
+  preserveState: boolean
+): Promise<void> {
+  const prevStep = preserveState ? currentStep : 0;
+  if (mountAbortController) {
+    mountAbortController.abort();
+  }
+  mountAbortController = new AbortController();
+  clearActiveGopBitmapCache();
   if (currentEp) {
     await currentEp.close();
     currentEp = null;
   }
 
-  const zone = el('drop-zone');
-  zone.classList.remove('drag-over');
-  el('drop-label').textContent = `Inspecting ${file.name} (${formatBytes(file.size)})…`;
-
-  try {
-    const ab = await file.arrayBuffer();
-    const inspected = await inspectEpisodeBuffer(ab, { verifyIdentity: true });
-    currentEp = inspected;
-    currentStep = 0;
+  currentEp = inspected;
+  currentStep = Math.max(0, Math.min(inspected.timeline.totalSteps - 1, prevStep));
+  if (!preserveState) {
     blockSortKey = 'index';
     blockSortAsc = true;
+    selectedCameraId = '';
+  }
 
-    zone.classList.add('compact');
-    el('drop-label').textContent = `${file.name} · ${formatBytes(file.size)} · drop another .wshard to switch`;
+  const zone = el('drop-zone');
+  zone.classList.add('compact');
+  el('drop-label').textContent = labelText;
 
-    const slider = el<HTMLInputElement>('timeline-slider');
-    slider.min = '0';
-    slider.max = String(Math.max(0, inspected.timeline.totalSteps - 1));
-    slider.value = '0';
-    el('scrubber-section').classList.remove('hidden');
+  const slider = el<HTMLInputElement>('timeline-slider');
+  slider.min = '0';
+  slider.max = String(Math.max(0, inspected.timeline.totalSteps - 1));
+  slider.value = String(currentStep);
+  el('scrubber-section').classList.remove('hidden');
 
-    renderMetadataPanel(inspected);
-    setupCameraSection(inspected);
-    setupEventTracks(inspected);
-    setupPlotCards(inspected);
-    renderBlockInventory(inspected);
-    setPlayheadStep(0);
+  renderMetadataPanel(inspected);
+  setupCameraSection(inspected);
+  setupEventTracks(inspected);
+  setupPlotCards(inspected);
+  renderBlockInventory(inspected);
+  setPlayheadStep(currentStep);
+}
+
+async function clearAttachedOverlays(): Promise<void> {
+  if (!currentBaseInput) return;
+  const myToken = ++fileLoadToken;
+  pausePlayback();
+  attachedOverlayInputs = [];
+  const inspected = await inspectEpisodeBuffer(currentBaseInput.bytes, { verifyIdentity: true });
+  if (myToken !== fileLoadToken) {
+    await inspected.close();
+    return;
+  }
+  await mountInspectedEpisode(
+    inspected,
+    `${currentBaseInput.name} · ${formatBytes(currentBaseInput.bytes.byteLength)} · drop an overlay .wshard to attach, or a new base to switch`,
+    true
+  );
+}
+
+async function handleFiles(fileList: FileList | File[]): Promise<void> {
+  const files = Array.from(fileList);
+  if (files.length === 0) return;
+
+  const myToken = ++fileLoadToken;
+  pausePlayback();
+
+  const zone = el('drop-zone');
+  zone.classList.remove('drag-over');
+  el('drop-label').textContent =
+    files.length === 1
+      ? `Inspecting ${files[0].name} (${formatBytes(files[0].size)})…`
+      : `Inspecting ${files.length} files (${formatBytes(files.reduce((a, f) => a + f.size, 0))})…`;
+
+  try {
+    const loaded = await Promise.all(
+      files.map(async (f) => {
+        const bytes = new Uint8Array(await f.arrayBuffer());
+        let isOverlay = false;
+        let peekFailed = false;
+        try {
+          isOverlay = await peekIsOverlayShard(bytes);
+        } catch {
+          peekFailed = true;
+        }
+        return { name: f.name, bytes, isOverlay, peekFailed };
+      })
+    );
+    if (myToken !== fileLoadToken) return;
+
+    // If a corrupt/unparseable file was dropped alongside a valid base (or onto an
+    // already-open base), route it as a candidate overlay so inspectEpisodeWithOverlays
+    // renders an explicit OVERLAY_TAMPERED row rather than aborting the whole drop.
+    const validBases = loaded.filter((item) => !item.isOverlay && !item.peekFailed);
+    const baseFiles =
+      validBases.length > 0 || currentBaseInput !== null
+        ? validBases
+        : loaded.filter((item) => !item.isOverlay);
+    const overlayFiles =
+      validBases.length > 0 || currentBaseInput !== null
+        ? loaded.filter((item) => item.isOverlay || item.peekFailed)
+        : loaded.filter((item) => item.isOverlay);
+
+    if (baseFiles.length > 1) {
+      throw new Error(
+        `Dropped ${baseFiles.length} base .wshard episodes (${baseFiles.map((b) => b.name).join(', ')}). Drop 1 base episode plus 0 or more overlay .wshard files.`
+      );
+    }
+
+    // Case A: Single or multiple overlays dropped while a base episode is already open -> attach live!
+    if (baseFiles.length === 0 && overlayFiles.length > 0 && currentBaseInput !== null) {
+      const nextOverlays: OverlayBufferInput[] = [
+        ...attachedOverlayInputs,
+        ...overlayFiles.map((o) => ({ name: o.name, data: o.bytes })),
+      ];
+      const inspected = await inspectEpisodeWithOverlays(currentBaseInput.bytes, nextOverlays);
+      if (myToken !== fileLoadToken) {
+        await inspected.close();
+        return;
+      }
+      // Retain only verified overlay payloads in memory by exact index (drops duplicate/rejected buffers).
+      const reports = inspected.summary.attachedOverlays ?? [];
+      attachedOverlayInputs = nextOverlays.filter(
+        (_o, idx) => reports[idx]?.linkStatus === 'LINK_VERIFIED'
+      );
+      el('error-box').classList.add('hidden');
+      const totalOverlays = reports.length;
+      await mountInspectedEpisode(
+        inspected,
+        `${currentBaseInput.name} + ${totalOverlays} overlay(s) · drop more overlays to attach, or a new base to switch`,
+        true
+      );
+      return;
+    }
+
+    // Case B: Base + 1 or more overlays dropped together
+    if (baseFiles.length === 1 && overlayFiles.length > 0) {
+      hideAllSections();
+      const base = baseFiles[0];
+      const ovInputs: OverlayBufferInput[] = overlayFiles.map((o) => ({
+        name: o.name,
+        data: o.bytes,
+      }));
+      const inspected = await inspectEpisodeWithOverlays(base.bytes, ovInputs);
+      if (myToken !== fileLoadToken) {
+        await inspected.close();
+        return;
+      }
+      currentBaseInput = { name: base.name, bytes: base.bytes };
+      const reports = inspected.summary.attachedOverlays ?? [];
+      attachedOverlayInputs = ovInputs.filter(
+        (_o, idx) => reports[idx]?.linkStatus === 'LINK_VERIFIED'
+      );
+      await mountInspectedEpisode(
+        inspected,
+        `${base.name} + ${ovInputs.length} overlay(s) · drop more overlays to attach, or a new base to switch`,
+        false
+      );
+      return;
+    }
+
+    // Case C: Single standalone file (either a base episode or standalone overlay)
+    if (loaded.length > 1) {
+      throw new Error(
+        'Dropped multiple overlay files without a base episode. Drop a base .wshard alongside its overlay(s).'
+      );
+    }
+
+    hideAllSections();
+    const single = loaded[0];
+    const inspected = await inspectEpisodeBuffer(single.bytes, { verifyIdentity: true });
+    if (myToken !== fileLoadToken) {
+      await inspected.close();
+      return;
+    }
+    currentBaseInput = single.isOverlay ? null : { name: single.name, bytes: single.bytes };
+    attachedOverlayInputs = [];
+    const hint = single.isOverlay
+      ? `${single.name} (standalone overlay) · drop its base .wshard + overlay together for live parent verification`
+      : `${single.name} · ${formatBytes(single.bytes.byteLength)} · drop an overlay .wshard to attach, or a new base to switch`;
+    await mountInspectedEpisode(inspected, hint, false);
   } catch (err) {
+    if (myToken !== fileLoadToken) return;
     zone.classList.remove('compact');
     el('drop-label').textContent =
-      'Drop a .wshard episode or overlay file here — or click to browse';
+      'Drop a base .wshard (or base + overlay .wshard files together) — or click to browse';
     showError(err instanceof Error ? err.message : String(err));
   }
 }
@@ -1416,13 +1742,16 @@ document.addEventListener('DOMContentLoaded', () => {
   zone.addEventListener('dragleave', () => zone.classList.remove('drag-over'));
   zone.addEventListener('drop', (e) => {
     e.preventDefault();
-    const f = e.dataTransfer?.files[0];
-    if (f) void handleFile(f);
+    if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
+      void handleFiles(e.dataTransfer.files);
+    }
   });
   zone.addEventListener('click', () => input.click());
   input.addEventListener('change', () => {
-    const f = input.files?.[0];
-    if (f) void handleFile(f);
+    if (input.files && input.files.length > 0) {
+      void handleFiles(input.files);
+    }
+    input.value = '';
   });
 
   el<HTMLInputElement>('timeline-slider').addEventListener('input', (e) => {

@@ -11,7 +11,6 @@ Container format: Shard v2 with role=0x05
 """
 
 import hashlib
-import io
 import json
 import os
 import struct
@@ -47,7 +46,6 @@ from .types import (
     _HEX64_RE,
     _validate_event_track_name,
     _validate_overlay_meta,
-    _validate_timestamps_array,
 )
 from .compress import (
     CompressionType,
@@ -58,16 +56,11 @@ from .compress import (
     BLOCK_FLAG_COMPRESSED,
     BLOCK_FLAG_ZSTD,
     BLOCK_FLAG_LZ4,
-    BLOCK_FLAG_CHUNKED,
     KNOWN_BLOCK_FLAGS,
     MAX_DECOMPRESS_SIZE,
     should_compress,
 )
-from .residual import (
-    pack_residual_bitmask,
-    unpack_residual_bitmask,
-    HAS_COWRIE,
-)
+from .residual import unpack_residual_bits
 
 # meta/wshard's "version". Distinct from VERSION below, which is the binary
 # container revision in the header; this one names the metadata schema and must
@@ -83,7 +76,6 @@ EVENT_SCHEMA = "wshard.event.v1"
 
 # Residual encoding identifiers
 RESIDUAL_ENCODING_RAW = "raw"
-RESIDUAL_ENCODING_COWRIE_BITMASK = "cowrie_bitmask"
 
 
 # W-SHARD magic bytes
@@ -255,7 +247,7 @@ def _write_atomic(
 ) -> None:
     """Write bytes atomically on filesystem paths (temp file + fsync + os.replace)."""
     if isinstance(path_or_file, (str, Path)):
-        target = Path(path_or_file)
+        target = Path(path_or_file).expanduser()
         tmp_path: Optional[Path] = None
         try:
             with tempfile.NamedTemporaryFile(
@@ -400,11 +392,13 @@ def _load_single_wshard(
         channel_filter is not None or lane_filter is not None
     ):
         return _decode_wshard_streaming(
-            str(path_or_file), channel_filter=channel_filter, lane_filter=lane_filter
+            str(Path(path_or_file).expanduser()),
+            channel_filter=channel_filter,
+            lane_filter=lane_filter,
         )
 
     if isinstance(path_or_file, (str, Path)):
-        with open(path_or_file, "rb") as f:
+        with open(Path(path_or_file).expanduser(), "rb") as f:
             data = f.read()
     else:
         data = path_or_file.read()
@@ -448,7 +442,9 @@ def load_wshard(
             path_or_file, channel_filter, lane_filter, channels, lanes
         )
 
-    overlay_paths = list(overlays)
+    overlay_paths = [
+        Path(p).expanduser() if isinstance(p, (str, Path)) else p for p in overlays
+    ]
     applied_identities: List[str] = []
 
     # Handle BinaryIO seekability under verify_links=True (§3.3)
@@ -567,6 +563,8 @@ def save_overlay(
     parent on disk via ``verify_identity(parent_path)`` and extracts its
     ``episode_id`` when not already set on ``overlay_ep.overlay``.
     """
+    if parent_path is not None and isinstance(parent_path, (str, Path)):
+        parent_path = Path(parent_path).expanduser()
     resolved_parent_id = parent_identity
     if resolved_parent_id is None:
         if parent_path is not None:
@@ -1304,7 +1302,7 @@ def _identity_block(blocks: Dict[str, bytes]) -> bytes:
 
 def _read_all(path_or_file: Union[str, Path, BinaryIO]) -> bytes:
     if isinstance(path_or_file, (str, Path)):
-        return Path(path_or_file).read_bytes()
+        return Path(path_or_file).expanduser().read_bytes()
     return path_or_file.read()
 
 
@@ -1312,7 +1310,7 @@ def _read_single_block_streaming(
     path: Union[str, Path], target_name: str
 ) -> Optional[bytes]:
     """Seek directly to a single block via the Shard v2 index without reading the file."""
-    with open(path, "rb") as fh:
+    with open(Path(path).expanduser(), "rb") as fh:
         file_size = os.fstat(fh.fileno()).st_size
         header = fh.read(HEADER_SIZE)
         hdr = _parse_and_validate_header(header, file_size)
@@ -2401,16 +2399,7 @@ def _encode_tensor(ch: Channel) -> bytes:
 
 
 def decode_residuals(ep: Episode) -> None:
-    """
-    Auto-decode residual blocks based on residual_encoding metadata.
-
-    Dispatches to the appropriate unpacking function based on the
-    encoding type stored in the episode metadata.
-    """
-    encoding = ep.metadata.get("_residual_encoding", RESIDUAL_ENCODING_RAW)
-    for ch_id, residual in ep.residuals.items():
+    """Decode ``sign2nddiff`` residual blocks into ``residual.mask``."""
+    for residual in ep.residuals.values():
         if residual.type == "sign2nddiff":
-            if encoding == RESIDUAL_ENCODING_COWRIE_BITMASK and HAS_COWRIE:
-                residual.mask = bytes(unpack_residual_bitmask(residual.data, ep.length))
-            else:
-                residual.mask = bytes(unpack_residual_bitmask(residual.data, ep.length))
+            residual.mask = bytes(unpack_residual_bits(residual.data, ep.length))

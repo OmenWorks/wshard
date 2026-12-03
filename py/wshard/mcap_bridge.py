@@ -790,7 +790,7 @@ def mcap_to_wshard(
             f"expected None or one of {sorted(VIDEO_CODEC_CONTENT_TYPE)}"
         )
 
-    src_path = Path(mcap_path)
+    src_path = Path(mcap_path).expanduser()
     if not src_path.is_file():
         raise FileNotFoundError(f"MCAP file not found: {src_path}")
 
@@ -1105,7 +1105,7 @@ def mcap_to_wshard(
         },
     )
 
-    dst_path = Path(output_path)
+    dst_path = Path(output_path).expanduser()
     dst_path.parent.mkdir(parents=True, exist_ok=True)
     save_wshard(ep, dst_path, compression=compression)
     return dst_path

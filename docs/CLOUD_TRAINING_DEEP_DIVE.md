@@ -97,7 +97,7 @@ To keep this evaluation honest, we retrained **all three models identically** on
 
 ### Key Integration Boundary Caught in Source
 
-- **`wshard/py/wshard/residual.py` vs `cowrie-ai==1.3.1`:** `residual.py` still checks `from cowrie.gen2 import Value, BitmaskData` (from the retired `cowrie-legacy` codec). With `cowrie-ai==1.3.1` installed, `HAS_COWRIE` cleanly evaluates to `False` with zero errors and falls back to vectorized NumPy `pack_residual_bits` / `unpack_residual_bits` (bit-identical LSB-first wire format). Rather than touching core `wshard/residual.py`, all Cowrie v1.3.1 integration lives cleanly in [`examples/cloud_training/common/wshard_cowrie_bridge.py`](../examples/cloud_training/common/wshard_cowrie_bridge.py).
+- **`wshard/py/wshard/residual.py` vs `cowrie-ai==1.3.1`:** During the v0.2 H100 runs, `residual.py` still carried an optional `cowrie.gen2` check that fell back cleanly to vectorized NumPy `pack_residual_bits` / `unpack_residual_bits` when `cowrie-ai==1.3.1` was installed; in pre-v0.3 cleanup, the retired `cowrie.gen2` / `HAS_COWRIE` branch was removed entirely so `residual.py` is 100% pure NumPy and all Cowrie v1.3.1 integration lives cleanly in [`examples/cloud_training/common/wshard_cowrie_bridge.py`](../examples/cloud_training/common/wshard_cowrie_bridge.py).
 - **64-Hex Pin Synergy:** Cowrie `save_statepage` / `MappedStatePageView` reject 68-hex `COWR` multihashes (`ERR_INVALID_CONTRACT`, `rc=27`) and require exact 64-char lowercase SHA-256 hex for `model_sha` and `doc_cid`. W-SHARD's `episode_identity` and `pack_identity` are natively 64-hex SHA-256 strings, dropping straight into `doc_cid` with zero glue code.
 
 ---

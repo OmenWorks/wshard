@@ -889,15 +889,6 @@ function getCrc32CTable(): Uint32Array {
 
 /**
  * CRC32C (Castagnoli) checksum — matching Go's crc32.Castagnoli.
- *
- * @deprecated Use crc32C() instead. This alias exists for migration.
- */
-export function crc32IEEE(data: Uint8Array): number {
-  return crc32C(data);
-}
-
-/**
- * CRC32C (Castagnoli) checksum — matching Go's crc32.Castagnoli.
  */
 export function crc32C(data: Uint8Array): number {
   const table = getCrc32CTable();
@@ -1048,16 +1039,7 @@ function fnv1aHash64(s: string): bigint {
 }
 
 /**
- * Compute xxHash64 name hash, matching Go's xxhash.Sum64String().
- *
- * @deprecated Alias for nameHash64(). Use nameHash64() in new code.
- */
-export function simpleHash64(s: string): bigint {
-  return nameHash64(s);
-}
-
-/**
- * Compute name hash for index entries.
+ * Compute xxHash64 name hash for index entries, matching Go's xxhash.Sum64String().
  */
 export function nameHash64(s: string): bigint {
   if (xxhash64Fn) {

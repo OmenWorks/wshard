@@ -615,6 +615,9 @@
     .badge-done { background: #fee2e2; color: #991b1b; }
     .badge-trunc{ background: #fef3c7; color: #92400e; }
     .badge-omen { background: #ede9fe; color: #5b21b6; }
+    .badge-verified { background: #dcfce7; color: #166534; }
+    .badge-tampered { background: #fee2e2; color: #991b1b; }
+    .badge-warn { background: #fef3c7; color: #92400e; }
 
     .hidden { display: none !important; }
   </style>
@@ -623,9 +626,9 @@
   <header>
     <div class="header-left">
       <h1>W-SHARD Episode Inspector</h1>
-      <span class="ver-pill">v0.1 + Robotics v0.2</span>
+      <span class="ver-pill">v0.1 – v0.3 Robotics</span>
       <span class="dot">·</span>
-      <span class="tagline">Synchronized camera, GOP video, multi-rate timelines, world-model overlays &amp; SHA-256 verification</span>
+      <span class="tagline">Synchronized camera, GOP video, multi-rate timelines, live multi-file overlays &amp; SHA-256 verification</span>
     </div>
   </header>
 
@@ -634,13 +637,13 @@
       <div class="drop-main">
         <div id="drop-icon">🤖</div>
         <div>
-          <div id="drop-label">Drop a .wshard episode or overlay file here — or click to browse</div>
-          <div class="drop-hint">Supports Zstd &amp; LZ4 decompression, SHA-256 identity verification, raw RGB + H.264/AV1/MJPEG GOP video &nbsp;·&nbsp; 100% client-side</div>
+          <div id="drop-label">Drop a base .wshard (or base + overlay .wshard files together) — or click to browse</div>
+          <div class="drop-hint">Supports Zstd &amp; LZ4 decompression, SHA-256 identity &amp; live parent_identity link verification, raw RGB + H.264/AV1/MJPEG GOP video &nbsp;·&nbsp; 100% client-side</div>
         </div>
       </div>
     </div>
 
-    <input type="file" id="file-input" accept=".wshard">
+    <input type="file" id="file-input" accept=".wshard" multiple>
 
     <div id="error-box" class="hidden"></div>
 

@@ -48,7 +48,6 @@ import {
   sha256Hex,
   initXxHash,
   nameHash64,
-  simpleHash64,
   dtypeSize,
   encodeFloat32,
   decodeFloat32,
@@ -374,7 +373,7 @@ describe('Primitives, sign2nddiff parity, and compressionDefault fallback', () =
     );
 
     expect(nameHash64('signal/obs')).toBe(BigInt(hashes.xxhash64_signal_obs));
-    expect(simpleHash64('meta/manifest')).toBe(BigInt(hashes.xxhash64_meta_manifest));
+    expect(nameHash64('meta/manifest')).toBe(BigInt(hashes.xxhash64_meta_manifest));
 
     for (const [dt, expected] of Object.entries(hashes.dtype_sizes as Record<string, number>)) {
       expect(dtypeSize(dt as DType)).toBe(expected);

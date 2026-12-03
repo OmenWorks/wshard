@@ -9,7 +9,6 @@ Supports:
 
 from enum import Enum
 import io
-from typing import Optional, Tuple
 
 
 class CompressionType(str, Enum):

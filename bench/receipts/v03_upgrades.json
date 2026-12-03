@@ -1,0 +1,206 @@
+{
+  "schema": "wshard.bench.v03.v1",
+  "timestamp_utc": "2026-12-03T06:40:29Z",
+  "git_sha": "3e8c04cf87ab8f06ed65e3335a7def4b269b8e99",
+  "git_dirty": true,
+  "host": {
+    "platform": "Linux-6.17.12-300.fc43.x86_64-x86_64-with-glibc2.42",
+    "python": "3.12.15",
+    "cpu_count": 16
+  },
+  "python_wpack_video_seek": {
+    "h264": {
+      "resolution": "640x480",
+      "gop_size": 15,
+      "episodes": 4,
+      "seeks": 60,
+      "interleaving": "ABBA",
+      "bit_exact_max_abs_diff": 0,
+      "v02_baseline": {
+        "mean_ms_per_seek": 1.9516,
+        "p50_ms_per_seek": 1.9632,
+        "p95_ms_per_seek": 2.9825,
+        "range_gets_total": 180,
+        "range_gets_per_seek": 3.0,
+        "bytes_read_total": 1385931,
+        "actual_vs_ideal_gop_ratio": 1.1466
+      },
+      "v03_cold_amortized": {
+        "mean_ms_per_seek": 1.6788,
+        "p50_ms_per_seek": 1.6943,
+        "p95_ms_per_seek": 2.5947,
+        "range_gets_total": 68,
+        "range_gets_per_seek": 1.1333,
+        "bytes_read_total": 1220563,
+        "actual_vs_ideal_gop_ratio": 1.0098,
+        "cache_stats": {
+          "header_hits": 0,
+          "header_misses": 4,
+          "header_entries": 4,
+          "header_bytes": 10496,
+          "channels_hits": 0,
+          "channels_misses": 4,
+          "channels_entries": 4,
+          "channels_bytes": 3400,
+          "video_hits": 56,
+          "video_misses": 4,
+          "video_entries": 4,
+          "video_bytes": 25088
+        },
+        "paired_bootstrap_speedup_vs_v02": {
+          "speedup_mean": 1.1625,
+          "ci90_lo": 1.1282,
+          "ci90_hi": 1.1962
+        }
+      },
+      "v03_upgraded_warm": {
+        "mean_ms_per_seek": 1.7437,
+        "p50_ms_per_seek": 1.7742,
+        "p95_ms_per_seek": 2.7586,
+        "range_gets_total": 60,
+        "range_gets_per_seek": 1.0,
+        "bytes_read_total": 1208751,
+        "actual_vs_ideal_gop_ratio": 1.0,
+        "cache_stats": {
+          "header_hits": 0,
+          "header_misses": 4,
+          "header_entries": 4,
+          "header_bytes": 10496,
+          "channels_hits": 0,
+          "channels_misses": 4,
+          "channels_entries": 4,
+          "channels_bytes": 3400,
+          "video_hits": 60,
+          "video_misses": 4,
+          "video_entries": 4,
+          "video_bytes": 25088
+        }
+      },
+      "ideal_gop_bytes_total": 1208751,
+      "paired_bootstrap_speedup": {
+        "speedup_mean": 1.1192,
+        "ci90_lo": 1.0915,
+        "ci90_hi": 1.1473
+      }
+    },
+    "av1": {
+      "resolution": "640x480",
+      "gop_size": 15,
+      "episodes": 4,
+      "seeks": 60,
+      "interleaving": "ABBA",
+      "bit_exact_max_abs_diff": 0,
+      "v02_baseline": {
+        "mean_ms_per_seek": 2.2838,
+        "p50_ms_per_seek": 2.1959,
+        "p95_ms_per_seek": 3.3386,
+        "range_gets_total": 180,
+        "range_gets_per_seek": 3.0,
+        "bytes_read_total": 938313,
+        "actual_vs_ideal_gop_ratio": 1.2258
+      },
+      "v03_cold_amortized": {
+        "mean_ms_per_seek": 1.9933,
+        "p50_ms_per_seek": 1.9631,
+        "p95_ms_per_seek": 3.0879,
+        "range_gets_total": 68,
+        "range_gets_per_seek": 1.1333,
+        "bytes_read_total": 776977,
+        "actual_vs_ideal_gop_ratio": 1.0151,
+        "cache_stats": {
+          "header_hits": 0,
+          "header_misses": 4,
+          "header_entries": 4,
+          "header_bytes": 10496,
+          "channels_hits": 0,
+          "channels_misses": 4,
+          "channels_entries": 4,
+          "channels_bytes": 2824,
+          "video_hits": 56,
+          "video_misses": 4,
+          "video_entries": 4,
+          "video_bytes": 25088
+        },
+        "paired_bootstrap_speedup_vs_v02": {
+          "speedup_mean": 1.1457,
+          "ci90_lo": 1.1134,
+          "ci90_hi": 1.1771
+        }
+      },
+      "v03_upgraded_warm": {
+        "mean_ms_per_seek": 1.9862,
+        "p50_ms_per_seek": 2.028,
+        "p95_ms_per_seek": 2.9768,
+        "range_gets_total": 60,
+        "range_gets_per_seek": 1.0,
+        "bytes_read_total": 765453,
+        "actual_vs_ideal_gop_ratio": 1.0,
+        "cache_stats": {
+          "header_hits": 0,
+          "header_misses": 4,
+          "header_entries": 4,
+          "header_bytes": 10496,
+          "channels_hits": 0,
+          "channels_misses": 4,
+          "channels_entries": 4,
+          "channels_bytes": 2824,
+          "video_hits": 60,
+          "video_misses": 4,
+          "video_entries": 4,
+          "video_bytes": 25088
+        }
+      },
+      "ideal_gop_bytes_total": 765453,
+      "paired_bootstrap_speedup": {
+        "speedup_mean": 1.1498,
+        "ci90_lo": 1.1331,
+        "ci90_hi": 1.1691
+      }
+    }
+  },
+  "go_wpack_video_seek": {
+    "runs": 5,
+    "v02_baseline": {
+      "median_ns_per_op": 9763.0,
+      "bytes_per_op": 19580,
+      "allocs_per_op": 71
+    },
+    "v03_cached": {
+      "median_ns_per_op": 1323.0,
+      "bytes_per_op": 8020,
+      "allocs_per_op": 3
+    },
+    "speedup_median": 7.3794,
+    "alloc_reduction_ratio": 23.6667
+  },
+  "qa_calibration_and_workers": {
+    "corpus_kind": "synthetic_contact_teleop_stress",
+    "corpus_episodes": 32,
+    "clean_teleop_episodes": 24,
+    "injected_fault_episodes": 8,
+    "video_spec": "h264 224x224 120f gop=15",
+    "calibration": {
+      "strict_v02": {
+        "clean_false_quarantines": 24,
+        "clean_false_quarantine_rate": 1.0,
+        "real_fault_recall": "8/8"
+      },
+      "robotics_teleop_v03": {
+        "clean_false_quarantines": 0,
+        "clean_false_quarantine_rate": 0.0,
+        "real_fault_recall": "8/8"
+      }
+    },
+    "parallel_throughput": {
+      "rounds": 3,
+      "workers_1_auto_decoder_threads_median_sec": 0.5282,
+      "workers_1_tc1_median_sec": 0.6686,
+      "workers_4_tc1_median_sec": 0.3064,
+      "workers_8_tc1_median_sec": 0.3046,
+      "speedup_w4_vs_w1_tc1": 2.1823,
+      "speedup_w8_vs_w1_tc1": 2.1946,
+      "speedup_w8_vs_w1_auto": 1.7338,
+      "bit_identical_json": true
+    }
+  }
+}

@@ -829,12 +829,24 @@ def test_lerobot_all_13_dtypes_fps_and_video_mode(tmp_path: Path):
         cache_max_mb=16.0,
     )
     assert len(reader_raw) == total_T
+    def _as_np(val: Any) -> np.ndarray:
+        # Handle torch.bfloat16 cleanly when PyTorch is installed (NumPy cannot
+        # convert torch.bfloat16 directly without viewing the 16-bit payload).
+        if hasattr(val, "dtype") and str(val.dtype) == "torch.bfloat16":
+            import torch as _torch
+
+            u16 = val.detach().cpu().contiguous().view(_torch.uint16).numpy()
+            if ml_dtypes is not None:
+                return u16.view(ml_dtypes.bfloat16)
+            return u16
+        return np.asarray(val)
+
     for idx in (0, 5, 11, 12, 21):
         item = reader_raw.get_item(idx)
         src = frames[idx]
-        assert np.array_equal(np.asarray(item["observation.image"]), src["observation.image"])
-        assert np.array_equal(np.asarray(item["observation.depth"]), src["observation.depth"])
-        assert np.asarray(item["observation.depth"]).dtype == np.uint16
+        assert np.array_equal(_as_np(item["observation.image"]), src["observation.image"])
+        assert np.array_equal(_as_np(item["observation.depth"]), src["observation.depth"])
+        assert _as_np(item["observation.depth"]).dtype == np.uint16
         for k in (
             "observation.f64",
             "observation.f32",
@@ -849,7 +861,7 @@ def test_lerobot_all_13_dtypes_fps_and_video_mode(tmp_path: Path):
             "observation.u8",
             "observation.flag",
         ):
-            assert np.array_equal(np.asarray(item[k]), src[k]), (idx, k)
+            assert np.array_equal(_as_np(item[k]), src[k]), (idx, k)
         assert item["task"] == "Pick depth object"
         assert "action_is_pad" in item
 

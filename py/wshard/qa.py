@@ -37,23 +37,23 @@ The six automated checks are:
 from __future__ import annotations
 
 import argparse
-import hashlib
+from concurrent.futures import ThreadPoolExecutor, FIRST_COMPLETED, wait
+import fnmatch
 import io
 import json
 import math
 import struct
 import sys
+import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields as dataclass_fields
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
 from .types import Channel, DType, Episode, Modality
 from .wshard import (
-    HEADER_SIZE,
-    ROLE_WSHARD,
     _episode_from_blocks,
     _read_blocks,
     _verify_identity_from_blocks,
@@ -103,6 +103,95 @@ _VIDEO_INDEX_RECORD_SIZE = 32
 
 
 # ===========================================================================
+# Named Calibration Profiles (v0.3)
+# ===========================================================================
+
+QA_PROFILES: Dict[str, Dict[str, Any]] = {
+    "strict": {
+        "frozen_mad_eps": 0.5,
+        "warn_frozen_run": 5,
+        "max_frozen_run": 10,
+        "max_frozen_frac": 0.5,
+        "spike_sigma": 10.0,
+        "fail_spike_sigma": 20.0,
+        "max_spike_frac": 0.01,
+        "max_abs_delta": None,
+        "gap_multiplier": 2.5,
+        "max_gaps": 0,
+        "max_jitter_cv": 0.25,
+        "dup_cosine": 0.9995,
+        "dup_l1": 1e-3,
+        "fail_on_near_dup": False,
+        "video_stride": 1,
+        "exempt_spike_patterns": (),
+        "unwrap_angle_patterns": (),
+        "channel_spike_overrides": {},
+        "auto_skip_discrete_dims": False,
+    },
+    # Calibrated on DROID (100 ep) and XVLA-Soft-Fold (500 ep) real hardware corpora:
+    # avoids false quarantines on contact forces/torques, binary grippers ({0, 1}),
+    # wrapping Euler angles (±π), and isolated single-tick camera drops, while
+    # preserving 100% fail-closed detection on integrity, NaN/Inf, frozen cameras,
+    # non-monotonic timestamps, and catastrophic kinematic spikes.
+    "robotics_teleop": {
+        "frozen_mad_eps": 0.5,
+        "warn_frozen_run": 5,
+        "max_frozen_run": 10,
+        "max_frozen_frac": 0.5,
+        "spike_sigma": 25.0,
+        "fail_spike_sigma": 60.0,
+        "max_spike_frac": 0.01,
+        "max_abs_delta": None,
+        "gap_multiplier": 3.0,
+        "max_gaps": 2,
+        "max_jitter_cv": 0.35,
+        "dup_cosine": 0.9995,
+        "dup_l1": 1e-3,
+        "fail_on_near_dup": False,
+        "video_stride": 1,
+        "exempt_spike_patterns": (
+            "*effort*",
+            "*torque*",
+            "*force*",
+            "*wrench*",
+        ),
+        "unwrap_angle_patterns": (
+            "*rpy*",
+            "*euler*",
+            "*yaw*",
+            "*pitch*",
+            "*roll*",
+        ),
+        "channel_spike_overrides": {},
+        "auto_skip_discrete_dims": True,
+    },
+    # Calibrated on Shofo TikTok internet video corpus (200 ep): faster stride-2
+    # frozen-frame scanning and single-dropped-frame VFR tolerance.
+    "web_video": {
+        "frozen_mad_eps": 0.5,
+        "warn_frozen_run": 5,
+        "max_frozen_run": 10,
+        "max_frozen_frac": 0.5,
+        "spike_sigma": 25.0,
+        "fail_spike_sigma": 60.0,
+        "max_spike_frac": 0.01,
+        "max_abs_delta": None,
+        "gap_multiplier": 3.0,
+        "max_gaps": 1,
+        "max_jitter_cv": 0.35,
+        "dup_cosine": 0.9995,
+        "dup_l1": 1e-3,
+        "fail_on_near_dup": False,
+        "video_stride": 2,
+        "exempt_spike_patterns": (),
+        "unwrap_angle_patterns": (),
+        "channel_spike_overrides": {},
+        "auto_skip_discrete_dims": True,
+    },
+}
+
+
+# ===========================================================================
 # Dataclasses & Configuration
 # ===========================================================================
 
@@ -136,6 +225,35 @@ class QAConfig:
     # Video frame sampling stride
     video_stride: int = 1
 
+    # v0.3 modality-aware calibration extensions (all off under default "strict")
+    profile: str = "strict"
+    exempt_spike_patterns: Tuple[str, ...] = ()
+    unwrap_angle_patterns: Tuple[str, ...] = ()
+    channel_spike_overrides: Dict[str, Tuple[float, float]] = field(default_factory=dict)
+    auto_skip_discrete_dims: bool = False
+
+    @classmethod
+    def from_profile(cls, name: str, **overrides: Any) -> "QAConfig":
+        """Construct a validated ``QAConfig`` from a named profile plus overrides."""
+        if not isinstance(name, str) or name not in QA_PROFILES:
+            raise ValueError(
+                f"Unknown QA profile {name!r}; expected one of {sorted(QA_PROFILES)}"
+            )
+        valid_fields = {f.name for f in dataclass_fields(cls)} - {"profile"}
+        unknown = sorted(set(overrides) - valid_fields)
+        if unknown:
+            raise ValueError(f"Unknown QAConfig override(s): {unknown}")
+        params = dict(QA_PROFILES[name])
+        params["channel_spike_overrides"] = dict(params.get("channel_spike_overrides", {}))
+        params.update(overrides)
+        if isinstance(params.get("exempt_spike_patterns"), list):
+            params["exempt_spike_patterns"] = tuple(params["exempt_spike_patterns"])
+        if isinstance(params.get("unwrap_angle_patterns"), list):
+            params["unwrap_angle_patterns"] = tuple(params["unwrap_angle_patterns"])
+        cfg = cls(profile=name, **params)
+        cfg.validate()
+        return cfg
+
     def validate(self) -> None:
         """Validate configuration parameters; raise ValueError on invalid inputs."""
         if self.frozen_mad_eps < 0.0 or not math.isfinite(self.frozen_mad_eps):
@@ -168,10 +286,29 @@ class QAConfig:
             raise ValueError(f"dup_l1 must be finite and >= 0, got {self.dup_l1}")
         if self.video_stride < 1:
             raise ValueError(f"video_stride must be >= 1, got {self.video_stride}")
+        if not isinstance(self.profile, str) or not self.profile:
+            raise ValueError(f"profile must be a non-empty string, got {self.profile!r}")
+        for pat in self.exempt_spike_patterns:
+            if not isinstance(pat, str) or not pat:
+                raise ValueError(f"exempt_spike_patterns entries must be non-empty strings, got {pat!r}")
+        for pat in self.unwrap_angle_patterns:
+            if not isinstance(pat, str) or not pat:
+                raise ValueError(f"unwrap_angle_patterns entries must be non-empty strings, got {pat!r}")
+        for ch_key, pair in self.channel_spike_overrides.items():
+            if not isinstance(pair, (tuple, list)) or len(pair) != 2:
+                raise ValueError(
+                    f"channel_spike_overrides[{ch_key!r}] must be (warn_sigma, fail_sigma), got {pair!r}"
+                )
+            w_s, f_s = float(pair[0]), float(pair[1])
+            if w_s <= 0.0 or not math.isfinite(w_s) or f_s <= 0.0 or not math.isfinite(f_s):
+                raise ValueError(
+                    f"channel_spike_overrides[{ch_key!r}] thresholds must be finite and > 0, got {pair!r}"
+                )
 
     def to_dict(self) -> Dict[str, Any]:
         """Serialize thresholds dictionary for ``wshard.qa.v1``."""
-        return {
+        d: Dict[str, Any] = {
+            "profile": self.profile,
             "frozen_mad_eps": self.frozen_mad_eps,
             "warn_frozen_run": self.warn_frozen_run,
             "max_frozen_run": self.max_frozen_run,
@@ -187,7 +324,18 @@ class QAConfig:
             "dup_l1": self.dup_l1,
             "fail_on_near_dup": self.fail_on_near_dup,
             "video_stride": self.video_stride,
+            "auto_skip_discrete_dims": self.auto_skip_discrete_dims,
         }
+        if self.exempt_spike_patterns:
+            d["exempt_spike_patterns"] = list(self.exempt_spike_patterns)
+        if self.unwrap_angle_patterns:
+            d["unwrap_angle_patterns"] = list(self.unwrap_angle_patterns)
+        if self.channel_spike_overrides:
+            d["channel_spike_overrides"] = {
+                k: [float(v[0]), float(v[1])]
+                for k, v in sorted(self.channel_spike_overrides.items())
+            }
+        return d
 
 
 @dataclass
@@ -398,52 +546,51 @@ def _max_consecutive_true(mask: np.ndarray) -> int:
     return int(np.max(ends - starts))
 
 
-def _max_8x8_patch_mad(diff_i16: np.ndarray) -> np.ndarray:
-    """Compute per-transition maximum 8x8 spatial patch MAD over diff_i16[K, H, W, C].
+def _max_8x8_patch_mad(diff_u8: np.ndarray) -> float:
+    """Compute maximum 8x8 spatial patch MAD for a single diff frame [H, W, C].
 
     Covers the entire [H, W] frame (including bottom-8 and right-8 strips when H or W
-    is not an exact multiple of 8) in vectorized integer arithmetic.
+    is not an exact multiple of 8) in exact uint8 -> int32 arithmetic without
+    allocating full-video temporary arrays.
     """
-    k_len, height, width, channels = diff_i16.shape
+    height, width, channels = diff_u8.shape
     bh = height // 8
     bw = width // 8
     denom = float(64 * channels)
 
-    core = (
-        diff_i16[:, : bh * 8, : bw * 8, :]
-        .reshape(k_len, bh, 8, bw, 8, channels)
-        .sum(axis=(2, 4, 5), dtype=np.int32)
-        .max(axis=(1, 2))
+    max_sum = int(
+        diff_u8[: bh * 8, : bw * 8, :]
+        .reshape(bh, 8, bw, 8, channels)
+        .sum(axis=(1, 3, 4), dtype=np.int32)
+        .max()
     )
-    max_sum = core
 
     if height % 8 != 0:
-        bot = (
-            diff_i16[:, -8:, : bw * 8, :]
-            .reshape(k_len, 1, 8, bw, 8, channels)
-            .sum(axis=(2, 4, 5), dtype=np.int32)
-            .max(axis=(1, 2))
+        bot = int(
+            diff_u8[-8:, : bw * 8, :]
+            .reshape(1, 8, bw, 8, channels)
+            .sum(axis=(1, 3, 4), dtype=np.int32)
+            .max()
         )
-        max_sum = np.maximum(max_sum, bot)
+        if bot > max_sum:
+            max_sum = bot
 
     if width % 8 != 0:
-        right = (
-            diff_i16[:, : bh * 8, -8:, :]
-            .reshape(k_len, bh, 8, 1, 8, channels)
-            .sum(axis=(2, 4, 5), dtype=np.int32)
-            .max(axis=(1, 2))
+        right = int(
+            diff_u8[: bh * 8, -8:, :]
+            .reshape(bh, 8, 1, 8, channels)
+            .sum(axis=(1, 3, 4), dtype=np.int32)
+            .max()
         )
-        max_sum = np.maximum(max_sum, right)
+        if right > max_sum:
+            max_sum = right
 
     if height % 8 != 0 and width % 8 != 0:
-        corner = (
-            diff_i16[:, -8:, -8:, :]
-            .reshape(k_len, 64 * channels)
-            .sum(axis=1, dtype=np.int32)
-        )
-        max_sum = np.maximum(max_sum, corner)
+        corner = int(diff_u8[-8:, -8:, :].sum(dtype=np.int32))
+        if corner > max_sum:
+            max_sum = corner
 
-    return max_sum.astype(np.float64) / denom
+    return float(max_sum) / denom
 
 
 def _extract_fallback_episode_id(raw_bytes: bytes, fallback_stem: str) -> str:
@@ -532,6 +679,9 @@ def _check_nan_inf(ep: Episode) -> CheckResult:
     return CheckResult(status="PASS", metrics=metrics)
 
 
+_QA_TLS = threading.local()
+
+
 def _extract_visual_frames(
     ch: Channel,
     video_stride: int,
@@ -551,7 +701,14 @@ def _extract_visual_frames(
             from .video import decode_video_frames  # Optional v0.2 video module
         except ImportError:
             return None
-        frames = decode_video_frames(ch, indices=indices)
+        dec_threads = getattr(_QA_TLS, "decoder_threads", None)
+        if dec_threads is not None:
+            try:
+                frames = decode_video_frames(ch, indices=indices, decoder_threads=dec_threads)
+            except TypeError:
+                frames = decode_video_frames(ch, indices=indices)
+        else:
+            frames = decode_video_frames(ch, indices=indices)
         if frames is None or frames.ndim != 4 or len(frames) < 2:
             return None
         return np.asarray(frames, dtype=np.uint8)
@@ -585,6 +742,15 @@ def _extract_visual_frames(
             frames = np.transpose(frames, (0, 2, 3, 1))
 
     if frames.dtype != np.uint8:
+        if np.issubdtype(frames.dtype, np.floating):
+            finite = frames[np.isfinite(frames)]
+            if finite.size > 0:
+                f_min = float(np.min(finite))
+                f_max = float(np.max(finite))
+                if f_max <= 1.0 + 1e-3 and f_min >= -1e-3:
+                    frames = np.round(frames * 255.0)
+                elif f_max <= 1.0 + 1e-3 and f_min >= -1.0 - 1e-3:
+                    frames = np.round((frames + 1.0) * 127.5)
         frames = np.clip(frames, 0, 255).astype(np.uint8)
     return frames
 
@@ -618,21 +784,33 @@ def _check_frozen_frames(ep: Episode, config: QAConfig) -> CheckResult:
             n_total = int(ch.data.shape[0]) if ch.data is not None and ch.data.ndim >= 1 else frames.shape[0]
         eff_stride = min(stride, max(1, n_total - 1))
 
-        _, height, width, channels = frames.shape
-        diff_i16 = np.abs(frames[1:].astype(np.int16) - frames[:-1].astype(np.int16))
-        mads = diff_i16.sum(axis=(1, 2, 3), dtype=np.int64) / float(
-            height * width * channels
-        )
+        n_frames, height, width, channels = frames.shape
+        n_trans = n_frames - 1
+        frame_denom = float(height * width * channels)
+        eps = float(config.frozen_mad_eps)
+        use_patch_guard = eps > 0.0 and height >= 8 and width >= 8
+        patch_thresh = 4.0 * eps
 
-        if config.frozen_mad_eps <= 0.0:
-            frozen_mask = mads <= 0.0
-        elif height >= 8 and width >= 8:
-            patch_mads = _max_8x8_patch_mad(diff_i16)
-            frozen_mask = (mads < config.frozen_mad_eps) & (
-                patch_mads < (4.0 * config.frozen_mad_eps)
-            )
-        else:
-            frozen_mask = mads < config.frozen_mad_eps
+        # Pairwise L2-cache exact uint8 |a - b| = max(a, b) - min(a, b):
+        # avoids allocating 4x [T, H, W, C] int16 arrays (hundreds of MB per worker)
+        # and only evaluates the 8x8 spatial patch guard on candidate frozen pairs.
+        hi_buf = np.empty((height, width, channels), dtype=np.uint8)
+        lo_buf = np.empty((height, width, channels), dtype=np.uint8)
+        frozen_mask = np.zeros(n_trans, dtype=np.bool_)
+
+        for idx in range(n_trans):
+            a = frames[idx]
+            b = frames[idx + 1]
+            np.maximum(a, b, out=hi_buf)
+            np.minimum(a, b, out=lo_buf)
+            np.subtract(hi_buf, lo_buf, out=hi_buf)
+            mad = int(hi_buf.sum(dtype=np.int64)) / frame_denom
+            if eps <= 0.0:
+                if mad <= 0.0:
+                    frozen_mask[idx] = True
+            elif mad < eps:
+                if not use_patch_guard or _max_8x8_patch_mad(hi_buf) < patch_thresh:
+                    frozen_mask[idx] = True
 
         ch_run = _max_consecutive_true(frozen_mask) * eff_stride
         ch_frac = float(np.mean(frozen_mask)) if frozen_mask.size > 0 else 0.0
@@ -700,6 +878,83 @@ def _iter_continuous_kinematic_channels(ep: Episode) -> List[Tuple[str, Channel,
     return selected
 
 
+def _matches_channel_pattern(full_name: str, patterns: Tuple[str, ...]) -> bool:
+    if not patterns:
+        return False
+    low_full = full_name.lower()
+    short = low_full.split("/", 1)[1] if "/" in low_full else low_full
+    for pat in patterns:
+        lp = pat.lower()
+        if fnmatch.fnmatchcase(low_full, lp) or fnmatch.fnmatchcase(short, lp):
+            return True
+    return False
+
+
+def _looks_like_unit_quaternion(arr: np.ndarray) -> bool:
+    """Return True if a 4-D channel has row L2 norms clustered around 1.0."""
+    if arr.ndim != 2 or arr.shape[1] != 4:
+        return False
+    finite_rows = np.all(np.isfinite(arr), axis=1)
+    if not np.any(finite_rows):
+        return False
+    norms = np.linalg.norm(arr[finite_rows], axis=1)
+    med_norm = float(np.median(norms))
+    return 0.95 <= med_norm <= 1.05 and float(np.max(np.abs(norms - 1.0))) < 0.25
+
+
+def _unwrap_single_turn_radian_diffs(arr: np.ndarray, dv: np.ndarray) -> np.ndarray:
+    """Apply safe single-turn 2π unwrapping ONLY on bounded radian-range dimensions.
+
+    Never applies blind modulo-2π to unbounded jumps (catastrophic telemetry
+    glitches or deg-vs-rad bugs like 0 -> 180 remain unmasked) and excludes
+    4-D unit quaternions.
+    """
+    if _looks_like_unit_quaternion(arr):
+        return dv
+    two_pi = 2.0 * math.pi
+    out = dv.copy()
+    for d in range(arr.shape[1]):
+        col = arr[:, d]
+        fin = col[np.isfinite(col)]
+        if fin.size == 0:
+            continue
+        max_abs = float(np.max(np.abs(fin)))
+        # Gate: must look like radians in [-2π, 2π] exceeding normalized [-1, 1] range
+        if max_abs <= 1.6 or max_abs > two_pi + 0.1:
+            continue
+        col_dv = out[:, d]
+        abs_col_dv = np.abs(col_dv)
+        wrap_mask = (abs_col_dv > math.pi) & (abs_col_dv < 3.0 * math.pi)
+        if np.any(wrap_mask):
+            out[:, d] = np.where(
+                wrap_mask,
+                col_dv - np.sign(col_dv) * two_pi,
+                col_dv,
+            )
+    return out
+
+
+def _detect_unit_discrete_dims(arr: np.ndarray) -> np.ndarray:
+    """Return bool mask[D] of dims taking 2..3 discrete values within [-1, +1].
+
+    Matches binary/tristate actuators ({0, 1}, {-1, 0, 1}) while NEVER masking
+    broken encoders jumping to huge fault values (e.g. {0.0, 1000.0}).
+    """
+    D = arr.shape[1]
+    mask = np.zeros(D, dtype=np.bool_)
+    for d in range(D):
+        col = arr[:, d]
+        fin = col[np.isfinite(col)]
+        if fin.size < 4:
+            continue
+        if float(np.max(np.abs(fin))) > 1.0 + 1e-6:
+            continue
+        uniq = np.unique(fin)
+        if 2 <= uniq.size <= 3:
+            mask[d] = True
+    return mask
+
+
 def _check_velocity_spikes(ep: Episode, config: QAConfig) -> CheckResult:
     """Check 4: Robust per-dimension velocity spike z-score across action/* & signal/*."""
     max_z = 0.0
@@ -707,11 +962,24 @@ def _check_velocity_spikes(ep: Episode, config: QAConfig) -> CheckResult:
     max_spike_frac = 0.0
     max_abs_dv = 0.0
     worst_channel = ""
+    any_fail_z = False
+    any_warn_z = False
+    exempted_channels = 0
+    skipped_discrete_dims = 0
 
     for full_name, _ch, arr in _iter_continuous_kinematic_channels(ep):
         if arr.shape[0] < 4:
             continue
-        dv = np.diff(arr, axis=0)
+        short_name = full_name.split("/", 1)[1] if "/" in full_name else full_name
+
+        if _looks_like_unit_quaternion(arr):
+            # Align consecutive canonical unit quaternions (q ≡ -q hemisphere flips)
+            # so smooth rotations crossing w == 0 do not produce fake |dv| ≈ 2 spikes.
+            dots = np.sum(arr[1:] * arr[:-1], axis=1)
+            q_next = np.where(dots[:, None] < 0.0, -arr[1:], arr[1:])
+            dv = q_next - arr[:-1]
+        else:
+            dv = np.diff(arr, axis=0)
         # Exclude non-finite transitions (caught independently by Check 2 nan_inf)
         finite_rows = np.all(np.isfinite(dv), axis=1)
         if not np.all(finite_rows):
@@ -719,7 +987,50 @@ def _check_velocity_spikes(ep: Episode, config: QAConfig) -> CheckResult:
         if dv.shape[0] < 3:
             continue
 
+        # Explicit max_abs_delta ALWAYS checks raw physical jumps BEFORE any
+        # Euler 2π unwrapping or channel exemptions.
+        raw_abs_dv = np.abs(dv)
+        ch_abs_max_raw = float(np.max(raw_abs_dv)) if raw_abs_dv.size > 0 else 0.0
+        if config.max_abs_delta is not None and ch_abs_max_raw > max_abs_dv:
+            max_abs_dv = ch_abs_max_raw
+            if ch_abs_max_raw > config.max_abs_delta:
+                worst_channel = full_name
+
+        if _matches_channel_pattern(full_name, config.exempt_spike_patterns):
+            exempted_channels += 1
+            if config.max_abs_delta is not None:
+                abs_mask = raw_abs_dv > config.max_abs_delta
+                spike_count += int(np.sum(abs_mask))
+                ch_frac = float(np.mean(abs_mask)) if abs_mask.size > 0 else 0.0
+                if ch_frac > max_spike_frac:
+                    max_spike_frac = ch_frac
+            continue
+
+        if _matches_channel_pattern(full_name, config.unwrap_angle_patterns):
+            dv = _unwrap_single_turn_radian_diffs(arr, dv)
+
         abs_dv = np.abs(dv)
+
+        # Optional per-dimension filter for unit-range discrete actuators ({0, 1}, {-1, 0, 1})
+        if config.auto_skip_discrete_dims:
+            discrete_mask = _detect_unit_discrete_dims(arr)
+            if np.any(discrete_mask):
+                skipped_discrete_dims += int(np.sum(discrete_mask))
+                if config.max_abs_delta is not None:
+                    disc_abs_mask = raw_abs_dv[:, discrete_mask] > config.max_abs_delta
+                    spike_count += int(np.sum(disc_abs_mask))
+                keep = ~discrete_mask
+                if not np.any(keep):
+                    continue
+                abs_dv = abs_dv[:, keep]
+
+        # Resolve per-channel or global sigma thresholds
+        override = config.channel_spike_overrides.get(
+            full_name, config.channel_spike_overrides.get(short_name)
+        )
+        ch_warn_sigma = float(override[0]) if override is not None else config.spike_sigma
+        ch_fail_sigma = float(override[1]) if override is not None else config.fail_spike_sigma
+
         n_steps = abs_dv.shape[0]
         med = np.median(abs_dv, axis=0)
         mad_sigma = 1.4826 * np.median(np.abs(abs_dv - med), axis=0)
@@ -741,7 +1052,7 @@ def _check_velocity_spikes(ep: Episode, config: QAConfig) -> CheckResult:
         active = abs_dv > 1e-3
         z_eff = np.where(active, z, 0.0)
 
-        spike_mask = (z > config.spike_sigma) & active
+        spike_mask = (z > ch_warn_sigma) & active
         if config.max_abs_delta is not None:
             spike_mask = spike_mask | (abs_dv > config.max_abs_delta)
 
@@ -749,6 +1060,11 @@ def _check_velocity_spikes(ep: Episode, config: QAConfig) -> CheckResult:
         ch_spikes = int(np.sum(spike_mask))
         ch_frac = float(np.mean(spike_mask)) if spike_mask.size > 0 else 0.0
         ch_abs_max = float(np.max(abs_dv)) if abs_dv.size > 0 else 0.0
+
+        if ch_max_z > ch_fail_sigma:
+            any_fail_z = True
+        if ch_max_z > ch_warn_sigma:
+            any_warn_z = True
 
         if ch_max_z > max_z:
             max_z = ch_max_z
@@ -770,12 +1086,16 @@ def _check_velocity_spikes(ep: Episode, config: QAConfig) -> CheckResult:
     }
     if config.max_abs_delta is not None or max_abs_dv > 0.0:
         metrics["max_abs_delta"] = round(float(max_abs_dv), 6)
+    if exempted_channels > 0:
+        metrics["exempted_channels"] = int(exempted_channels)
+    if skipped_discrete_dims > 0:
+        metrics["skipped_discrete_dims"] = int(skipped_discrete_dims)
 
     exceeded_abs = (
         config.max_abs_delta is not None and max_abs_dv > config.max_abs_delta
     )
     if (
-        max_z > config.fail_spike_sigma
+        any_fail_z
         or max_spike_frac > config.max_spike_frac
         or exceeded_abs
     ):
@@ -787,7 +1107,7 @@ def _check_velocity_spikes(ep: Episode, config: QAConfig) -> CheckResult:
                 f"max_z={max_z:.2f}, spike_frac={max_spike_frac:.4f}"
             ),
         )
-    if max_z > config.spike_sigma or spike_count > 0:
+    if any_warn_z or spike_count > 0:
         return CheckResult(
             status="WARN",
             metrics=metrics,
@@ -1410,11 +1730,143 @@ def _scan_wpack_reader(
     return reports, embeddings
 
 
+# ===========================================================================
+# Thread-Safe Parallel QA Worker Pool (v0.3)
+# ===========================================================================
+# All heavy per-episode QA kernels (SHA-256, CRC32C, ZSTD/LZ4, PyAV/FFmpeg
+# decode, NumPy MAD/diff) release the Python GIL in C. Using ThreadPoolExecutor
+# avoids POSIX fork deadlocks, spawn startup latency, <stdin>/notebook crashes,
+# and memory duplication while preserving 100% deterministic task_index order.
+
+
+def _run_parallel_tasks(
+    task_fns: Sequence[
+        Callable[
+            [],
+            Tuple[
+                EpisodeQAReport,
+                Optional[Tuple[Tuple[Tuple[str, int], ...], int, np.ndarray]],
+            ],
+        ]
+    ],
+    workers: int,
+) -> Tuple[
+    List[EpisodeQAReport],
+    List[Optional[Tuple[Tuple[Tuple[str, int], ...], int, np.ndarray]]],
+]:
+    """Execute per-episode QA callables across bounded threads in deterministic order."""
+    n = len(task_fns)
+    max_workers = min(workers, n)
+    max_in_flight = max(2, 2 * max_workers)
+    ordered_reports: List[Optional[EpisodeQAReport]] = [None] * n
+    ordered_embs: List[Optional[Tuple[Tuple[Tuple[str, int], ...], int, np.ndarray]]] = [None] * n
+
+    def _run_indexed(idx: int) -> Tuple[
+        int,
+        EpisodeQAReport,
+        Optional[Tuple[Tuple[Tuple[str, int], ...], int, np.ndarray]],
+    ]:
+        # Pin 1 decoder thread per worker thread so W workers never oversubscribe CPU cores.
+        prev_dt = getattr(_QA_TLS, "decoder_threads", None)
+        _QA_TLS.decoder_threads = 1
+        try:
+            rep, emb = task_fns[idx]()
+            return idx, rep, emb
+        finally:
+            _QA_TLS.decoder_threads = prev_dt
+
+    try:
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            in_flight: set = set()
+            next_idx = 0
+
+            while next_idx < n or in_flight:
+                while next_idx < n and len(in_flight) < max_in_flight:
+                    in_flight.add(pool.submit(_run_indexed, next_idx))
+                    next_idx += 1
+
+                done, in_flight = wait(in_flight, return_when=FIRST_COMPLETED)
+                for fut in done:
+                    t_idx, rep, emb = fut.result()
+                    ordered_reports[t_idx] = rep
+                    ordered_embs[t_idx] = emb
+    finally:
+        # Release any thread-local decoder contexts allocated on pooled threads.
+        try:
+            from .video import clear_video_decoder_pool
+
+            clear_video_decoder_pool()
+        except Exception:
+            pass
+
+    return [r for r in ordered_reports if r is not None], ordered_embs
+
+
+def _eval_wpack_episode_from_reader(
+    reader: Any,
+    label_prefix: str,
+    ep_id: str,
+    config: QAConfig,
+) -> Tuple[
+    EpisodeQAReport,
+    Optional[Tuple[Tuple[Tuple[str, int], ...], int, np.ndarray]],
+]:
+    display_path = f"{label_prefix}::{ep_id}"
+    expected_id: Optional[str] = None
+    if callable(getattr(reader, "get_entry", None)):
+        try:
+            entry = reader.get_entry(ep_id)
+            rec_id = getattr(entry, "identity", "")
+            if isinstance(rec_id, str) and len(rec_id) == 64:
+                expected_id = rec_id
+        except Exception:
+            expected_id = None
+
+    try:
+        raw_bytes = reader.read_raw_wshard(ep_id)
+    except Exception as exc:
+        rep = EpisodeQAReport(
+            path=display_path,
+            episode_id=ep_id,
+            identity="",
+            status="FAIL",
+            checks={
+                "integrity": CheckResult(
+                    status="FAIL",
+                    metrics={"verified": False},
+                    message=str(exc),
+                ),
+                "nan_inf": CheckResult(status="PASS", metrics={"nan_count": 0, "inf_count": 0}),
+                "frozen_frames": CheckResult(
+                    status="PASS", metrics={"max_frozen_run": 0, "frozen_frac": 0.0}
+                ),
+                "velocity_spikes": CheckResult(
+                    status="PASS", metrics={"max_z": 0.0, "spike_count": 0, "spike_frac": 0.0}
+                ),
+                "timestamps": CheckResult(
+                    status="PASS",
+                    metrics={"neg_dt": 0, "zero_dt": 0, "gaps": 0, "jitter_cv": 0.0},
+                ),
+            },
+        )
+        rep.recompute_status()
+        return rep, None
+
+    return _inspect_raw_wshard_bytes(
+        display_path=display_path,
+        fallback_stem=ep_id,
+        raw_bytes=raw_bytes,
+        config=config,
+        expected_identity=expected_id,
+    )
+
+
 def run_qa(
     target: Union[str, Path, Sequence[Union[str, Path]], Any],
     config: Optional[QAConfig] = None,
     *,
     recursive: bool = False,
+    workers: int = 1,
 ) -> QAReport:
     """Run all 6 automated data-hygiene checks over a file, directory, list, or ``.wpack``.
 
@@ -1423,11 +1875,15 @@ def run_qa(
             bundle path, sequence of ``.wshard`` paths, or duck-typed ``WPackReader``.
         config: Optional ``QAConfig`` (uses §5.1 calibrated defaults when None).
         recursive: Recurse into subdirectories when ``target`` is a directory.
+        workers: Number of parallel worker threads (default ``1``; all heavy C
+            kernels release the GIL and output order is 100% deterministic).
 
     Returns:
         ``QAReport`` with per-episode ``CheckResult`` entries, summary counts, and
         corpus-wide duplicate analysis.
     """
+    if not isinstance(workers, int) or isinstance(workers, bool) or workers < 1:
+        raise ValueError(f"workers must be an int >= 1, got {workers!r}")
     cfg = config if config is not None else QAConfig()
     cfg.validate()
     t0 = time.perf_counter()
@@ -1435,14 +1891,39 @@ def run_qa(
     ep_reports: List[EpisodeQAReport] = []
     embeddings: List[Optional[Tuple[Tuple[Tuple[str, int], ...], int, np.ndarray]]] = []
 
+    def _make_file_task(fpath: Path):
+        def _task():
+            raw_bytes = fpath.read_bytes()
+            return _inspect_raw_wshard_bytes(
+                display_path=str(fpath),
+                fallback_stem=fpath.stem,
+                raw_bytes=raw_bytes,
+                config=cfg,
+                source_path_for_verify=fpath,
+            )
+
+        return _task
+
     # Case 1: Already-instantiated duck-typed WPackReader
     if callable(getattr(target, "episode_ids", None)) and (
         callable(getattr(target, "read_raw_wshard", None))
         or callable(getattr(target, "load_episode", None))
     ):
-        ep_reports, embeddings = _scan_wpack_reader(target, "<wpack>", cfg)
+        ep_ids = sorted(target.episode_ids())
+        if (
+            workers > 1
+            and len(ep_ids) > 1
+            and callable(getattr(target, "read_raw_wshard", None))
+        ):
+            tasks = [
+                (lambda eid=ep_id: _eval_wpack_episode_from_reader(target, "<wpack>", eid, cfg))
+                for ep_id in ep_ids
+            ]
+            ep_reports, embeddings = _run_parallel_tasks(tasks, workers)
+        else:
+            ep_reports, embeddings = _scan_wpack_reader(target, "<wpack>", cfg)
     elif isinstance(target, (str, Path)):
-        path = Path(target)
+        path = Path(target).expanduser()
         if not path.exists():
             raise FileNotFoundError(f"QA target not found: {path}")
 
@@ -1451,17 +1932,15 @@ def run_qa(
             files = sorted((p for p in pattern_iter if p.is_file()), key=lambda p: str(p))
             if not files:
                 raise ValueError(f"No .wshard files found in directory: {path}")
-            for fpath in files:
-                raw_bytes = fpath.read_bytes()
-                rep, emb = _inspect_raw_wshard_bytes(
-                    display_path=str(fpath),
-                    fallback_stem=fpath.stem,
-                    raw_bytes=raw_bytes,
-                    config=cfg,
-                    source_path_for_verify=fpath,
+            if workers > 1 and len(files) > 1:
+                ep_reports, embeddings = _run_parallel_tasks(
+                    [_make_file_task(fp) for fp in files], workers
                 )
-                ep_reports.append(rep)
-                embeddings.append(emb)
+            else:
+                for fpath in files:
+                    rep, emb = _make_file_task(fpath)()
+                    ep_reports.append(rep)
+                    embeddings.append(emb)
         elif _is_wpack_file(path):
             try:
                 from .wpack import WPackReader  # type: ignore[import-not-found]
@@ -1469,46 +1948,65 @@ def run_qa(
                 raise ValueError(
                     f"Cannot read .wpack bundle {path}: wshard.wpack is not available"
                 ) from exc
-            reader = WPackReader(path)
             try:
-                ep_reports, embeddings = _scan_wpack_reader(reader, str(path), cfg)
+                reader = WPackReader(path, use_mmap=False, meta_cache_max_entries=0)
+            except TypeError:
+                reader = WPackReader(path)
+            try:
+                ep_ids = sorted(reader.episode_ids())
+                if not ep_ids:
+                    raise ValueError(f"No episodes found in WPack bundle: {path}")
+                if (
+                    workers > 1
+                    and len(ep_ids) > 1
+                    and callable(getattr(reader, "read_raw_wshard", None))
+                ):
+                    label_str = str(path)
+                    tasks = [
+                        (lambda eid=ep_id: _eval_wpack_episode_from_reader(reader, label_str, eid, cfg))
+                        for ep_id in ep_ids
+                    ]
+                    ep_reports, embeddings = _run_parallel_tasks(tasks, workers)
+                else:
+                    ep_reports, embeddings = _scan_wpack_reader(reader, str(path), cfg)
             finally:
                 close_fn = getattr(reader, "close", None)
                 if callable(close_fn):
                     close_fn()
         else:
-            raw_bytes = path.read_bytes()
-            rep, emb = _inspect_raw_wshard_bytes(
-                display_path=str(path),
-                fallback_stem=path.stem,
-                raw_bytes=raw_bytes,
-                config=cfg,
-                source_path_for_verify=path,
-            )
+            rep, emb = _make_file_task(path)()
             ep_reports.append(rep)
             embeddings.append(emb)
     elif isinstance(target, Sequence):
-        paths = sorted((Path(p) for p in target), key=lambda p: str(p))
+        paths = sorted((Path(p).expanduser() for p in target), key=lambda p: str(p))
         if not paths:
             raise ValueError("Empty target sequence provided to run_qa")
         for fpath in paths:
             if not fpath.exists():
                 raise FileNotFoundError(f"QA target not found: {fpath}")
-            raw_bytes = fpath.read_bytes()
-            rep, emb = _inspect_raw_wshard_bytes(
-                display_path=str(fpath),
-                fallback_stem=fpath.stem,
-                raw_bytes=raw_bytes,
-                config=cfg,
-                source_path_for_verify=fpath,
+        if workers > 1 and len(paths) > 1:
+            ep_reports, embeddings = _run_parallel_tasks(
+                [_make_file_task(fp) for fp in paths], workers
             )
-            ep_reports.append(rep)
-            embeddings.append(emb)
+        else:
+            for fpath in paths:
+                rep, emb = _make_file_task(fpath)()
+                ep_reports.append(rep)
+                embeddings.append(emb)
     else:
         raise TypeError(f"Unsupported QA target type: {type(target).__name__}")
 
     # Check 6: Corpus-wide duplicates
     duplicates = _run_duplicates_check(ep_reports, embeddings, cfg)
+
+    # Release any thread-local video decoders left on the calling thread (workers=1)
+    # so subsequent POSIX os.fork() calls never inherit live FFmpeg/libdav1d contexts.
+    try:
+        from .video import clear_video_decoder_pool
+
+        clear_video_decoder_pool()
+    except Exception:
+        pass
 
     # Recompute final per-episode statuses and summary counts
     passed = 0
@@ -1700,38 +2198,59 @@ def _populate_qa_arguments(p: argparse.ArgumentParser) -> None:
         help="Write wshard.quarantine.v1 manifest of failed episodes to this path",
     )
 
-    # Check 3 thresholds
-    p.add_argument("--frozen-mad-eps", type=float, default=0.5, dest="frozen_mad_eps")
-    p.add_argument("--warn-frozen-run", type=int, default=5, dest="warn_frozen_run")
-    p.add_argument("--max-frozen-run", type=int, default=10, dest="max_frozen_run")
-    p.add_argument("--max-frozen-frac", type=float, default=0.5, dest="max_frozen_frac")
+    p.add_argument(
+        "--profile",
+        choices=sorted(QA_PROFILES.keys()),
+        default="strict",
+        dest="profile",
+        help="Named calibration profile (strict [default], robotics_teleop, web_video)",
+    )
+    p.add_argument(
+        "--workers",
+        type=int,
+        default=1,
+        dest="workers",
+        help="Number of parallel worker threads (default: 1; deterministic order)",
+    )
+    p.add_argument(
+        "--allow-quarantine",
+        action="store_true",
+        dest="allow_quarantine",
+        help="Exit 0 even when episodes are quarantined (useful in set -e pipelines after writing --quarantine)",
+    )
+
+    # Check 3 thresholds (default=None so explicit CLI flags override --profile without clobbering it)
+    p.add_argument("--frozen-mad-eps", type=float, default=None, dest="frozen_mad_eps")
+    p.add_argument("--warn-frozen-run", type=int, default=None, dest="warn_frozen_run")
+    p.add_argument("--max-frozen-run", type=int, default=None, dest="max_frozen_run")
+    p.add_argument("--max-frozen-frac", type=float, default=None, dest="max_frozen_frac")
 
     # Check 4 thresholds
-    p.add_argument("--spike-sigma", type=float, default=10.0, dest="spike_sigma")
-    p.add_argument("--fail-spike-sigma", type=float, default=20.0, dest="fail_spike_sigma")
-    p.add_argument("--max-spike-frac", type=float, default=0.01, dest="max_spike_frac")
+    p.add_argument("--spike-sigma", type=float, default=None, dest="spike_sigma")
+    p.add_argument("--fail-spike-sigma", type=float, default=None, dest="fail_spike_sigma")
+    p.add_argument("--max-spike-frac", type=float, default=None, dest="max_spike_frac")
     p.add_argument("--max-abs-delta", type=float, default=None, dest="max_abs_delta")
 
     # Check 5 thresholds
-    p.add_argument("--gap-multiplier", type=float, default=2.5, dest="gap_multiplier")
-    p.add_argument("--max-gaps", type=int, default=0, dest="max_gaps")
-    p.add_argument("--max-jitter-cv", type=float, default=0.25, dest="max_jitter_cv")
+    p.add_argument("--gap-multiplier", type=float, default=None, dest="gap_multiplier")
+    p.add_argument("--max-gaps", type=int, default=None, dest="max_gaps")
+    p.add_argument("--max-jitter-cv", type=float, default=None, dest="max_jitter_cv")
 
     # Check 6 thresholds
-    p.add_argument("--dup-cosine", type=float, default=0.9995, dest="dup_cosine")
-    p.add_argument("--dup-l1", type=float, default=1e-3, dest="dup_l1")
-    p.add_argument("--fail-on-near-dup", action="store_true", dest="fail_on_near_dup")
+    p.add_argument("--dup-cosine", type=float, default=None, dest="dup_cosine")
+    p.add_argument("--dup-l1", type=float, default=None, dest="dup_l1")
+    p.add_argument("--fail-on-near-dup", action="store_true", default=None, dest="fail_on_near_dup")
 
     # Video options
-    p.add_argument("--video-stride", type=int, default=1, dest="video_stride")
+    p.add_argument("--video-stride", type=int, default=None, dest="video_stride")
 
 
 def cmd_qa(args: argparse.Namespace) -> int:
     """CLI handler for ``wshard qa``.
 
     Exit codes:
-      - ``0``: No ``FAIL`` episodes (warnings allowed).
-      - ``1``: ``>= 1`` ``FAIL`` (quarantined) episode.
+      - ``0``: No ``FAIL`` episodes (warnings allowed), or ``--allow-quarantine`` set.
+      - ``1``: ``>= 1`` ``FAIL`` (quarantined) episode (unless ``--allow-quarantine``).
       - ``2``: CLI / I/O usage error.
     """
     target_path = getattr(args, "path", None)
@@ -1739,32 +2258,43 @@ def cmd_qa(args: argparse.Namespace) -> int:
         print("error: missing target path for wshard qa", file=sys.stderr)
         return 2
 
+    profile = getattr(args, "profile", None) or "strict"
+    workers = getattr(args, "workers", 1)
+    if workers is None:
+        workers = 1
+
+    override_specs: Tuple[Tuple[str, Any], ...] = (
+        ("frozen_mad_eps", float),
+        ("warn_frozen_run", int),
+        ("max_frozen_run", int),
+        ("max_frozen_frac", float),
+        ("spike_sigma", float),
+        ("fail_spike_sigma", float),
+        ("max_spike_frac", float),
+        ("max_abs_delta", float),
+        ("gap_multiplier", float),
+        ("max_gaps", int),
+        ("max_jitter_cv", float),
+        ("dup_cosine", float),
+        ("dup_l1", float),
+        ("fail_on_near_dup", bool),
+        ("video_stride", int),
+    )
+
     try:
-        config = QAConfig(
-            frozen_mad_eps=float(getattr(args, "frozen_mad_eps", 0.5)),
-            warn_frozen_run=int(getattr(args, "warn_frozen_run", 5)),
-            max_frozen_run=int(getattr(args, "max_frozen_run", 10)),
-            max_frozen_frac=float(getattr(args, "max_frozen_frac", 0.5)),
-            spike_sigma=float(getattr(args, "spike_sigma", 10.0)),
-            fail_spike_sigma=float(getattr(args, "fail_spike_sigma", 20.0)),
-            max_spike_frac=float(getattr(args, "max_spike_frac", 0.01)),
-            max_abs_delta=getattr(args, "max_abs_delta", None),
-            gap_multiplier=float(getattr(args, "gap_multiplier", 2.5)),
-            max_gaps=int(getattr(args, "max_gaps", 0)),
-            max_jitter_cv=float(getattr(args, "max_jitter_cv", 0.25)),
-            dup_cosine=float(getattr(args, "dup_cosine", 0.9995)),
-            dup_l1=float(getattr(args, "dup_l1", 1e-3)),
-            fail_on_near_dup=bool(getattr(args, "fail_on_near_dup", False)),
-            video_stride=int(getattr(args, "video_stride", 1)),
-        )
-        config.validate()
+        overrides: Dict[str, Any] = {}
+        for attr, caster in override_specs:
+            val = getattr(args, attr, None)
+            if val is not None:
+                overrides[attr] = caster(val)
+        config = QAConfig.from_profile(profile, **overrides)
     except (TypeError, ValueError) as exc:
         print(f"error: invalid QA configuration: {exc}", file=sys.stderr)
         return 2
 
     recursive = bool(getattr(args, "recursive", False))
     try:
-        report = run_qa(target_path, config=config, recursive=recursive)
+        report = run_qa(target_path, config=config, recursive=recursive, workers=int(workers))
     except (FileNotFoundError, ValueError, OSError, TypeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
@@ -1775,15 +2305,15 @@ def cmd_qa(args: argparse.Namespace) -> int:
 
     try:
         if json_out:
-            p_json = Path(json_out)
+            p_json = Path(json_out).expanduser()
             p_json.parent.mkdir(parents=True, exist_ok=True)
             p_json.write_text(format_qa_json(report), encoding="utf-8")
         if md_out:
-            p_md = Path(md_out)
+            p_md = Path(md_out).expanduser()
             p_md.parent.mkdir(parents=True, exist_ok=True)
             p_md.write_text(format_qa_markdown(report), encoding="utf-8")
         if quar_out:
-            p_quar = Path(quar_out)
+            p_quar = Path(quar_out).expanduser()
             p_quar.parent.mkdir(parents=True, exist_ok=True)
             p_quar.write_text(format_quarantine_json(report), encoding="utf-8")
     except OSError as exc:
@@ -1793,10 +2323,12 @@ def cmd_qa(args: argparse.Namespace) -> int:
     s = report.summary
     verdict = "PASS" if s["failed"] == 0 else "FAIL"
     print(
-        f"QA {verdict}  total={s['total']}  passed={s['passed']}  "
+        f"QA {verdict}  profile={config.profile}  total={s['total']}  passed={s['passed']}  "
         f"warned={s['warned']}  failed={s['failed']}  "
         f"quarantined={s['quarantined']}  elapsed={report.elapsed_sec:.3f}s"
     )
+    if bool(getattr(args, "allow_quarantine", False)):
+        return 0
     return 0 if s["failed"] == 0 else 1
 
 
@@ -1804,6 +2336,7 @@ __all__ = [
     "QA_REPORT_SCHEMA",
     "QUARANTINE_SCHEMA",
     "QA_CHECK_NAMES",
+    "QA_PROFILES",
     "QAConfig",
     "CheckResult",
     "EpisodeQAReport",

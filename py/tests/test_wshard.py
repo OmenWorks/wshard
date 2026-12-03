@@ -582,7 +582,7 @@ class TestConvert:
 
 
 class TestBitmaskIntegration:
-    """Test cowrie BITMASK integration for residual encoding."""
+    """Test native packed bitmask helpers for residual encoding."""
 
     def test_bitmask_pack_unpack_roundtrip(self):
         """Pack with bitmask, unpack with bitmask."""
@@ -596,8 +596,8 @@ class TestBitmaskIntegration:
             expected = 1 if residuals[i] > 0 else -1
             assert unpacked[i] == expected
 
-    def test_cross_compat_old_pack_new_unpack(self):
-        """Pack with old function, unpack with new bitmask function (raw fallback)."""
+    def test_cross_compat_bits_pack_bitmask_unpack(self):
+        """pack_residual_bits and unpack_residual_bitmask share identical wire bytes."""
         from wshard import (
             pack_residual_bits,
             unpack_residual_bitmask,
@@ -611,23 +611,19 @@ class TestBitmaskIntegration:
             expected = 1 if residuals[i] > 0 else -1
             assert unpacked[i] == expected
 
-    def test_cross_compat_new_pack_old_unpack(self):
-        """Pack with bitmask, unpack with old function (if cowrie not installed, same bytes)."""
+    def test_cross_compat_bitmask_pack_bits_unpack(self):
+        """pack_residual_bitmask and unpack_residual_bits share identical wire bytes."""
         from wshard import (
             pack_residual_bitmask,
             unpack_residual_bits,
-            HAS_COWRIE,
         )
 
         residuals = np.array([1, -1, 1, 1, -1, -1, 1, -1], dtype=np.int8)
         packed = pack_residual_bitmask(residuals)
-
-        if not HAS_COWRIE:
-            # Without cowrie, bitmask falls back to raw packing
-            unpacked = unpack_residual_bits(packed, len(residuals))
-            for i in range(len(residuals)):
-                expected = 1 if residuals[i] > 0 else -1
-                assert unpacked[i] == expected
+        unpacked = unpack_residual_bits(packed, len(residuals))
+        for i in range(len(residuals)):
+            expected = 1 if residuals[i] > 0 else -1
+            assert unpacked[i] == expected
 
     @pytest.mark.parametrize("T", [0, 1, 7, 8, 9, 100])
     def test_bitmask_edge_cases(self, T):

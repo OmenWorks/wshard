@@ -835,13 +835,13 @@ def aloha_hdf5_to_wshard(
             f"expected None or one of {sorted(VIDEO_CODEC_CONTENT_TYPE)}"
         )
 
-    src_path = Path(hdf5_path)
+    src_path = Path(hdf5_path).expanduser()
     if not src_path.is_file():
         raise FileNotFoundError(f"HDF5 file not found: {src_path}")
 
     h5py_mod = _import_h5py()
     source_sha256 = _sha256_file(src_path)
-    dst_path = Path(output_path)
+    dst_path = Path(output_path).expanduser()
 
     with h5py_mod.File(src_path, "r") as h5f:
         resolved_layout: Literal["aloha", "robomimic"] = (
