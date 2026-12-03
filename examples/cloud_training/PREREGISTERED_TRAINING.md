@@ -105,7 +105,15 @@ Every dataset below is **ungated (`gated: false`)**, **modern (2025–2026)**, a
 
 ## Amendments
 
-*(None — initial freeze prior to H100 boot.)*
+> **Original Pre-Boot Frozen SHA-256 (`git commit caaa620`, embedded in all 7 H100 JSON receipts):**  
+> `ffb24d81e8dd89817ebc8a218136f1d03e6ecaa141b9add154eac372e1886649`  
+> **Zero frozen Verdict Gate thresholds (`G0.1`–`G0.4`, `E1.G1`–`E1.G6`, `E2.G1`–`E2.G6`, `E3.G1`–`E3.G6`) were modified.**
+
+### Amendment 2026-12-03 — Post-Boot Execution Deviations & Matched Conventional A/B Expansion
+1. **Wall-clock cap & matched conventional A/B expansion (`§0`):** Under explicit owner authorization to hold the `cowrie-h100` lease and retrain all 3 models identically from conventional formats (`conventional_baselines.py`), total Boot 2 wall-clock extended from the original `<= 120 min` 3-run target to **`183.67 min`** (`185.55 min` incl. Boot 1 SPOT preemption), covering `47.95 min` (`2,877.2 s`) of added runs (`Ex 1 v2` `8.49 min` + `conv_01/02/03` `39.47 min`).
+2. **Example 1 (`01_ac_jepa`) post-boot diagnostic rerun (`v1 → v2`):** Original preregistered `v1` (`vicreg_var=0.01, vicreg_cov=0.005`) is preserved verbatim in `receipts/01_ac_jepa_v1_vicreg_dropped/receipt_ac_jepa.json`. Diagnostic rerun `v2` (`commit 814774b`, `vicreg_var=0.0, vicreg_cov=0.0` + 5% LR warmup, `receipts/01_ac_jepa/receipt_ac_jepa.json`) tested removing VICReg off-diagonal covariance penalty on frozen correlated DINOv2 targets; both `v1` and `v2` are graded honestly against unchanged `E1.G1`–`E1.G6` (`8/10 PASS`; `E1.G3` & `E1.G5` FAIL in both). After excluding `679` QA-quarantined + `7` short (`<13`-frame) episodes, held-out eval size was `N=239` (vs `>=250` initial target).
+3. **Example 2 (`02_flow_policy`) state dimensionality & QA-filtered eval count (`§2`):** Excluding the 4 raw hardware clock scalars (to prevent timestamp leakage into policy inputs) and redundant concatenated views yielded a **`62D`** causally aligned proprio vector (`eef_left`, `eef_right`, `qpos_left`, `qpos_right`, `qvel`, `effort`). Honoring the frozen `G0.2` quarantine gate strictly under default `wshard qa` thresholds quarantined `405 / 500` episodes (`0 PASS / 95 WARN / 405 FAIL`), leaving `83` train / **`N=12`** held-out eval episodes (`96` windows; vs `50` initial target).
+4. **Example 3 (`03_vq_lam`) step budget & TikTok clip count (`§1`, `§2`):** Ingested all `2,337` raw MP4 files across `videos/00..04` (`86` corrupt `"No video stream"` skipped → `2,251` valid clips; vs `2,213` initial directory estimate), ran matched `steps=2000` across all 5 W-SHARD arms/controls + 3 conventional arms/controls (`--max-droid-eps 600`), and aligned `run_all_h100.sh` defaults accordingly (`TIKTOK_MAX_VIDS=2500`, `LAM_STEPS=2000`, `LAM_MAX_DROID_EPS=600`).
 
 ---
 

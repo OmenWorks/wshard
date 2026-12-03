@@ -1,0 +1,74 @@
+{
+  "01_ac_jepa": {
+    "bundle": "examples/cloud_training/receipts/01_ac_jepa/jepa_evidence.cwrf",
+    "bundle_bytes": 16650,
+    "merkle_root": "1220b6d18967f54d273b9e9f67e554a51ee0409021ad2f12756ca3e61f42283c2739",
+    "root_pubkey_hex": "e767fa89bd8d55e12b0772c556b770a4c607f48081ba1509a91c376f8573e652",
+    "clean_rc": 0,
+    "clean_output": {
+      "ok": true,
+      "bundle_id": "bndl-ac-jepa-1796262038",
+      "tenant_id": "wshard-cloud-v02",
+      "cwrf_merkle_root": "1220b6d18967f54d273b9e9f67e554a51ee0409021ad2f12756ca3e61f42283c2739",
+      "trust_bundle_epoch": 1,
+      "wal_segments_verified": 1,
+      "wal_records_verified": 30,
+      "approvals_verified": 1,
+      "cap_v2_signatures_verified": 1
+    },
+    "byte_tamper_rc": 1,
+    "byte_tamper_rejected": true,
+    "byte_tamper_stderr": "VERIFY-BUNDLE FAIL: ERR_ROOT_MISMATCH (code 22)",
+    "wrong_key_rc": 1,
+    "wrong_key_rejected": true,
+    "wrong_key_stderr": "VERIFY-BUNDLE FAIL: ERR_AUTH_MAC_MISMATCH (code 32)"
+  },
+  "02_flow_policy": {
+    "bundle": "examples/cloud_training/receipts/02_flow_policy/flow_policy_evidence.cwrf",
+    "bundle_bytes": 16650,
+    "merkle_root": "122058a3edb940471c2c242315291fcf941117ff1b8cee7a944af5ef1cb82f87e475",
+    "root_pubkey_hex": "30b7c616585db29ce2c2f9cc2e89b30994e4f9a59a15930475ea47f69d8331dc",
+    "clean_rc": 0,
+    "clean_output": {
+      "ok": true,
+      "bundle_id": "bndl-flow-act-1796263497",
+      "tenant_id": "wshard-cloud-v02",
+      "cwrf_merkle_root": "122058a3edb940471c2c242315291fcf941117ff1b8cee7a944af5ef1cb82f87e475",
+      "trust_bundle_epoch": 1,
+      "wal_segments_verified": 1,
+      "wal_records_verified": 9,
+      "approvals_verified": 1,
+      "cap_v2_signatures_verified": 1
+    },
+    "byte_tamper_rc": 1,
+    "byte_tamper_rejected": true,
+    "byte_tamper_stderr": "VERIFY-BUNDLE FAIL: ERR_ROOT_MISMATCH (code 22)",
+    "wrong_key_rc": 1,
+    "wrong_key_rejected": true,
+    "wrong_key_stderr": "VERIFY-BUNDLE FAIL: ERR_AUTH_MAC_MISMATCH (code 32)"
+  },
+  "03_vq_lam": {
+    "bundle": "examples/cloud_training/receipts/03_vq_lam/lam_evidence.cwrf",
+    "bundle_bytes": 16606,
+    "merkle_root": "1220303c947cec8b6e743a9bd6dc5e11f47d5f5476029616017e25650338720d38cd",
+    "root_pubkey_hex": "309327f3ce1459e1464b6a97421ff46d634ab1f95244b8e53d29cf9b4ad34550",
+    "clean_rc": 0,
+    "clean_output": {
+      "ok": true,
+      "bundle_id": "bndl-vq-lam-1796264369",
+      "tenant_id": "wshard-cloud-v02",
+      "cwrf_merkle_root": "1220303c947cec8b6e743a9bd6dc5e11f47d5f5476029616017e25650338720d38cd",
+      "trust_bundle_epoch": 1,
+      "wal_segments_verified": 1,
+      "wal_records_verified": 7,
+      "approvals_verified": 0,
+      "cap_v2_signatures_verified": 0
+    },
+    "byte_tamper_rc": 1,
+    "byte_tamper_rejected": true,
+    "byte_tamper_stderr": "VERIFY-BUNDLE FAIL: ERR_ROOT_MISMATCH (code 22)",
+    "wrong_key_rc": 1,
+    "wrong_key_rejected": true,
+    "wrong_key_stderr": "VERIFY-BUNDLE FAIL: ERR_AUTH_MAC_MISMATCH (code 32)"
+  }
+}

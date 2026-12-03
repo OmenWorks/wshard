@@ -1,0 +1,28 @@
+{
+  "dataset": "lerobot/droid_1.0.1",
+  "hf_sha": "71da9dcba338f53889907ac5762a2ebc6c2e55ff",
+  "pack_path": "/home/omen/wshard-cloud/work/droid/droid.wpack",
+  "pack_identity": "dc3b4258a10d920d89c6448addc76912c8dde968200812f6eb21b23e5fcdb288",
+  "num_episodes": 3000,
+  "total_frames": 880351,
+  "cams": [
+    "exterior_1_left",
+    "wrist_left"
+  ],
+  "raw_bytes": 13979352826,
+  "wpack_bytes": 2660090432,
+  "compression_ratio": 5.2552,
+  "wall_sec": 628.938,
+  "skipped_errors_count": 0,
+  "skipped_errors_sample": [],
+  "qa_json_path": "/home/omen/wshard-cloud/work/droid/qa.json",
+  "quarantine_json_path": "/home/omen/wshard-cloud/work/droid/quarantine.json",
+  "qa_md_path": "/home/omen/wshard-cloud/work/droid/qa.md",
+  "qa_summary": {
+    "total": 3000,
+    "passed": 2168,
+    "warned": 153,
+    "failed": 679,
+    "quarantined": 679
+  }
+}

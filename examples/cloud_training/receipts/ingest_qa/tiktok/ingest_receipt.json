@@ -1,0 +1,81 @@
+{
+  "dataset": "Shofo/shofo-tiktok-general-small",
+  "hf_sha": "93625fe8042be012276b2d88fd27860c4ee68200",
+  "pack_path": "/home/omen/wshard-cloud/work/tiktok/tiktok.wpack",
+  "pack_identity": "9be8eae87d5d4a2a52220683ab101c001fd544bac0fe4ef82cba70147b9312be",
+  "num_episodes": 2251,
+  "total_frames": 299874,
+  "target_hw": [
+    224,
+    224
+  ],
+  "target_fps": 10.0,
+  "max_frames": 150,
+  "raw_bytes": 13326547126,
+  "wpack_bytes": 705012064,
+  "compression_ratio": 18.9026,
+  "wall_sec": 335.908,
+  "skipped_corrupt_count": 86,
+  "skipped_corrupt_sample": [
+    {
+      "video_id": "7495500249306254600",
+      "file": "/home/omen/wshard-cloud/raw/tiktok/videos/00/7495500249306254600.mp4",
+      "error": "No video stream"
+    },
+    {
+      "video_id": "7502785951698062600",
+      "file": "/home/omen/wshard-cloud/raw/tiktok/videos/00/7502785951698062600.mp4",
+      "error": "No video stream"
+    },
+    {
+      "video_id": "7507802873640537400",
+      "file": "/home/omen/wshard-cloud/raw/tiktok/videos/00/7507802873640537400.mp4",
+      "error": "No video stream"
+    },
+    {
+      "video_id": "7520416954943884600",
+      "file": "/home/omen/wshard-cloud/raw/tiktok/videos/00/7520416954943884600.mp4",
+      "error": "No video stream"
+    },
+    {
+      "video_id": "7521585865139752200",
+      "file": "/home/omen/wshard-cloud/raw/tiktok/videos/00/7521585865139752200.mp4",
+      "error": "No video stream"
+    },
+    {
+      "video_id": "7185986227554749701",
+      "file": "/home/omen/wshard-cloud/raw/tiktok/videos/01/7185986227554749701.mp4",
+      "error": "No video stream"
+    },
+    {
+      "video_id": "7186662124314250501",
+      "file": "/home/omen/wshard-cloud/raw/tiktok/videos/01/7186662124314250501.mp4",
+      "error": "No video stream"
+    },
+    {
+      "video_id": "7278762689600474401",
+      "file": "/home/omen/wshard-cloud/raw/tiktok/videos/01/7278762689600474401.mp4",
+      "error": "No video stream"
+    },
+    {
+      "video_id": "7284550829451840801",
+      "file": "/home/omen/wshard-cloud/raw/tiktok/videos/01/7284550829451840801.mp4",
+      "error": "No video stream"
+    },
+    {
+      "video_id": "7304784937926823201",
+      "file": "/home/omen/wshard-cloud/raw/tiktok/videos/01/7304784937926823201.mp4",
+      "error": "No video stream"
+    }
+  ],
+  "qa_json_path": "/home/omen/wshard-cloud/work/tiktok/qa.json",
+  "quarantine_json_path": "/home/omen/wshard-cloud/work/tiktok/quarantine.json",
+  "qa_md_path": "/home/omen/wshard-cloud/work/tiktok/qa.md",
+  "qa_summary": {
+    "total": 2251,
+    "passed": 2089,
+    "warned": 68,
+    "failed": 94,
+    "quarantined": 94
+  }
+}

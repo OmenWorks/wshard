@@ -1,0 +1,36 @@
+{
+  "dataset": "lerobot/xvla-soft-fold",
+  "hf_sha": "d4d219929b2d417c5dcbc723148fd6b7aaca7261",
+  "pack_path": "/home/omen/wshard-cloud/work/xvla_soft_fold/xvla_soft_fold.wpack",
+  "pack_identity": "77138f080ad7c772f81382067739689db52e4c82d81fcf38363574f26da8114b",
+  "num_episodes": 500,
+  "total_frames": 1142547,
+  "cams": [
+    "cam_high",
+    "cam_left_wrist",
+    "cam_right_wrist"
+  ],
+  "resize_hw": null,
+  "raw_bytes": 28640953018,
+  "wpack_bytes": 15968396352,
+  "compression_ratio": 1.7936,
+  "wall_sec": 2569.881,
+  "hw_timestamp_telemetry": {
+    "episodes_with_raw_hw_timestamps": 500,
+    "fallback_streams": 0,
+    "sanitized_non_monotonic_steps": 0,
+    "max_inter_arm_skew_ms": 6.540299
+  },
+  "skipped_errors_count": 0,
+  "skipped_errors_sample": [],
+  "qa_json_path": "/home/omen/wshard-cloud/work/xvla_soft_fold/qa.json",
+  "quarantine_json_path": "/home/omen/wshard-cloud/work/xvla_soft_fold/quarantine.json",
+  "qa_md_path": "/home/omen/wshard-cloud/work/xvla_soft_fold/qa.md",
+  "qa_summary": {
+    "total": 500,
+    "passed": 0,
+    "warned": 95,
+    "failed": 405,
+    "quarantined": 405
+  }
+}

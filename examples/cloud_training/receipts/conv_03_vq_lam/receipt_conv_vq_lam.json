@@ -1,0 +1,395 @@
+{
+  "schema": "omen.conv_baseline_receipt.v1",
+  "task": "vq_lam",
+  "format_stack": "loose_raw_mp4_dir_parquet_npy_json_sidecars",
+  "smoke": false,
+  "instrument": {
+    "hostname": "cowrie-h100",
+    "platform": "Linux-6.8.0-1074-gcp-x86_64-with-glibc2.35",
+    "python_version": "3.10.12",
+    "cpu_count": 26,
+    "glibc_version": "2.35",
+    "cowrie_version": "1.3.1",
+    "cowrie_has_shani": true,
+    "wshard_version": "0.2.0",
+    "git_sha": "unknown",
+    "torch_version": "2.13.0+cu130",
+    "cuda_version": "13.0",
+    "cuda_available": true,
+    "gpu_name": "NVIDIA H100 80GB HBM3",
+    "gpu_vram_gb": 79.18,
+    "gpu_count": 1,
+    "gpu_sm": "sm_90",
+    "driver_version": "580.178.04",
+    "prereg_path": "/home/omen/wshard/examples/cloud_training/PREREGISTERED_TRAINING.md",
+    "prereg_sha256": "ffb24d81e8dd89817ebc8a218136f1d03e6ecaa141b9add154eac372e1886649"
+  },
+  "config": {
+    "raw_dir": "/home/omen/wshard-cloud/raw/tiktok",
+    "droid_raw_dir": "/home/omen/wshard-cloud/raw/droid",
+    "quarantine_json": "/home/omen/wshard-cloud/work/tiktok/quarantine.json",
+    "droid_quarantine_json": "/home/omen/wshard-cloud/work/droid/quarantine.json",
+    "cache_dir": "/mnt/nvme/npy_cache/vq_lam",
+    "backbone_tag": "timm:vit_small_patch14_dinov2.lvd142m",
+    "feat_dim": 384,
+    "num_codes": 64,
+    "code_dim": 128,
+    "hidden_dim": 384,
+    "frame_stride": 5,
+    "steps": 2000,
+    "batch_size": 256,
+    "lr": 0.001,
+    "device": "cuda",
+    "bf16": true,
+    "seed": 42
+  },
+  "dataset": {
+    "raw_mp4_discovered": 2337,
+    "raw_mp4_selected": 2337,
+    "tiktok_decoded_valid": 2251,
+    "tiktok_quarantined": 94,
+    "tiktok_ai_generated": 7,
+    "tiktok_train_raw": 2016,
+    "tiktok_val_raw": 235,
+    "tiktok_val_clean": 225,
+    "corrupt_mp4_failures": 86,
+    "corrupt_mp4_sample": [
+      {
+        "ep_id": "tiktok_7270611044765044000",
+        "file": "/home/omen/wshard-cloud/raw/tiktok/videos/00/7270611044765044000.mp4",
+        "error": "No video stream"
+      },
+      {
+        "ep_id": "tiktok_7296494886126144800",
+        "file": "/home/omen/wshard-cloud/raw/tiktok/videos/00/7296494886126144800.mp4",
+        "error": "No video stream"
+      },
+      {
+        "ep_id": "tiktok_7406804252074560800",
+        "file": "/home/omen/wshard-cloud/raw/tiktok/videos/00/7406804252074560800.mp4",
+        "error": "No video stream"
+      },
+      {
+        "ep_id": "tiktok_7495500249306254600",
+        "file": "/home/omen/wshard-cloud/raw/tiktok/videos/00/7495500249306254600.mp4",
+        "error": "No video stream"
+      },
+      {
+        "ep_id": "tiktok_7502785951698062600",
+        "file": "/home/omen/wshard-cloud/raw/tiktok/videos/00/7502785951698062600.mp4",
+        "error": "No video stream"
+      },
+      {
+        "ep_id": "tiktok_7507802873640537400",
+        "file": "/home/omen/wshard-cloud/raw/tiktok/videos/00/7507802873640537400.mp4",
+        "error": "No video stream"
+      },
+      {
+        "ep_id": "tiktok_7520416954943884600",
+        "file": "/home/omen/wshard-cloud/raw/tiktok/videos/00/7520416954943884600.mp4",
+        "error": "No video stream"
+      },
+      {
+        "ep_id": "tiktok_7521585865139752200",
+        "file": "/home/omen/wshard-cloud/raw/tiktok/videos/00/7521585865139752200.mp4",
+        "error": "No video stream"
+      },
+      {
+        "ep_id": "tiktok_7524167094124940600",
+        "file": "/home/omen/wshard-cloud/raw/tiktok/videos/00/7524167094124940600.mp4",
+        "error": "No video stream"
+      },
+      {
+        "ep_id": "tiktok_7535581861649599800",
+        "file": "/home/omen/wshard-cloud/raw/tiktok/videos/00/7535581861649599800.mp4",
+        "error": "No video stream"
+      }
+    ],
+    "startup_scan_sec": 26.7653,
+    "raw_storage_bytes": 13307993738,
+    "raw_mp4_bytes": 13016037682,
+    "metadata_parquet_bytes": 291956056,
+    "droid_quarantined": 679,
+    "droid_decode_errors": 0,
+    "droid_probe_train": 369,
+    "droid_probe_val": 92
+  },
+  "cache_and_lineage": {
+    "feature_extract_sec": 373.416,
+    "droid_feature_extract_sec": 78.888,
+    "tiktok_npy_cache_writes": 2251,
+    "tiktok_npy_cache_hits": 0,
+    "droid_npy_cache_writes": 461,
+    "droid_npy_cache_hits": 0,
+    "npy_tiktok_bytes": 460894592,
+    "npy_droid_bytes": 194813056,
+    "cache_read_bench": {
+      "bench_episodes": 20,
+      "live_mp4_decode_encode_sec": 18.0249,
+      "npy_unverified_read_sec": 0.0022,
+      "npy_speedup_x": 8271.33
+    },
+    "npy_tamper_probe": {
+      "tested_file": "/mnt/nvme/npy_cache/vq_lam/tiktok/tiktok_7268931097663245600.npy",
+      "flipped_byte_offset": 63808,
+      "silent_corruption_accepted": true,
+      "payload_mutated": true,
+      "non_finite_introduced": false,
+      "max_abs_drift": 1.0132789611816406e-05,
+      "error_if_rejected": "",
+      "hash_verified_on_read": false,
+      "model_sha_bound": false,
+      "episode_identity_bound": false,
+      "wrong_model_swap_rejected": false
+    },
+    "silent_corruption_accepted": true,
+    "lane_isolation_enforced": false,
+    "qa_quarantine_applied": false,
+    "taint_enforced": false,
+    "parent_link_verified": false,
+    "offline_bundle_verified": false
+  },
+  "training": {
+    "conv_raw_unfiltered_tiktok": {
+      "arm": "conv_raw_unfiltered_tiktok",
+      "steps": 2000,
+      "batch_size": 256,
+      "primary_pairs": 257799,
+      "secondary_pairs": 0,
+      "secondary_frac": 0.0,
+      "wall_sec": 8.609,
+      "initial_loss": 0.408134,
+      "final_loss": 0.230947
+    },
+    "conv_ctrl_no_action": {
+      "arm": "conv_ctrl_no_action",
+      "steps": 2000,
+      "batch_size": 256,
+      "primary_pairs": 257799,
+      "secondary_pairs": 0,
+      "secondary_frac": 0.0,
+      "wall_sec": 5.079,
+      "initial_loss": 0.384645,
+      "final_loss": 0.248605
+    },
+    "conv_ctrl_random_codebook": {
+      "arm": "conv_ctrl_random_codebook",
+      "steps": 2000,
+      "batch_size": 256,
+      "primary_pairs": 257799,
+      "secondary_pairs": 0,
+      "secondary_frac": 0.0,
+      "wall_sec": 6.603,
+      "initial_loss": 0.384761,
+      "final_loss": 0.247806
+    },
+    "train_wall_sec": 8.612,
+    "peak_gpu_vram_mb": 87.0
+  },
+  "metrics": {
+    "primary": {
+      "eval_val_set": "tt_val_clean",
+      "tiktok_fdm": {
+        "conv_raw_unfiltered_tiktok": {
+          "mse_mean": 0.346749155289597,
+          "cos_mean": 0.802125173608462,
+          "active_codes": 64,
+          "num_codes": 64,
+          "active_code_pct": 100.0,
+          "perplexity": 47.313
+        },
+        "conv_ctrl_no_action": {
+          "mse_mean": 0.38441432090269195,
+          "cos_mean": 0.7864227553870943,
+          "active_codes": 1,
+          "num_codes": 64,
+          "active_code_pct": 1.56,
+          "perplexity": 1.0
+        },
+        "conv_ctrl_random_codebook": {
+          "mse_mean": 0.38376210013197526,
+          "cos_mean": 0.7867653665277693,
+          "active_codes": 63,
+          "num_codes": 64,
+          "active_code_pct": 98.44,
+          "perplexity": 25.438
+        }
+      },
+      "droid_linear_probe": {
+        "visual_only": {
+          "r2_global": -0.15565,
+          "mse_global": 0.258289
+        },
+        "conv_raw_unfiltered_tiktok": {
+          "r2_global": -0.00535,
+          "mse_global": 0.224696
+        },
+        "ctrl_random_codebook": {
+          "r2_global": -0.02616,
+          "mse_global": 0.229349
+        }
+      },
+      "shot_boundary_f1": {
+        "episodes_with_gt_cuts": 219,
+        "vq_lam_f1": 0.661,
+        "uniform_f1": 0.5214,
+        "random_f1": 0.3979
+      }
+    },
+    "raw_val_diagnostic": {
+      "eval_val_set": "tt_val_raw",
+      "tiktok_fdm": {
+        "conv_raw_unfiltered_tiktok": {
+          "mse_mean": 0.3424124422542592,
+          "cos_mean": 0.804680796823603,
+          "active_codes": 64,
+          "num_codes": 64,
+          "active_code_pct": 100.0,
+          "perplexity": 46.207
+        },
+        "conv_ctrl_no_action": {
+          "mse_mean": 0.38012892494493344,
+          "cos_mean": 0.7892711580433744,
+          "active_codes": 1,
+          "num_codes": 64,
+          "active_code_pct": 1.56,
+          "perplexity": 1.0
+        },
+        "conv_ctrl_random_codebook": {
+          "mse_mean": 0.3794968216897959,
+          "cos_mean": 0.7895902333107401,
+          "active_codes": 63,
+          "num_codes": 64,
+          "active_code_pct": 98.44,
+          "perplexity": 25.507
+        }
+      },
+      "shot_boundary_f1": {
+        "episodes_with_gt_cuts": 229,
+        "vq_lam_f1": 0.6706,
+        "uniform_f1": 0.5275,
+        "random_f1": 0.4051
+      }
+    },
+    "ci90": {
+      "raw_vs_no_action_mse_diff": {
+        "mode": "diff",
+        "n": 225,
+        "alpha": 0.1,
+        "ci_level": 0.9,
+        "mean_a": 0.346749155289597,
+        "mean_b": 0.38441432090269195,
+        "mean": -0.037665165613094964,
+        "median": -0.029972732067108154,
+        "ci_lo": -0.04145639353245497,
+        "ci_hi": -0.03403013474659788,
+        "median_ci_lo": -0.033752620220184326,
+        "median_ci_hi": -0.025882095098495483,
+        "zero_excluded": true
+      },
+      "raw_vs_random_codebook_mse_diff": {
+        "mode": "diff",
+        "n": 225,
+        "alpha": 0.1,
+        "ci_level": 0.9,
+        "mean_a": 0.346749155289597,
+        "mean_b": 0.38376210013197526,
+        "mean": -0.0370129448423783,
+        "median": -0.029529839754104614,
+        "ci_lo": -0.040673182281768985,
+        "ci_hi": -0.03348260760431489,
+        "median_ci_lo": -0.0322931706905365,
+        "median_ci_hi": -0.02522316575050354,
+        "zero_excluded": true
+      },
+      "droid_probe": {
+        "conv_raw_vs_random_r2_diff": {
+          "mode": "diff",
+          "n": 92,
+          "alpha": 0.1,
+          "ci_level": 0.9,
+          "mean_a": 0.004677876768619014,
+          "mean_b": -0.02049222706407295,
+          "mean": 0.025170103832691963,
+          "median": 0.021615551767631136,
+          "ci_lo": 0.01171856297583694,
+          "ci_hi": 0.038897427078699885,
+          "median_ci_lo": 0.008352066507750111,
+          "median_ci_hi": 0.035741804376677844,
+          "zero_excluded": true
+        },
+        "conv_raw_vs_visual_only_r2_diff": {
+          "mode": "diff",
+          "n": 92,
+          "alpha": 0.1,
+          "ci_level": 0.9,
+          "mean_a": 0.004677876768619014,
+          "mean_b": -0.3368024463903948,
+          "mean": 0.34148032315901367,
+          "median": 0.2472062608970403,
+          "ci_lo": 0.2550000728723235,
+          "ci_hi": 0.43368192246003895,
+          "median_ci_lo": 0.15019426641400146,
+          "median_ci_hi": 0.39727751637966724,
+          "zero_excluded": true
+        }
+      },
+      "shot_f1_vs_uniform_diff": {
+        "mode": "diff",
+        "n": 219,
+        "alpha": 0.1,
+        "ci_level": 0.9,
+        "mean_a": 0.6609858908811367,
+        "mean_b": 0.5214225622767121,
+        "mean": 0.13956332860442447,
+        "median": 0.0,
+        "ci_lo": 0.11366112895222485,
+        "ci_hi": 0.16572571961270588,
+        "median_ci_lo": 0.0,
+        "median_ci_hi": 0.13333333333333341,
+        "zero_excluded": true
+      },
+      "shot_f1_vs_random_diff": {
+        "mode": "diff",
+        "n": 219,
+        "alpha": 0.1,
+        "ci_level": 0.9,
+        "mean_a": 0.6609858908811367,
+        "mean_b": 0.39792475680972855,
+        "mean": 0.2630611340714081,
+        "median": 0.2666666666666666,
+        "ci_lo": 0.245205864246104,
+        "ci_hi": 0.28118550820691235,
+        "median_ci_lo": 0.2444444444444443,
+        "median_ci_hi": 0.2833333333333333,
+        "zero_excluded": true
+      }
+    }
+  },
+  "derived_output": {
+    "episodes_exported": 15,
+    "tiktok_episodes_exported": 10,
+    "droid_episodes_exported": 5,
+    "loose_sidecar_file_count": 60,
+    "loose_sidecar_bytes": 160372,
+    "tiktok_sidecar_bytes": 100819,
+    "droid_sidecar_bytes": 59553,
+    "full_copy_with_mp4_bytes": 26617988,
+    "tiktok_full_copy_bytes": 25587154,
+    "droid_full_copy_bytes": 1030834,
+    "raw_eval_mp4_bytes": 30021006,
+    "raw_eval_tiktok_mp4_bytes": 25486335,
+    "raw_eval_droid_est_bytes": 4534671,
+    "sidecar_to_raw_ratio": 0.0053,
+    "full_copy_to_raw_ratio": 0.8866,
+    "tiktok_sidecar_to_raw_ratio": 0.004,
+    "tiktok_full_copy_to_raw_ratio": 1.004,
+    "parent_link_verified": false
+  },
+  "cost": {
+    "total_wall_sec": 524.867,
+    "startup_scan_sec": 26.7653,
+    "feature_extract_sec": 373.416,
+    "train_wall_sec": 8.612
+  }
+}

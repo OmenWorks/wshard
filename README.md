@@ -463,6 +463,20 @@ All benchmark suites were **preregistered before execution** ([`bench/PREREGISTE
 
 ---
 
+## Cloud H100 Training Suite & Matched A/B Comparisons
+
+Three real-world multimodal training pipelines (`55.95 GB` combined across `lerobot/droid_1.0.1`, `lerobot/xvla-soft-fold`, and `Shofo/shofo-tiktok-general-small`) were executed on an NVIDIA H100 80GB (`cowrie-h100`) under a frozen pre-boot preregistration ([`PREREGISTERED_TRAINING.md`](examples/cloud_training/PREREGISTERED_TRAINING.md)), then retrained identically from conventional formats (Parquet + AV1 MP4 + `.npy` + loose MP4 dirs) for an honest head-to-head comparison with committed JSON receipts and 100% offline-verifiable 16 KB Cowrie `.cwrf` evidence bundles:
+
+| Pipeline & Guide | Dataset (`Matched Raw → .wpack`) | Headline W-SHARD v0.2 + Cowrie v1.3.1 vs Conventional A/B Result (`measured` / `derived`) | Receipts |
+|---|---|---|---|
+| **1. Action-Conditioned Visual JEPA** ([Guide](examples/cloud_training/01_ac_jepa/GUIDE.md)) | `lerobot/droid_1.0.1` (2 cams)<br>`9.09 GB → 2.66 GB` (`3.42×`; `5.26×` vs `13.98 GB` full 3-cam dir) | **`8/10` gates PASS** (`E1.G3`/`E1.G5` honest FAIL); `CWSP` **`1,790×`** read speedup + **`3/3` tamper rejected** vs `.npy` silent bit-rot (`silent_corruption_accepted: true`); **`32.2×` overlay dedup** (`353.6 KB` vs `491.3 KB` omen-only Parquet / `10.35 MB` w/ video); training parity (`471.8 s` vs `467.7 s`) | [receipt](examples/cloud_training/receipts/01_ac_jepa/receipt_ac_jepa.json) · [conv A/B](examples/cloud_training/receipts/conv_01_ac_jepa/receipt_conv_ac_jepa.json) |
+| **2. Conditional Flow-Matching Policy** ([Guide](examples/cloud_training/02_flow_policy/GUIDE.md)) | `lerobot/xvla-soft-fold` (500 eps)<br>`21.87 GB → 15.97 GB` (`1.37×`; `1.79×` vs `28.64 GB` incl. HF `.cache/`) | **`9/10` gates PASS** (`E2.G3` honest near-miss `0.527×`); **`0` future leaks** (`221,787` steps) vs **`54.71%` raw Parquet future leaks** (`447,985 / 818,828`); **`127.1×` overlay dedup** (`2.14 MB` vs `3.19 MB` omen-only Parquet / `246.2 MB` w/ video); honest local-NVMe finding: persistent-handle `GOP=2` AV1 beat `gop=10` W-SHARD `1.99×` (`292.8 s` vs `581.5 s`) | [receipt](examples/cloud_training/receipts/02_flow_policy/receipt_flow_policy.json) · [conv A/B](examples/cloud_training/receipts/conv_02_flow_policy/receipt_conv_flow_policy.json) |
+| **3. VQ Latent Action World Model + DataComp-VLM** ([Guide](examples/cloud_training/03_vq_lam/GUIDE.md)) | `Shofo/shofo-tiktok-general-small` + DROID<br>`13.33 GB → 705.0 MB` (`18.90×` via `224p @ 10fps, ≤150 fr`, audio-stripped transcode) | **`10/10` gates PASS**; `86` corrupt MP4s + `94` QA faults isolated; within W-SHARD, Arm B beats Arm A FDM (`-0.000815`, `0` excl.) & Arm C (70/30 mix) beats Arm B/A/Random on zero-shot DROID probe (`+0.0308` per-ep $R^2$, `90% CI [+0.0192, +0.0429]`); on matched Arm A, raw MP4 beat `crf=23` re-encode by `-0.0106` MSE; **`80.9×` overlay dedup** (`70.2 KB` vs `160.4 KB` sidecars / `26.6 MB` w/ MP4) | [receipt](examples/cloud_training/receipts/03_vq_lam/receipt_vq_lam.json) · [conv A/B](examples/cloud_training/receipts/conv_03_vq_lam/receipt_conv_vq_lam.json) |
+
+Full comparative monograph, Drop-with-Numbers ledger, postmortems, and offline `cowrie verify-bundle` commands: **[`docs/CLOUD_TRAINING_DEEP_DIVE.md`](docs/CLOUD_TRAINING_DEEP_DIVE.md)**.
+
+---
+
 ## Testing & Dependencies
 
 ```bash
@@ -483,6 +497,7 @@ cd golden && go run generate.go                         # Regenerate golden fixt
 
 ## Documentation Map
 
+- **[Cloud H100 Training Deep Dive](docs/CLOUD_TRAINING_DEEP_DIVE.md)** — 6-run H100 monograph comparing W-SHARD v0.2 + Cowrie v1.3.1 against matched conventional Parquet/AV1/MP4/`.npy` baselines, with companion guides ([AC-JEPA](examples/cloud_training/01_ac_jepa/GUIDE.md), [Flow-ACT](examples/cloud_training/02_flow_policy/GUIDE.md), [VQ-LAM + DataComp-VLM](examples/cloud_training/03_vq_lam/GUIDE.md)).
 - **[Robotics v0.2 Wire & API Spec](docs/ROBOTICS_V02_SPEC.md)** — normative specification for `WVID` video, multi-rate/events, overlays, `.wpack`, `wshard qa`, and bridges.
 - **[Format Overview](docs/FORMAT.md)** — 64B header, 48B index, namespaces, and identity rules.
 - **[Deep Dive](docs/DEEP_DIVE.md)** — architecture and cross-language interop details.

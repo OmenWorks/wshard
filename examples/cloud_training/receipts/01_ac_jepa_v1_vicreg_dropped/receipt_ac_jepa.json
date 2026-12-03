@@ -1,0 +1,617 @@
+{
+  "schema": "omen.wshard_exp_receipt.v1",
+  "pipeline": "ac-jepa",
+  "smoke": false,
+  "git_sha": "unknown",
+  "wshard_version": "0.2.0",
+  "cowrie_version": "1.3.1",
+  "cowrie_config_cid": "1220d4eb1d86069b573523613add0fa59983f2d92d6dd4faa6af2dfb196313d440d3",
+  "cowrie_config_alpha": "@lhxbrqwnhm",
+  "prereg_sha256": "ffb24d81e8dd89817ebc8a218136f1d03e6ecaa141b9add154eac372e1886649",
+  "instrument": {
+    "hostname": "cowrie-h100",
+    "platform": "Linux-6.8.0-1074-gcp-x86_64-with-glibc2.35",
+    "python_version": "3.10.12",
+    "cpu_count": 26,
+    "glibc_version": "2.35",
+    "cowrie_version": "1.3.1",
+    "cowrie_has_shani": true,
+    "wshard_version": "0.2.0",
+    "git_sha": "unknown",
+    "torch_version": "2.13.0+cu130",
+    "cuda_version": "13.0",
+    "cuda_available": true,
+    "gpu_name": "NVIDIA H100 80GB HBM3",
+    "gpu_vram_gb": 79.18,
+    "gpu_count": 1,
+    "gpu_sm": "sm_90",
+    "driver_version": "580.178.04",
+    "prereg_path": "/home/omen/wshard/examples/cloud_training/PREREGISTERED_TRAINING.md",
+    "prereg_sha256": "ffb24d81e8dd89817ebc8a218136f1d03e6ecaa141b9add154eac372e1886649"
+  },
+  "dataset": {
+    "repo_id": "lerobot/droid_1.0.1",
+    "hf_sha": "71da9dcba338f53889907ac5762a2ebc6c2e55ff",
+    "wpack_path": "/home/omen/wshard-cloud/work/droid/droid.wpack",
+    "pack_identity": "dc3b4258a10d920d89c6448addc76912c8dde968200812f6eb21b23e5fcdb288",
+    "cams": [
+      "exterior_1_left",
+      "wrist_left"
+    ],
+    "episodes_total": 3000,
+    "episodes_quarantined": 679,
+    "episodes_train": 2075,
+    "episodes_val": 239,
+    "qa_summary": {
+      "schema": "wshard.quarantine.v1",
+      "quarantined_from_file": 679,
+      "quarantine_json": "/home/omen/wshard-cloud/work/droid/quarantine.json"
+    }
+  },
+  "controls": {
+    "cwsp_tamper_probe": {
+      "payload_tamper_rejected": true,
+      "identity_mismatch_rejected": true,
+      "model_mismatch_rejected": true,
+      "payload_error": "ERR_STATEPAGE_HASH_MISMATCH (rc=24)",
+      "identity_error": "ERR_INVALID_CONTRACT (rc=27)",
+      "model_error": "ERR_MODEL_MISMATCH (rc=23)"
+    },
+    "cwsp_roundtrip_max_abs_diff": 0.0,
+    "parent_tamper_rejected": true,
+    "parent_tamper_overlay_link_err": true,
+    "cwrf_tamper_rejected": true,
+    "shuffled_action_k8_l2_ci90": {
+      "mode": "diff",
+      "n": 239,
+      "alpha": 0.1,
+      "ci_level": 0.9,
+      "mean_a": 0.5458657573207153,
+      "mean_b": 0.5832276914159623,
+      "mean": -0.03736193409524702,
+      "median": -0.03238755464553833,
+      "ci_lo": -0.039721079469974066,
+      "ci_hi": -0.03501022820941574,
+      "median_ci_lo": -0.03496205806732178,
+      "median_ci_hi": -0.03019261360168457,
+      "zero_excluded": true
+    },
+    "shuffled_action_k8_cos_ci90": {
+      "mode": "diff",
+      "n": 239,
+      "alpha": 0.1,
+      "ci_level": 0.9,
+      "mean_a": 0.8255576850480115,
+      "mean_b": 0.8051194254324526,
+      "mean": 0.020438259615558958,
+      "median": 0.018859565258026123,
+      "ci_lo": 0.0192543201117336,
+      "ci_hi": 0.021637008317344854,
+      "median_ci_lo": 0.016962766647338867,
+      "median_ci_hi": 0.019605576992034912,
+      "zero_excluded": true
+    },
+    "shuffled_action_mean_l2_ci90": {
+      "mode": "diff",
+      "n": 239,
+      "alpha": 0.1,
+      "ci_level": 0.9,
+      "mean_a": 0.44403612245825047,
+      "mean_b": 0.47323868794670665,
+      "mean": -0.029202565488456185,
+      "median": -0.02511751651763916,
+      "ci_lo": -0.031142871954700436,
+      "ci_hi": -0.027312599664951465,
+      "median_ci_lo": -0.02688497304916382,
+      "median_ci_hi": -0.022306233644485474,
+      "zero_excluded": true
+    }
+  },
+  "metrics": {
+    "primary": {
+      "cos_ac_jepa_mean": 0.879367447298441,
+      "cos_persistence_mean": 0.8827898335257335,
+      "cos_linear_dynamics_mean": 0.8834191239029793,
+      "cos_shuffled_action_mean": 0.8656961488923268,
+      "l2_ac_jepa_mean": 0.44403612245825047,
+      "l2_persistence_mean": 0.44223428199605463,
+      "l2_linear_dynamics_mean": 0.44147229843059843,
+      "l2_shuffled_action_mean": 0.47323868794670665,
+      "latent_std_mean": 0.9610347747802734,
+      "latent_std_median": 0.9567023515701294,
+      "latent_std_min": 0.8489527702331543,
+      "delta_z_std_mean": 0.11608025431632996,
+      "r2_proprio_probe_k4_ac_jepa": -0.08050736220536137,
+      "r2_proprio_probe_k4_persistence": -0.08648863474298096,
+      "r2_proprio_probe_k4_oracle": -0.0803316456818779,
+      "r2_proprio_probe_k4_shuffled": -0.09539360958381504,
+      "uncert_spearman_rho": 0.7940269954970506
+    },
+    "per_horizon": {
+      "k": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8
+      ],
+      "cos_ac_jepa": [
+        0.94835,
+        0.92247,
+        0.89957,
+        0.88271,
+        0.86623,
+        0.85228,
+        0.83777,
+        0.82556
+      ],
+      "cos_persistence": [
+        0.95124,
+        0.92591,
+        0.90336,
+        0.88662,
+        0.87006,
+        0.85579,
+        0.84097,
+        0.82837
+      ],
+      "cos_shuffled_action": [
+        0.94466,
+        0.91518,
+        0.88875,
+        0.86905,
+        0.84995,
+        0.83447,
+        0.8184,
+        0.80512
+      ]
+    },
+    "retrieval_k4": {
+      "ac_jepa": {
+        "gallery_n": 239,
+        "top1": 1.0,
+        "top5": 1.0
+      },
+      "persistence": {
+        "gallery_n": 239,
+        "top1": 1.0,
+        "top5": 1.0
+      },
+      "shuffled_action": {
+        "gallery_n": 239,
+        "top1": 1.0,
+        "top5": 1.0
+      }
+    },
+    "ci90": {
+      "cos_ac_jepa_minus_persistence": {
+        "mode": "diff",
+        "n": 239,
+        "alpha": 0.1,
+        "ci_level": 0.9,
+        "mean_a": 0.879367447298441,
+        "mean_b": 0.8827898335257335,
+        "mean": -0.003422386227292496,
+        "median": -0.0033344626426696777,
+        "ci_lo": -0.00375817187411017,
+        "ci_hi": -0.0030853315876118808,
+        "median_ci_lo": -0.0036430954933166504,
+        "median_ci_hi": -0.0030232667922973633,
+        "zero_excluded": true
+      },
+      "cos_ac_jepa_minus_linear": {
+        "mode": "diff",
+        "n": 239,
+        "alpha": 0.1,
+        "ci_level": 0.9,
+        "mean_a": 0.879367447298441,
+        "mean_b": 0.8834191239029793,
+        "mean": -0.004051676604538283,
+        "median": -0.004189610481262207,
+        "ci_lo": -0.004689111457708989,
+        "ci_hi": -0.003395361057385242,
+        "median_ci_lo": -0.004946410655975342,
+        "median_ci_hi": -0.0036408305168151855,
+        "zero_excluded": true
+      },
+      "k8_l2_true_minus_shuffled": {
+        "mode": "diff",
+        "n": 239,
+        "alpha": 0.1,
+        "ci_level": 0.9,
+        "mean_a": 0.5458657573207153,
+        "mean_b": 0.5832276914159623,
+        "mean": -0.03736193409524702,
+        "median": -0.03238755464553833,
+        "ci_lo": -0.039721079469974066,
+        "ci_hi": -0.03501022820941574,
+        "median_ci_lo": -0.03496205806732178,
+        "median_ci_hi": -0.03019261360168457,
+        "zero_excluded": true
+      },
+      "k8_cos_true_minus_shuffled": {
+        "mode": "diff",
+        "n": 239,
+        "alpha": 0.1,
+        "ci_level": 0.9,
+        "mean_a": 0.8255576850480115,
+        "mean_b": 0.8051194254324526,
+        "mean": 0.020438259615558958,
+        "median": 0.018859565258026123,
+        "ci_lo": 0.0192543201117336,
+        "ci_hi": 0.021637008317344854,
+        "median_ci_lo": 0.016962766647338867,
+        "median_ci_hi": 0.019605576992034912,
+        "zero_excluded": true
+      }
+    },
+    "cwsp_benchmark": {
+      "bench_episodes": 20,
+      "live_decode_encode_sec": 16.685591659000238,
+      "cwsp_verified_read_sec": 0.00986287200021252,
+      "speedup_x": 1691.7579036451762,
+      "cwsp_total_bytes": 1006686636
+    },
+    "training_history": [
+      {
+        "epoch": 1,
+        "loss": 0.27468,
+        "smooth_l1": 0.1912,
+        "train_cos": 0.86618,
+        "nll": -0.36175,
+        "lr": 0.0002989,
+        "wall_sec": 20.498
+      },
+      {
+        "epoch": 2,
+        "loss": 0.26461,
+        "smooth_l1": 0.18573,
+        "train_cos": 0.87011,
+        "nll": -0.39764,
+        "lr": 0.0002955,
+        "wall_sec": 19.941
+      },
+      {
+        "epoch": 3,
+        "loss": 0.27712,
+        "smooth_l1": 0.19186,
+        "train_cos": 0.86654,
+        "nll": -0.35307,
+        "lr": 0.00029,
+        "wall_sec": 20.098
+      },
+      {
+        "epoch": 4,
+        "loss": 0.28129,
+        "smooth_l1": 0.1939,
+        "train_cos": 0.86531,
+        "nll": -0.3395,
+        "lr": 0.0002824,
+        "wall_sec": 20.039
+      },
+      {
+        "epoch": 5,
+        "loss": 0.28034,
+        "smooth_l1": 0.19352,
+        "train_cos": 0.86555,
+        "nll": -0.34461,
+        "lr": 0.0002728,
+        "wall_sec": 20.08
+      },
+      {
+        "epoch": 6,
+        "loss": 0.27908,
+        "smooth_l1": 0.19295,
+        "train_cos": 0.86591,
+        "nll": -0.35043,
+        "lr": 0.0002614,
+        "wall_sec": 21.0
+      },
+      {
+        "epoch": 7,
+        "loss": 0.27798,
+        "smooth_l1": 0.19246,
+        "train_cos": 0.86619,
+        "nll": -0.35389,
+        "lr": 0.0002483,
+        "wall_sec": 20.068
+      },
+      {
+        "epoch": 8,
+        "loss": 0.27633,
+        "smooth_l1": 0.19169,
+        "train_cos": 0.86655,
+        "nll": -0.3591,
+        "lr": 0.0002339,
+        "wall_sec": 19.814
+      },
+      {
+        "epoch": 9,
+        "loss": 0.27747,
+        "smooth_l1": 0.19228,
+        "train_cos": 0.86614,
+        "nll": -0.35412,
+        "lr": 0.0002182,
+        "wall_sec": 20.18
+      },
+      {
+        "epoch": 10,
+        "loss": 0.27889,
+        "smooth_l1": 0.19319,
+        "train_cos": 0.86555,
+        "nll": -0.35146,
+        "lr": 0.0002015,
+        "wall_sec": 20.472
+      },
+      {
+        "epoch": 11,
+        "loss": 0.2806,
+        "smooth_l1": 0.19411,
+        "train_cos": 0.86499,
+        "nll": -0.34622,
+        "lr": 0.0001842,
+        "wall_sec": 20.575
+      },
+      {
+        "epoch": 12,
+        "loss": 0.28056,
+        "smooth_l1": 0.19416,
+        "train_cos": 0.86491,
+        "nll": -0.34764,
+        "lr": 0.0001664,
+        "wall_sec": 20.77
+      },
+      {
+        "epoch": 13,
+        "loss": 0.28048,
+        "smooth_l1": 0.19412,
+        "train_cos": 0.86493,
+        "nll": -0.34841,
+        "lr": 0.0001486,
+        "wall_sec": 19.941
+      },
+      {
+        "epoch": 14,
+        "loss": 0.281,
+        "smooth_l1": 0.19433,
+        "train_cos": 0.86486,
+        "nll": -0.34602,
+        "lr": 0.0001308,
+        "wall_sec": 20.147
+      },
+      {
+        "epoch": 15,
+        "loss": 0.28128,
+        "smooth_l1": 0.19446,
+        "train_cos": 0.86481,
+        "nll": -0.34497,
+        "lr": 0.0001135,
+        "wall_sec": 19.844
+      },
+      {
+        "epoch": 16,
+        "loss": 0.2811,
+        "smooth_l1": 0.19445,
+        "train_cos": 0.86479,
+        "nll": -0.34626,
+        "lr": 9.68e-05,
+        "wall_sec": 19.605
+      },
+      {
+        "epoch": 17,
+        "loss": 0.28146,
+        "smooth_l1": 0.1946,
+        "train_cos": 0.86469,
+        "nll": -0.34393,
+        "lr": 8.11e-05,
+        "wall_sec": 20.283
+      },
+      {
+        "epoch": 18,
+        "loss": 0.28074,
+        "smooth_l1": 0.19434,
+        "train_cos": 0.86479,
+        "nll": -0.3476,
+        "lr": 6.67e-05,
+        "wall_sec": 20.194
+      },
+      {
+        "epoch": 19,
+        "loss": 0.28029,
+        "smooth_l1": 0.19417,
+        "train_cos": 0.86488,
+        "nll": -0.34988,
+        "lr": 5.36e-05,
+        "wall_sec": 20.752
+      },
+      {
+        "epoch": 20,
+        "loss": 0.27997,
+        "smooth_l1": 0.19404,
+        "train_cos": 0.86497,
+        "nll": -0.35173,
+        "lr": 4.22e-05,
+        "wall_sec": 20.099
+      },
+      {
+        "epoch": 21,
+        "loss": 0.27966,
+        "smooth_l1": 0.19393,
+        "train_cos": 0.86502,
+        "nll": -0.35343,
+        "lr": 3.26e-05,
+        "wall_sec": 21.572
+      },
+      {
+        "epoch": 22,
+        "loss": 0.27938,
+        "smooth_l1": 0.19381,
+        "train_cos": 0.8651,
+        "nll": -0.35488,
+        "lr": 2.5e-05,
+        "wall_sec": 20.449
+      },
+      {
+        "epoch": 23,
+        "loss": 0.27921,
+        "smooth_l1": 0.19373,
+        "train_cos": 0.86515,
+        "nll": -0.35572,
+        "lr": 1.95e-05,
+        "wall_sec": 20.086
+      },
+      {
+        "epoch": 24,
+        "loss": 0.27908,
+        "smooth_l1": 0.19366,
+        "train_cos": 0.86519,
+        "nll": -0.35635,
+        "lr": 1.61e-05,
+        "wall_sec": 20.236
+      },
+      {
+        "epoch": 25,
+        "loss": 0.27894,
+        "smooth_l1": 0.19361,
+        "train_cos": 0.86522,
+        "nll": -0.35714,
+        "lr": 1.5e-05,
+        "wall_sec": 21.288
+      }
+    ]
+  },
+  "gates": {
+    "G0.1_wpack_integrity": true,
+    "G0.2_qa_gate": true,
+    "G0.3_overlay_link_integrity": true,
+    "E1.G1_cwsp_fail_closed": true,
+    "E1.G2_overlay_dedup_and_verify": true,
+    "E1.G3_jepa_vs_persistence_and_no_collapse": false,
+    "E1.G4_shuffled_action_control": true,
+    "E1.G5_linear_proprio_probe_r2": false,
+    "E1.G6_cwsp_speedup_ge_5x": true,
+    "G0.4_cowrie_evidence_verify": true
+  },
+  "artifacts": {
+    "checkpoint_path": "/home/omen/wshard-cloud/out/01_ac_jepa/ac_jepa_ema.pt",
+    "checkpoint_sha256": "c1ad7b114b137c35c62409145d646d6cc3b49a649cbfc6fa9c64a897e6848546",
+    "backbone_backend": "timm:vit_small_patch14_dinov2.lvd142m",
+    "backbone_model_sha64": "6a1d6cd260e1bbe01797a70e89ff31f024936ee92be306e2e6881c4e7506a243",
+    "overlay_count": 10,
+    "overlay_verify_pass": 10,
+    "overlay_bytes": 353792,
+    "full_copy_bytes": 11397760,
+    "overlay_ratio": 0.031040485147958898,
+    "dedup_ratio_x": 32.215991316931984,
+    "overlays": [
+      {
+        "episode_id": "droid_ep_000060",
+        "parent_identity": "46bef928d3ac7b877e781a30856b768d9a79a28ef72a7ec605bbcc00e623164d",
+        "overlay_identity": "bbf87455f09b1cd211f2a9aeb60f29f838bf94d90b276769cca3f05037cc548e",
+        "overlay_path": "/home/omen/wshard-cloud/out/01_ac_jepa/overlays/droid_ep_000060.ac_jepa.overlay.wshard",
+        "base_bytes": 676160,
+        "overlay_bytes": 18656,
+        "dedup_ratio_x": 36.24
+      },
+      {
+        "episode_id": "droid_ep_000070",
+        "parent_identity": "69cd88dfa7475bc41f547c1193515de21be30546436cb11b21ca3bda7a54cc95",
+        "overlay_identity": "303b92eaca0984a1b1c5de81773a480307c6892e3aa59db3af9a7c896004bbd3",
+        "overlay_path": "/home/omen/wshard-cloud/out/01_ac_jepa/overlays/droid_ep_000070.ac_jepa.overlay.wshard",
+        "base_bytes": 575424,
+        "overlay_bytes": 20096,
+        "dedup_ratio_x": 28.63
+      },
+      {
+        "episode_id": "droid_ep_000096",
+        "parent_identity": "5cf2ee1eb6968738ecd3fe9c102742a9bd144314c2afa301f6097efb45713635",
+        "overlay_identity": "1272989a64a10dd0b9a94d36f2faf19604163e32baa2d9b844b8aa5b7dad0e17",
+        "overlay_path": "/home/omen/wshard-cloud/out/01_ac_jepa/overlays/droid_ep_000096.ac_jepa.overlay.wshard",
+        "base_bytes": 801696,
+        "overlay_bytes": 30624,
+        "dedup_ratio_x": 26.18
+      },
+      {
+        "episode_id": "droid_ep_000108",
+        "parent_identity": "807ab9e218b59b9b72bfc1d0ae2e0280017284a7a40ca768278cd5bfad36b1e8",
+        "overlay_identity": "c417adbbee0989475ea392b96a9ce66f163df046b58208c5062d49325a8d30c6",
+        "overlay_path": "/home/omen/wshard-cloud/out/01_ac_jepa/overlays/droid_ep_000108.ac_jepa.overlay.wshard",
+        "base_bytes": 743616,
+        "overlay_bytes": 22624,
+        "dedup_ratio_x": 32.87
+      },
+      {
+        "episode_id": "droid_ep_000115",
+        "parent_identity": "1ac797b9dfc25911d8ea451ebe5dca1bd8f41e0bce7416832eb317e92844b423",
+        "overlay_identity": "77b3934ac00b01950fc56dd5843334ef75fd3fea9a37ed4ad603f3cc2942da54",
+        "overlay_path": "/home/omen/wshard-cloud/out/01_ac_jepa/overlays/droid_ep_000115.ac_jepa.overlay.wshard",
+        "base_bytes": 417120,
+        "overlay_bytes": 12320,
+        "dedup_ratio_x": 33.86
+      },
+      {
+        "episode_id": "droid_ep_000125",
+        "parent_identity": "fe6018aaab96135eade9b1a831974f226e338172b2682e722049f3faa0239f29",
+        "overlay_identity": "840c7007678da2656412fe6f3b6b27f31f3be3dde19feec112cec8cf15da96c7",
+        "overlay_path": "/home/omen/wshard-cloud/out/01_ac_jepa/overlays/droid_ep_000125.ac_jepa.overlay.wshard",
+        "base_bytes": 542432,
+        "overlay_bytes": 21856,
+        "dedup_ratio_x": 24.82
+      },
+      {
+        "episode_id": "droid_ep_000133",
+        "parent_identity": "5d9c548229c396813393098a7e60c5d1228d0eb79fa82a7b7042f73c9c06c83b",
+        "overlay_identity": "a9078b6239d2ab72ee65980f042b9b9edaa9778ce389e2dab5ff0603ef3660fa",
+        "overlay_path": "/home/omen/wshard-cloud/out/01_ac_jepa/overlays/droid_ep_000133.ac_jepa.overlay.wshard",
+        "base_bytes": 1486592,
+        "overlay_bytes": 44224,
+        "dedup_ratio_x": 33.62
+      },
+      {
+        "episode_id": "droid_ep_000136",
+        "parent_identity": "b94e587dfdb09f478674958299d8b462fdd512b248b0205d453008a23018cbc0",
+        "overlay_identity": "0eb01e0f1a1eac3b690ac8d76b32895ab3db8e59f3254107b6c4f46178839e78",
+        "overlay_path": "/home/omen/wshard-cloud/out/01_ac_jepa/overlays/droid_ep_000136.ac_jepa.overlay.wshard",
+        "base_bytes": 1618624,
+        "overlay_bytes": 53088,
+        "dedup_ratio_x": 30.49
+      },
+      {
+        "episode_id": "droid_ep_000143",
+        "parent_identity": "5d3b5ffb3b0ea27676dee7cedda4b202728b8bbc81ce87a2a1b50255b8e53702",
+        "overlay_identity": "f71e7c15026722a9b1d379dcf2a7f86cfaeba13eb2495f1b1da59447377f384e",
+        "overlay_path": "/home/omen/wshard-cloud/out/01_ac_jepa/overlays/droid_ep_000143.ac_jepa.overlay.wshard",
+        "base_bytes": 3095968,
+        "overlay_bytes": 91904,
+        "dedup_ratio_x": 33.69
+      },
+      {
+        "episode_id": "droid_ep_000144",
+        "parent_identity": "e61220e48d382e689e272014ae94befda9bf101b7c8241236774c349f565666f",
+        "overlay_identity": "8769bac0e206615c0e4fbaf1c1745a5c07d83e0d72c6a1e2f573c48abaeecaf5",
+        "overlay_path": "/home/omen/wshard-cloud/out/01_ac_jepa/overlays/droid_ep_000144.ac_jepa.overlay.wshard",
+        "base_bytes": 1440128,
+        "overlay_bytes": 38400,
+        "dedup_ratio_x": 37.5
+      }
+    ],
+    "cwrf_bundle": "/home/omen/wshard-cloud/out/01_ac_jepa/jepa_evidence.cwrf",
+    "root_pubkey_hex": "d894294e32bace6c6860e069ca57f64c94ced0adb651500e3c2d85358216c27e",
+    "cwrf_root_pubkey_hex": "d894294e32bace6c6860e069ca57f64c94ced0adb651500e3c2d85358216c27e",
+    "cwrf_merkle_root": "122037e5a1e9c4eda3d325fe7a1b3c72b4fec0c9a2262c638313d80013756ec7e627",
+    "verify_bundle_python_ok": true,
+    "verify_bundle_cli_ok": true,
+    "wal_records_verified": 30,
+    "cap_v2_signatures_verified": 1
+  },
+  "cost": {
+    "stage1_sec": 728.65135616,
+    "stage2_sec": 508.154957836,
+    "wall_sec": 1251.3797035209998,
+    "derived_usd": null,
+    "billed_usd": "unknown"
+  }
+}

@@ -1,0 +1,463 @@
+{
+  "schema": "omen.wshard_exp_receipt.v1",
+  "pipeline": "flow-act",
+  "smoke": false,
+  "git_sha": "unknown",
+  "prereg_sha256": "ffb24d81e8dd89817ebc8a218136f1d03e6ecaa141b9add154eac372e1886649",
+  "wshard_version": "0.2.0",
+  "cowrie_version": "1.3.1",
+  "cowrie_config_cid": "12203499083f08308a1870f4f360f141d9e4f360c7495e5027c0ba7b249863ed0e65",
+  "cowrie_config_alpha": "@eubhppwyvc",
+  "cowrie_norm_stats_cid": "122043ea171581d30dccd07052aa67179278cba174bffd0ab53de3b11117040b957f",
+  "instrument": {
+    "hostname": "cowrie-h100",
+    "platform": "Linux-6.8.0-1074-gcp-x86_64-with-glibc2.35",
+    "python_version": "3.10.12",
+    "cpu_count": 26,
+    "glibc_version": "2.35",
+    "cowrie_version": "1.3.1",
+    "cowrie_has_shani": true,
+    "wshard_version": "0.2.0",
+    "git_sha": "unknown",
+    "torch_version": "2.13.0+cu130",
+    "cuda_version": "13.0",
+    "cuda_available": true,
+    "gpu_name": "NVIDIA H100 80GB HBM3",
+    "gpu_vram_gb": 79.18,
+    "gpu_count": 1,
+    "gpu_sm": "sm_90",
+    "driver_version": "580.178.04",
+    "prereg_path": "/home/omen/wshard/examples/cloud_training/PREREGISTERED_TRAINING.md",
+    "prereg_sha256": "ffb24d81e8dd89817ebc8a218136f1d03e6ecaa141b9add154eac372e1886649"
+  },
+  "dataset": {
+    "repo_id": "lerobot/xvla-soft-fold",
+    "hf_sha": "d4d219929b2d417c5dcbc723148fd6b7aaca7261",
+    "wpack_path": "/home/omen/wshard-cloud/work/xvla_soft_fold/xvla_soft_fold.wpack",
+    "pack_identity": "77138f080ad7c772f81382067739689db52e4c82d81fcf38363574f26da8114b",
+    "wpack_verify_errors": [],
+    "episodes_total": 500,
+    "episodes_quarantined": 405,
+    "episodes_train": 83,
+    "episodes_eval": 12,
+    "eval_windows": 96,
+    "qa_cid": "1220d023aead10d621f288a3c32c403d5f078a017dbb7007bc145d57d26a444479c2",
+    "cams_3": [
+      "cam_high",
+      "cam_left_wrist",
+      "cam_right_wrist"
+    ],
+    "state_channels_used": [
+      "eef_left",
+      "eef_right",
+      "qpos_left",
+      "qpos_right",
+      "qvel",
+      "effort"
+    ],
+    "state_dim": 62,
+    "action_dim": 14,
+    "chunk_horizon": 16
+  },
+  "controls": {
+    "causal_alignment_audit": {
+      "episodes_audited": 12,
+      "channels_audited_total": 108,
+      "timesteps_audited_total": 221787,
+      "time_channels_verified": [
+        "time/signal/eef6d",
+        "time/signal/eef_left",
+        "time/signal/eef_right",
+        "time/signal/effort",
+        "time/signal/qpos",
+        "time/signal/qpos_left",
+        "time/signal/qpos_right",
+        "time/signal/qvel",
+        "time/signal/state_full"
+      ],
+      "future_leaks": 0,
+      "value_mismatches": 0,
+      "max_causal_lag_ms": 117.245,
+      "auditor_negative_check_passed": true,
+      "gate_E2_G1_pass": true
+    },
+    "ep_cache_causally_aligned": true,
+    "clock_scalars_excluded": true,
+    "state_channels_used": [
+      "eef_left",
+      "eef_right",
+      "qpos_left",
+      "qpos_right",
+      "qvel",
+      "effort"
+    ],
+    "norm_stats_deterministic": true,
+    "wvid_gop_seek": {
+      "probe_calls": 60,
+      "ideal_gop_bytes": 1528864,
+      "actual_bytes_read": 5878839,
+      "actual_vs_ideal_gop_ratio": 3.845233,
+      "gop_bytes_read": 5878839,
+      "full_video_block_bytes": 588627165,
+      "gop_vs_full_ratio": 0.002597,
+      "bytes_avoided_pct": 99.74,
+      "handle_telemetry": {
+        "pid": 3061980,
+        "seek_calls": 60,
+        "load_episode_calls": 0,
+        "gop_bytes_read": 5878839,
+        "full_video_bytes_total": 588627165,
+        "full_video_bytes_avoided": 582748326,
+        "byte_read_ratio": 0.009987
+      }
+    },
+    "eval_materialize_telemetry": {
+      "pid": 3061980,
+      "seek_calls": 288,
+      "load_episode_calls": 0,
+      "gop_bytes_read": 27160996,
+      "full_video_bytes_total": 2525557344,
+      "full_video_bytes_avoided": 2498396348,
+      "byte_read_ratio": 0.010754
+    },
+    "tamper_fail_closed": {
+      "overlay_parent_tamper_rejected": true,
+      "cwrf_bundle_tamper_rejected": true
+    }
+  },
+  "training": {
+    "flow_3cam": {
+      "label": "flow-3cam",
+      "steps": 1500,
+      "wall_sec": 581.513,
+      "initial_loss": 2.483626,
+      "final_loss": 0.12975,
+      "data_wait_ms_median": 0.322,
+      "data_wait_ms_p95": 2087.782,
+      "step_ms_median": 33.379
+    },
+    "bc_mse_3cam": {
+      "label": "bc-mse-3cam",
+      "steps": 1500,
+      "wall_sec": 586.136,
+      "initial_loss": 1.544706,
+      "final_loss": 0.050522,
+      "data_wait_ms_median": 0.311,
+      "data_wait_ms_p95": 2503.222,
+      "step_ms_median": 33.236
+    },
+    "flow_1cam": {
+      "label": "flow-1cam",
+      "steps": 1500,
+      "wall_sec": 206.966,
+      "initial_loss": 2.141256,
+      "final_loss": 0.134611,
+      "data_wait_ms_median": 0.25,
+      "data_wait_ms_p95": 624.724,
+      "step_ms_median": 33.208
+    }
+  },
+  "metrics": {
+    "primary": {
+      "flow_3cam_s10": {
+        "mse": 0.0033750386067670965,
+        "l1": 0.03621928845920289,
+        "jerk": 0.012009571262751706,
+        "latency_ms_per_chunk": 0.32077946484676545,
+        "dispersion_spearman_rho": 0.4535811177428106,
+        "dispersion_spearman_p": 3.4666418073306644e-06,
+        "dispersion_mean_std": 0.03416212238759423
+      },
+      "persistence": {
+        "mse": 0.0064041736464452255,
+        "l1": 0.03284293948763661,
+        "gt_jerk": 0.01082309956473182
+      },
+      "mean_action": {
+        "mse": 0.11632696123948942,
+        "l1": 0.22668848636870584
+      }
+    },
+    "ablations": {
+      "bc_mse_3cam": {
+        "mse": 0.0031411041812437666,
+        "l1": 0.03430721705080941,
+        "jerk": 0.014344175326793144,
+        "latency_ms_per_chunk": 0.5036639375077812
+      },
+      "ode_steps": {
+        "1": {
+          "mse": 0.003653980112176214,
+          "l1": 0.038256010273471475,
+          "jerk": 0.14511412335559726,
+          "latency_ms_per_chunk": 0.4871420312326791
+        },
+        "4": {
+          "mse": 0.004486516998440493,
+          "l1": 0.04329635532728086,
+          "jerk": 0.04459326504729688,
+          "latency_ms_per_chunk": 1.190780218735199
+        },
+        "10": {
+          "mse": 0.0033750386067670965,
+          "l1": 0.03621928845920289,
+          "jerk": 0.012009571262751706,
+          "latency_ms_per_chunk": 0.32077946484676545
+        }
+      },
+      "camera_views": {
+        "3_cam": {
+          "cams": [
+            "cam_high",
+            "cam_left_wrist",
+            "cam_right_wrist"
+          ],
+          "mse": 0.0033750386067670965,
+          "l1": 0.03621928845920289
+        },
+        "1_cam": {
+          "cams": [
+            "cam_high"
+          ],
+          "mse": 0.005155742844484242,
+          "l1": 0.04665694321738556
+        }
+      }
+    },
+    "ablation_winners": {
+      "flow_vs_bc_mse": {
+        "winner": "bc_mse_3cam",
+        "flow_mse": 0.0033750386067670965,
+        "bc_mse": 0.0031411041812437666,
+        "ci90_separated": false
+      },
+      "ode_steps": {
+        "winner": "10",
+        "mse_by_steps": {
+          "1": 0.003653980112176214,
+          "4": 0.004486516998440493,
+          "10": 0.0033750386067670965
+        }
+      },
+      "camera_views": {
+        "winner": "3_cam",
+        "mse_3cam": 0.0033750386067670965,
+        "mse_1cam": 0.005155742844484242,
+        "ci90_separated": true
+      }
+    },
+    "ci90": {
+      "flow_vs_persistence_ratio": {
+        "mode": "ratio",
+        "n": 12,
+        "alpha": 0.1,
+        "ci_level": 0.9,
+        "mean_a": 0.0033750386067670965,
+        "mean_b": 0.0064041736464452255,
+        "mean": 0.5270061046268607,
+        "ratio": 0.5270061046268607,
+        "ci_lo": 0.44540587916596286,
+        "ci_hi": 0.6423205304671809,
+        "one_excluded": true
+      },
+      "flow_vs_mean_action_ratio": {
+        "mode": "ratio",
+        "n": 12,
+        "alpha": 0.1,
+        "ci_level": 0.9,
+        "mean_a": 0.0033750386067670965,
+        "mean_b": 0.11632696123948942,
+        "mean": 0.029013382373314973,
+        "ratio": 0.029013382373314973,
+        "ci_lo": 0.022149351979003022,
+        "ci_hi": 0.03781699082417449,
+        "one_excluded": true
+      },
+      "flow_vs_bc_mse_diff": {
+        "mode": "diff",
+        "n": 12,
+        "alpha": 0.1,
+        "ci_level": 0.9,
+        "mean_a": 0.0033750386067670965,
+        "mean_b": 0.0031411041812437666,
+        "mean": 0.00023393442552333,
+        "median": 0.0003755238612939138,
+        "ci_lo": -1.1332773510730476e-05,
+        "ci_hi": 0.0004498963597143299,
+        "median_ci_lo": 0.00016256024537142366,
+        "median_ci_hi": 0.0004901769752905238,
+        "zero_excluded": false
+      },
+      "3cam_vs_1cam_diff": {
+        "mode": "diff",
+        "n": 12,
+        "alpha": 0.1,
+        "ci_level": 0.9,
+        "mean_a": 0.0033750386067670965,
+        "mean_b": 0.005155742844484242,
+        "mean": -0.0017807042377171456,
+        "median": -0.0018564638157840818,
+        "ci_lo": -0.002092612820403398,
+        "ci_hi": -0.0014515693316146403,
+        "median_ci_lo": -0.002189588536566589,
+        "median_ci_hi": -0.0015584949906042311,
+        "zero_excluded": true
+      },
+      "ode_10_vs_1_diff": {
+        "mode": "diff",
+        "n": 12,
+        "alpha": 0.1,
+        "ci_level": 0.9,
+        "mean_a": 0.0033750386067670965,
+        "mean_b": 0.003653980112176214,
+        "mean": -0.0002789415054091175,
+        "median": -0.00020083124763914384,
+        "ci_lo": -0.0004387834982480854,
+        "ci_hi": -0.00013330261426744983,
+        "median_ci_lo": -0.000419010037148837,
+        "median_ci_hi": -9.219630737788975e-05,
+        "zero_excluded": true
+      },
+      "ode_10_vs_4_diff": {
+        "mode": "diff",
+        "n": 12,
+        "alpha": 0.1,
+        "ci_level": 0.9,
+        "mean_a": 0.0033750386067670965,
+        "mean_b": 0.004486516998440493,
+        "mean": -0.0011114783916733966,
+        "median": -0.0011522304012032691,
+        "ci_lo": -0.0012998926989894245,
+        "ci_hi": -0.0009210767390110657,
+        "median_ci_lo": -0.0012031350743200164,
+        "median_ci_hi": -0.000949153043620754,
+        "zero_excluded": true
+      }
+    }
+  },
+  "gates": {
+    "G0.1_wpack_integrity": true,
+    "G0.2_qa_gate": true,
+    "G0.3_overlay_link_integrity": true,
+    "G0.4_cowrie_evidence_verify": true,
+    "E2.G1_causal_align_zero_leaks": true,
+    "E2.G2_cowr_norm_and_cap_v2": true,
+    "E2.G3_beats_persistence_50pct": false,
+    "E2.G4_ablations_complete": true,
+    "E2.G5_dispersion_uncertainty_corr": true,
+    "E2.G6_overlay_dedup_20x": true
+  },
+  "artifacts": {
+    "checkpoint_path": "/home/omen/wshard-cloud/out/02_flow_policy/flow_policy_3cam.pt",
+    "checkpoint_sha256": "f9011a2c9da231a647bb355812ce51e9b89f15108d5e5cb49f539c7ae1609d18",
+    "norm_stats_cowr": "/home/omen/wshard-cloud/out/02_flow_policy/norm_stats.cowr",
+    "overlay_count": 10,
+    "overlay_bytes": 2140896,
+    "full_copy_bytes": 272183968,
+    "overlay_dedup_factor": 127.14,
+    "overlays": [
+      {
+        "episode_id": "xvla_soft_fold_ep_000016",
+        "parent_identity": "463ed6904a9e305db066e4ad72988a21ffbc9fdbf5ec61a3793d16a643b8162a",
+        "overlay_identity": "f63c3bb922526ab8f9253982d68039c5c992f0f57dc29f9950b7323bb1f3a660",
+        "overlay_path": "/home/omen/wshard-cloud/out/02_flow_policy/overlays/xvla_soft_fold_ep_000016.flow_policy.overlay.wshard",
+        "overlay_bytes": 286752,
+        "base_bytes": 39389952,
+        "ratio": 0.00728
+      },
+      {
+        "episode_id": "xvla_soft_fold_ep_000100",
+        "parent_identity": "396bb23247386e810da67adb364e2606f97b2ca3c41008f4e39e9d0d03dc7d39",
+        "overlay_identity": "98f7ab474f0a82e07b68a4681607cd42e5322c8715ff37b1a9afcb86ca6873e9",
+        "overlay_path": "/home/omen/wshard-cloud/out/02_flow_policy/overlays/xvla_soft_fold_ep_000100.flow_policy.overlay.wshard",
+        "overlay_bytes": 176416,
+        "base_bytes": 24428160,
+        "ratio": 0.007222
+      },
+      {
+        "episode_id": "xvla_soft_fold_ep_000111",
+        "parent_identity": "a0641aa27ed05b3cbc571b840625f00dcd95cb769a2ce40c8cbbcc5801f0d643",
+        "overlay_identity": "042ce57d12ed0b5df96987e15c33aadff6d808a338b16ad89538ffae608b7b77",
+        "overlay_path": "/home/omen/wshard-cloud/out/02_flow_policy/overlays/xvla_soft_fold_ep_000111.flow_policy.overlay.wshard",
+        "overlay_bytes": 246656,
+        "base_bytes": 31552928,
+        "ratio": 0.007817
+      },
+      {
+        "episode_id": "xvla_soft_fold_ep_000187",
+        "parent_identity": "03a601e396a427d621b346edfc4966cf25c924acc7f7b00b68cd998239d0acc7",
+        "overlay_identity": "b12a5f58722a81938b882da3be2663efde1c4019fed2c1f40dfeb4e850480ca4",
+        "overlay_path": "/home/omen/wshard-cloud/out/02_flow_policy/overlays/xvla_soft_fold_ep_000187.flow_policy.overlay.wshard",
+        "overlay_bytes": 129952,
+        "base_bytes": 18127104,
+        "ratio": 0.007169
+      },
+      {
+        "episode_id": "xvla_soft_fold_ep_000195",
+        "parent_identity": "3c4b551de23d273efefce9d3c3ced9aaafe6ca2eb00f0ce5b1684af0f06db062",
+        "overlay_identity": "bc13ac379fc684334a9ea592990f2d52ea7cccf73f3f1e871d88b6909e491893",
+        "overlay_path": "/home/omen/wshard-cloud/out/02_flow_policy/overlays/xvla_soft_fold_ep_000195.flow_policy.overlay.wshard",
+        "overlay_bytes": 268704,
+        "base_bytes": 32946400,
+        "ratio": 0.008156
+      },
+      {
+        "episode_id": "xvla_soft_fold_ep_000392",
+        "parent_identity": "4c689d52ceb0daccf78185540cdfd729966cb2afbec8ea18511f96c49de25e10",
+        "overlay_identity": "ad7623daf8595d766e59a50e905d85f3e7f71a08a553cb728330db7fa6969abd",
+        "overlay_path": "/home/omen/wshard-cloud/out/02_flow_policy/overlays/xvla_soft_fold_ep_000392.flow_policy.overlay.wshard",
+        "overlay_bytes": 230944,
+        "base_bytes": 27700832,
+        "ratio": 0.008337
+      },
+      {
+        "episode_id": "xvla_soft_fold_ep_000401",
+        "parent_identity": "256cce81d8b966472e5049dee270dd83423daabf87d0a739e4a4fe5aeaf283ce",
+        "overlay_identity": "67b8cf7e59cb642e58461a279799424592c88aca30e88d0fc5ef6d238f83d1a4",
+        "overlay_path": "/home/omen/wshard-cloud/out/02_flow_policy/overlays/xvla_soft_fold_ep_000401.flow_policy.overlay.wshard",
+        "overlay_bytes": 178144,
+        "base_bytes": 21916384,
+        "ratio": 0.008128
+      },
+      {
+        "episode_id": "xvla_soft_fold_ep_000407",
+        "parent_identity": "3b1c1bb142f2b209d1e23c30c723ec45050a400ed67720489054923ebd52a8ce",
+        "overlay_identity": "f5264bed48c53cdd5a08e8764a5b3fd6b5d922f4f5cf6cf7b342393a41705aa0",
+        "overlay_path": "/home/omen/wshard-cloud/out/02_flow_policy/overlays/xvla_soft_fold_ep_000407.flow_policy.overlay.wshard",
+        "overlay_bytes": 219904,
+        "base_bytes": 25702784,
+        "ratio": 0.008556
+      },
+      {
+        "episode_id": "xvla_soft_fold_ep_000410",
+        "parent_identity": "41952299b4892453a81b3caf22a42e888fb4fdb2cce00c4421bbfe0f000bfdf4",
+        "overlay_identity": "f85468150cdb257bfe1083f5fef12e510dc05fc24dd1cf82f036cfa0e07e6b59",
+        "overlay_path": "/home/omen/wshard-cloud/out/02_flow_policy/overlays/xvla_soft_fold_ep_000410.flow_policy.overlay.wshard",
+        "overlay_bytes": 209696,
+        "base_bytes": 24470496,
+        "ratio": 0.008569
+      },
+      {
+        "episode_id": "xvla_soft_fold_ep_000445",
+        "parent_identity": "f3a0e0816a04f661b6e40a387f1de556ae663445e2fb39d9c9e4405b8ac32a39",
+        "overlay_identity": "006fc20e93704bd946d52e774f527d06ff8fa68438bac4e8da693a2eb3b75824",
+        "overlay_path": "/home/omen/wshard-cloud/out/02_flow_policy/overlays/xvla_soft_fold_ep_000445.flow_policy.overlay.wshard",
+        "overlay_bytes": 193728,
+        "base_bytes": 25948928,
+        "ratio": 0.007466
+      }
+    ],
+    "cwrf_bundle": "/home/omen/wshard-cloud/out/02_flow_policy/flow_policy_evidence.cwrf",
+    "cwrf_merkle_root": "122058a3edb940471c2c242315291fcf941117ff1b8cee7a944af5ef1cb82f87e475",
+    "root_pubkey_hex": "30b7c616585db29ce2c2f9cc2e89b30994e4f9a59a15930475ea47f69d8331dc",
+    "verify_bundle_ok": true,
+    "cap_v2_issued": true,
+    "cap_v2_signatures_verified": 1,
+    "wal_records_verified": 9
+  },
+  "cost": {
+    "wall_sec": 1456.278,
+    "derived_usd": "computed_by_orchestrator",
+    "billed_usd": "unknown"
+  }
+}

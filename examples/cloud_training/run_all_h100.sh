@@ -25,15 +25,16 @@ PYTHON_BIN="${PYTHON_BIN:-python3}"
 # Tunable scale parameters (defaults match PREREGISTERED_TRAINING.md)
 DROID_MAX_EPS="${DROID_MAX_EPS:-3000}"
 XVLA_MAX_EPS="${XVLA_MAX_EPS:-500}"
-TIKTOK_MAX_VIDS="${TIKTOK_MAX_VIDS:-2000}"
+TIKTOK_MAX_VIDS="${TIKTOK_MAX_VIDS:-2500}"
 INGEST_WORKERS="${INGEST_WORKERS:-16}"
 JEPA_EPOCHS="${JEPA_EPOCHS:-25}"
 JEPA_BATCH="${JEPA_BATCH:-256}"
 FLOW_STEPS="${FLOW_STEPS:-1500}"
 FLOW_BATCH="${FLOW_BATCH:-64}"
 FLOW_WORKERS="${FLOW_WORKERS:-8}"
-LAM_STEPS="${LAM_STEPS:-2500}"
+LAM_STEPS="${LAM_STEPS:-2000}"
 LAM_BATCH="${LAM_BATCH:-256}"
+LAM_MAX_DROID_EPS="${LAM_MAX_DROID_EPS:-600}"
 PERSIST_ROOT="${PERSIST_ROOT:-${HOME}/wshard-cloud}"
 
 while [[ $# -gt 0 ]]; do
@@ -445,6 +446,7 @@ run_ex3() {
     --steps "${LAM_STEPS}" \
     --batch-size "${LAM_BATCH}" \
     --num-codes 64 \
+    --max-droid-eps "${LAM_MAX_DROID_EPS}" \
     --device cuda \
     --bf16 \
     "${extra_qa[@]}"

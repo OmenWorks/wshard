@@ -1,0 +1,44 @@
+{
+  "schema": "omen.cloud_session_teardown.v1",
+  "vm_name": "cowrie-h100",
+  "project": "gen-lang-client-0621834582",
+  "zone": "us-central1-a",
+  "machine_type": "a3-highgpu-1g",
+  "provisioning_model": "SPOT",
+  "gpu": "1x NVIDIA H100 80GB HBM3 (sm_90, 79.18 GiB reported, driver 580.178.04, CUDA 13.0)",
+  "os_image": "Ubuntu 22.04 DLVM (Linux 6.8.0-1074-gcp, glibc 2.35, Python 3.10.12, PyTorch 2.13.0+cu130)",
+  "sessions": [
+    {
+      "session_id": "boot_1_spot_preempted",
+      "start_utc": "2026-12-02T23:32:42Z",
+      "end_utc": "2026-12-02T23:34:35Z",
+      "end_reason": "GCP SPOT STOCKOUT preemption (~1.88 min into rustup install; lane-reported)",
+      "wall_sec_est": 113,
+      "status": "lane-reported"
+    },
+    {
+      "session_id": "boot_2_full_6run_suite",
+      "start_utc": "2026-12-02T23:57:27Z",
+      "stop_requested_utc": "2026-12-03T03:00:15Z",
+      "stop_completed_utc": "2026-12-03T03:01:07Z",
+      "wall_sec": 11020,
+      "wall_min": 183.67,
+      "wall_hr": 3.0611,
+      "teardown_command": "gcloud compute instances stop cowrie-h100 --zone=us-central1-a --discard-local-ssd=true --quiet",
+      "verified_status_after_stop": "TERMINATED",
+      "status": "measured"
+    }
+  ],
+  "totals": {
+    "total_wall_sec_est": 11133,
+    "total_wall_min_est": 185.55,
+    "total_wall_hr_est": 3.0925,
+    "assumed_spot_rate_usd_per_hr": 2.93,
+    "assumed_rate_status": "assumed (GCP a3-highgpu-1g us-central1 SPOT public catalog estimate; actual rate varies dynamically)",
+    "derived_spend_usd": 9.06,
+    "derived_spend_formula": "3.0925 hr * $2.93/hr (derived from measured boot_2 + lane-reported boot_1 and assumed SPOT rate)",
+    "billed_usd": "unknown (GCP Cloud Billing export lags wall-clock execution)"
+  },
+  "scope_note": "Original PREREGISTERED_TRAINING.md budgeted <=120 min for 3 W-SHARD runs; total session extended to 183.67 min active (185.55 min incl. Boot 1) under explicit user authorization to hold the GPU lease, add Example 1 v2 (post-boot diagnostic VICReg cov=0.0 rerun, 8.49 min), and execute all 3 matched conventional-format A/B retrains (conv_01_ac_jepa, conv_02_flow_policy, conv_03_vq_lam, 39.47 min; 47.95 min combined with Ex 1 v2).",
+  "gpu_telemetry_1hz_csv": "unknown (NOT CAPTURED — manual H100 invocations wrote run outputs to ~/wshard-cloud/out/ rather than run_all_h100.sh's ${RECEIPTS_DIR}/gpu_telemetry.csv; per-run wall_sec was captured in all 7 training receipts, while peak_gpu_vram_mb [MiB, torch.cuda.max_memory_allocated() / 1024**2] was captured only in the 3 conventional_baselines.py receipts and is NOT MEASURED in the 4 W-SHARD receipts)."
+}
