@@ -497,8 +497,8 @@ cd golden && go run generate.go                         # Regenerate golden fixt
 
 ## Documentation Map
 
-- **[Why Robotics Labs Need W-SHARD & Cowrie](docs/WHY_WSHARD_AND_COWRIE_ROBOTICS.md)** — plain-spoken engineering thesis on the unverified robotics data seam, two-plane separation, honest boundaries, and adoption ladder.
-- **[Concrete Architecture & Consolidated Wins Guide](docs/ARCHITECTURE_AND_WINS_GUIDE.md)** — end-to-end wire blueprint, pre-v0.3 upgrades (1-RTT warm GOP seeks, fork-safe decoder pool, calibrated parallel QA, live `(base + overlay)` viewer), CI-tested recipes, and all three receipt families + Drop-with-Numbers ledger.
+- **[W-SHARD & Cowrie — Closing the Unverified Data Seam in Physical AI](docs/WHY_WSHARD_AND_COWRIE_ROBOTICS.md)** — one-page brief vs. industry standards, robotics failure modes proved on H100, incremental lab adoption ladder, and honest boundaries.
+- **[Concrete Architecture & Industry-Standards Wins Guide](docs/ARCHITECTURE_AND_WINS_GUIDE.md)** — exact Shard v2 / `WVID` / `.wpack` wire offsets, zero-`HEAD` S3 Range-GET mechanics, fork-safe PyAV & L2-cache QA internals, CI-executed recipes, and consolidated industry-standards & Drop-with-Numbers ledgers.
 - **[Cloud H100 Training Deep Dive](docs/CLOUD_TRAINING_DEEP_DIVE.md)** — 6-run H100 monograph comparing W-SHARD v0.2 + Cowrie v1.3.1 against matched conventional Parquet/AV1/MP4/`.npy` baselines, with companion guides ([AC-JEPA](examples/cloud_training/01_ac_jepa/GUIDE.md), [Flow-ACT](examples/cloud_training/02_flow_policy/GUIDE.md), [VQ-LAM + DataComp-VLM](examples/cloud_training/03_vq_lam/GUIDE.md)).
 - **[Robotics v0.2 Wire & API Spec](docs/ROBOTICS_V02_SPEC.md)** — normative specification for `WVID` video, multi-rate/events, overlays, `.wpack`, `wshard qa`, and bridges.
 - **[Format Overview](docs/FORMAT.md)** — 64B header, 48B index, namespaces, and identity rules.
