@@ -14,7 +14,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from wshard import Episode, Channel, DType, save_wshard
+from wshard import Episode, Channel, DType, __version__, save_wshard
 
 
 # ---------------------------------------------------------------------------
@@ -110,11 +110,12 @@ def _make_dreamer_npz(tmp_path: Path, length: int = 15) -> Path:
 
 class TestCliVersion:
     def test_cli_version(self):
-        """wshard --version should print 'wshard 0.2.' in stdout."""
+        """wshard --version should print 'wshard <__version__>' in stdout."""
         result = _run("--version")
         assert result.returncode == 0, result.stderr
-        assert "wshard 0.2." in result.stdout, (
-            f"Expected 'wshard 0.2.' in stdout, got: {result.stdout!r}"
+        expected = f"wshard {__version__}"
+        assert expected in result.stdout, (
+            f"Expected {expected!r} in stdout, got: {result.stdout!r}"
         )
 
 
@@ -454,7 +455,7 @@ class TestMainModule:
             capture_output=True, text=True,
         )
         assert result.returncode == 0, result.stderr
-        assert "wshard 0.2." in result.stdout
+        assert f"wshard {__version__}" in result.stdout
 
     def test_python_m_wshard_doctor(self):
         result = subprocess.run(
